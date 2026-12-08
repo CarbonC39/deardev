@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -17,10 +18,13 @@ type OpencodeOptions struct {
 }
 
 // DefaultOpencodeOptions returns safe default options for OpencodeRunner.
+// Standalone defaults to true so Stop/Steer terminates the process cleanly without
+// leaving a background opencode service mutating the worktree.
 func DefaultOpencodeOptions() OpencodeOptions {
 	return OpencodeOptions{
-		Bin:  "opencode",
-		Auto: true,
+		Bin:        "opencode",
+		Auto:       true,
+		Standalone: true,
 	}
 }
 
@@ -50,8 +54,11 @@ func (r *OpencodeRunner) Name() string {
 	return "opencode"
 }
 
-// Start launches a new non-interactive opencode run session.
+// Start launches a new non-interactive opencode run session, passing Prompt via stdin.
 func (r *OpencodeRunner) Start(ctx context.Context, req RunRequest) (*RunningProcess, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, fmt.Errorf("opencode start: prompt is required")
+	}
 	args := r.buildArgs("", req)
 	return r.exec(ctx, args, req)
 }
@@ -61,6 +68,9 @@ func (r *OpencodeRunner) Resume(ctx context.Context, sessionID string, req RunRe
 	sid := strings.TrimSpace(firstNonEmpty(sessionID, req.SessionID))
 	if sid == "" {
 		return nil, fmt.Errorf("opencode resume: sessionID is required")
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, fmt.Errorf("opencode resume: prompt is required")
 	}
 	req.SessionID = sid
 	args := r.buildArgs(sid, req)
@@ -87,13 +97,14 @@ func (r *OpencodeRunner) buildArgs(sessionID string, req RunRequest) []string {
 	if sessionID != "" {
 		args = append(args, "-s", sessionID)
 	}
-	if req.Prompt != "" {
-		args = append(args, "--", req.Prompt)
-	}
+	// Prompt is passed via stdin to avoid opencode's argv quote-wrapping and Linux MAX_ARG_STRLEN.
 	return args
 }
 
 func (r *OpencodeRunner) exec(ctx context.Context, args []string, req RunRequest) (*RunningProcess, error) {
+	if req.LastMessagePath != "" {
+		_ = os.Remove(req.LastMessagePath)
+	}
 	parser := newJSONStreamParser()
 	finalizer := func(res *RunResult) error {
 		if req.LastMessagePath != "" && res.LastMessage != "" {
@@ -101,5 +112,5 @@ func (r *OpencodeRunner) exec(ctx context.Context, args []string, req RunRequest
 		}
 		return nil
 	}
-	return startProcess(ctx, r.opts.Bin, args, req, "", false, parser, finalizer)
+	return startProcess(ctx, r.opts.Bin, args, req, req.Prompt, true, parser, finalizer)
 }

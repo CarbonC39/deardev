@@ -126,7 +126,7 @@ local_path = "~/src/deardev"
 		t.Errorf("explicit empty trigger_label = %q, want empty", noLabelCfg.Forgejo.TriggerLabel)
 	}
 
-	if cfg.Docs.RcloneBin != "rclone" || cfg.Docs.GDriveRemote != "gdrive" || cfg.Docs.ExportFormat != "md" {
+	if cfg.Docs.RcloneBin != "rclone" || cfg.Docs.GDriveRemote != "gdrive" || cfg.Docs.ExportFormat != "md,xlsx,pptx,svg" {
 		t.Errorf("unexpected Docs defaults: %+v", cfg.Docs)
 	}
 
@@ -152,7 +152,7 @@ local_path = "~/src/deardev"
 	if !BoolVal(cfg.Power.CheckSSH, false) || !BoolVal(cfg.Power.CheckDesktopIdle, false) || !BoolVal(cfg.Power.NotifyDesktop, false) {
 		t.Errorf("Power bool defaults mismatch: %+v", cfg.Power)
 	}
-	wantWatch := []string{"agy", "codex", "opencode", "nvim", "git", "rclone", "nix"}
+	wantWatch := []string{"agy", "codex", "opencode", "nvim", "rclone", "nix"}
 	if !reflect.DeepEqual(cfg.Power.WatchProcesses, wantWatch) {
 		t.Errorf("Power.WatchProcesses = %v, want %v", cfg.Power.WatchProcesses, wantWatch)
 	}
@@ -251,7 +251,7 @@ auto_create_pr = false
 	if BoolVal(cfg.Runners.Codex.ApproveForMe, true) {
 		t.Errorf("expected Codex.ApproveForMe=false")
 	}
-	if BoolVal(cfg.Runners.Opencode.Auto, true) || !cfg.Runners.Opencode.Standalone {
+	if BoolVal(cfg.Runners.Opencode.Auto, true) || !BoolVal(cfg.Runners.Opencode.Standalone, false) {
 		t.Errorf("unexpected Opencode overrides: %+v", cfg.Runners.Opencode)
 	}
 	if BoolVal(cfg.Power.Enabled, true) || BoolVal(cfg.Power.CheckSSH, true) || BoolVal(cfg.Power.CheckDesktopIdle, true) || BoolVal(cfg.Power.NotifyDesktop, true) {

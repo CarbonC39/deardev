@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 // Slugify converts a title into a lowercase ASCII kebab-case slug.
@@ -70,11 +72,32 @@ func BranchName(prefix string, issueNum int, title string) string {
 }
 
 // Manager manages git worktrees, doc symlinks, and branch status queries.
-type Manager struct{}
+type Manager struct {
+	mu        sync.Mutex
+	repoLocks map[string]*sync.Mutex
+}
 
 // NewManager creates a new worktree Manager.
 func NewManager() *Manager {
-	return &Manager{}
+	return &Manager{
+		repoLocks: make(map[string]*sync.Mutex),
+	}
+}
+
+func (m *Manager) lockRepo(repoPath string) func() {
+	key := filepath.Clean(repoPath)
+	m.mu.Lock()
+	if m.repoLocks == nil {
+		m.repoLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := m.repoLocks[key]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.repoLocks[key] = lk
+	}
+	m.mu.Unlock()
+	lk.Lock()
+	return lk.Unlock
 }
 
 // EnsureWorktree creates worktreePath on branch if it does not already exist.
@@ -93,22 +116,36 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 		baseBranch = "main"
 	}
 
-	if m.isValidWorktree(ctx, worktreePath) {
-		return false, nil
-	}
-
-	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
-		return false, fmt.Errorf("create worktree parent dir: %w", err)
-	}
+	unlock := m.lockRepo(repoPath)
+	defer unlock()
 
 	hasOrigin, err := m.hasRemote(ctx, repoPath, "origin")
 	if err != nil {
 		return false, err
 	}
 	if hasOrigin {
-		if _, err := m.runGit(ctx, repoPath, "fetch", "origin"); err != nil {
+		if _, err := m.runGit(ctx, repoPath, "fetch", "--prune", "origin"); err != nil {
 			return false, fmt.Errorf("git fetch origin: %w", err)
 		}
+	}
+
+	if m.isValidWorktree(ctx, worktreePath) {
+		// Verify HEAD is still on the expected branch when resuming.
+		if curBranch, err := m.runGit(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+			if strings.TrimSpace(curBranch) != branch {
+				if _, coErr := m.runGit(ctx, worktreePath, "checkout", branch); coErr != nil {
+					return false, fmt.Errorf("existing worktree %s is on %q instead of %q: %w", worktreePath, strings.TrimSpace(curBranch), branch, coErr)
+				}
+			}
+		}
+		return false, nil
+	}
+
+	// Prune stale worktree registrations before adding.
+	_, _ = m.runGit(ctx, repoPath, "worktree", "prune")
+
+	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
+		return false, fmt.Errorf("create worktree parent dir: %w", err)
 	}
 
 	localBranchExists := m.refExists(ctx, repoPath, "refs/heads/"+branch)
@@ -124,19 +161,46 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 	}
 
 	if strings.TrimSpace(bootstrapCmd) != "" {
-		cmd := exec.CommandContext(ctx, "sh", "-c", bootstrapCmd)
-		cmd.Dir = worktreePath
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			msg := strings.TrimSpace(string(out))
-			if msg != "" {
-				return false, fmt.Errorf("bootstrap command failed: %w: %s", err, msg)
-			}
-			return false, fmt.Errorf("bootstrap command failed: %w", err)
+		if err := runBootstrap(ctx, worktreePath, bootstrapCmd); err != nil {
+			// Roll back newly created worktree so retry doesn't skip failed bootstrap.
+			_, _ = m.runGit(context.Background(), repoPath, "worktree", "remove", "--force", worktreePath)
+			_, _ = m.runGit(context.Background(), repoPath, "worktree", "prune")
+			return false, err
 		}
 	}
 
 	return true, nil
+}
+
+func runBootstrap(ctx context.Context, worktreePath, bootstrapCmd string) error {
+	cmd := exec.Command("sh", "-c", bootstrapCmd)
+	cmd.Dir = worktreePath
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start bootstrap command: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			msg := strings.TrimSpace(out.String())
+			if msg != "" {
+				return fmt.Errorf("bootstrap command failed: %w: %s", err, msg)
+			}
+			return fmt.Errorf("bootstrap command failed: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		<-done
+		return fmt.Errorf("bootstrap command cancelled: %w", ctx.Err())
+	}
 }
 
 func (m *Manager) isValidWorktree(ctx context.Context, worktreePath string) bool {
@@ -215,6 +279,9 @@ func (m *Manager) LinkDocsDir(ctx context.Context, worktreePath, docsDir string)
 		commonDir = filepath.Join(worktreePath, commonDir)
 	}
 
+	unlock := m.lockRepo(commonDir)
+	defer unlock()
+
 	excludePath := filepath.Join(commonDir, "info", "exclude")
 	if err := ensureExcludeEntry(excludePath, ".deardev-docs"); err != nil {
 		return "", fmt.Errorf("update git info/exclude at %s: %w", excludePath, err)
@@ -224,7 +291,8 @@ func (m *Manager) LinkDocsDir(ctx context.Context, worktreePath, docsDir string)
 }
 
 func ensureExcludeEntry(excludePath, entry string) error {
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+	dir := filepath.Dir(excludePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 
@@ -247,7 +315,21 @@ func ensureExcludeEntry(excludePath, entry string) error {
 	buf.WriteString(entry)
 	buf.WriteByte('\n')
 
-	return os.WriteFile(excludePath, []byte(buf.String()), 0o644)
+	tmp, err := os.CreateTemp(dir, ".exclude-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.WriteString(buf.String()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, excludePath)
 }
 
 func (m *Manager) resolveBaseRef(ctx context.Context, worktreePath, baseBranch string) string {
@@ -303,16 +385,25 @@ func (m *Manager) PushBranch(ctx context.Context, worktreePath, branch string) e
 
 // RemoveWorktree unlinks .deardev-docs, removes the git worktree, and prunes stale entries.
 func (m *Manager) RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
-	linkPath := filepath.Join(worktreePath, ".deardev-docs")
-	if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if err := os.Remove(linkPath); err != nil {
-			return fmt.Errorf("remove docs symlink %s: %w", linkPath, err)
-		}
-	}
+	unlock := m.lockRepo(repoPath)
+	defer unlock()
 
 	if _, err := os.Stat(worktreePath); err == nil {
+		linkPath := filepath.Join(worktreePath, ".deardev-docs")
+		if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(linkPath); err != nil {
+				return fmt.Errorf("remove docs symlink %s: %w", linkPath, err)
+			}
+		}
 		if _, err := m.runGit(ctx, repoPath, "worktree", "remove", "--force", worktreePath); err != nil {
-			return fmt.Errorf("remove worktree %s: %w", worktreePath, err)
+			// Handle orphaned/unregistered directories cleanly if git no longer tracks worktreePath.
+			if !m.isValidWorktree(ctx, worktreePath) {
+				if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
+					return fmt.Errorf("remove orphaned worktree dir %s: %w", worktreePath, rmErr)
+				}
+			} else {
+				return fmt.Errorf("remove worktree %s: %w", worktreePath, err)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect worktree %s: %w", worktreePath, err)
@@ -327,6 +418,7 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoPath, worktreePath str
 func (m *Manager) runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

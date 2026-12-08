@@ -287,7 +287,8 @@ fi
 	}
 	rawArgs2, _ := os.ReadFile(argsFile)
 	gotResumeArgs := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
-	if gotResumeArgs[0] != "exec" || gotResumeArgs[1] != "resume" || gotResumeArgs[2] != "th-999" {
+	joinedResume := strings.Join(gotResumeArgs, " ")
+	if gotResumeArgs[0] != "exec" || !strings.Contains(joinedResume, "--approve-for-me resume th-999 --json") || !strings.Contains(joinedResume, "-C "+worktree) {
 		t.Fatalf("unexpected codex resume args: %v", gotResumeArgs)
 	}
 
@@ -318,12 +319,14 @@ fi
 func TestOpencodeRunnerStartAndResume(t *testing.T) {
 	tmp := t.TempDir()
 	argsFile := filepath.Join(tmp, "opencode-args.txt")
+	stdinFile := filepath.Join(tmp, "opencode-stdin.txt")
 
 	fakeBin := writeFakeScript(t, tmp, "opencode", fmt.Sprintf(`
 printf '%%s\n' "$@" > %q
+cat > %q
 echo '{"type":"step_start","sessionID":"ses_op_777"}'
 echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Opencode completed"}}'
-`, argsFile))
+`, argsFile, stdinFile))
 
 	r := NewOpencodeRunner(OpencodeOptions{
 		Bin:        fakeBin,
@@ -359,10 +362,14 @@ echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Open
 	assertNoDangerousFlags(t, gotArgs)
 	wantArgs := []string{
 		"run", "--format", "json", "--auto", "--standalone",
-		"-m", "openai/gpt-5", "--agent", "build", "--thinking", "--", "Refactor module",
+		"-m", "openai/gpt-5", "--agent", "build", "--thinking",
 	}
 	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
 		t.Fatalf("opencode args = %v, want %v", gotArgs, wantArgs)
+	}
+	gotStdin, _ := os.ReadFile(stdinFile)
+	if string(gotStdin) != "Refactor module" {
+		t.Fatalf("opencode stdin = %q, want %q", string(gotStdin), "Refactor module")
 	}
 
 	// Resume
@@ -378,8 +385,12 @@ echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Open
 	}
 	rawArgs2, _ := os.ReadFile(argsFile)
 	gotArgs2 := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
-	if !strings.Contains(strings.Join(gotArgs2, " "), "-s ses_op_777 -- Continue") {
+	if !strings.Contains(strings.Join(gotArgs2, " "), "-s ses_op_777") {
 		t.Fatalf("opencode resume args missing -s sessionID: %v", gotArgs2)
+	}
+	gotStdin2, _ := os.ReadFile(stdinFile)
+	if string(gotStdin2) != "Continue" {
+		t.Fatalf("opencode resume stdin = %q, want %q", string(gotStdin2), "Continue")
 	}
 
 	// Auto: false should omit --auto

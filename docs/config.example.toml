@@ -24,7 +24,7 @@ solution_reaction = "rocket"
 [docs]
 rclone_bin = "rclone"
 gdrive_remote = "gdrive"
-export_format = "md"
+export_format = "md,xlsx,pptx,svg"
 
 [matrix]
 enabled = true
@@ -52,7 +52,7 @@ sandbox = "workspace-write"
 [runners.opencode]
 bin = "opencode"
 auto = true
-standalone = false
+standalone = true
 # model = ""
 # agent = ""
 
@@ -62,7 +62,7 @@ grace_period = "60s"
 idle_threshold = "10m"
 check_ssh = true
 check_desktop_idle = true
-watch_processes = ["agy", "codex", "opencode", "nvim", "git", "rclone", "nix"]
+watch_processes = ["agy", "codex", "opencode", "nvim", "rclone", "nix"]
 # Optional custom check script: exit non-zero to block automatic shutdown.
 # pre_shutdown_check_cmd = "/home/cc/.config/deardev/check-busy.sh"
 poweroff_cmd = "systemctl poweroff"

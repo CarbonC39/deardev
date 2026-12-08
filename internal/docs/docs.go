@@ -60,8 +60,8 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 }
 
 var (
-	googleDocsURLRe = regexp.MustCompile(`https?://docs\.google\.com/(?:document|spreadsheets|presentation)/(?:u/\d+/)?d/([A-Za-z0-9_-]+)[^\s<>"'\)\]` + "`" + `]*`)
-	driveFileURLRe  = regexp.MustCompile(`https?://drive\.google\.com/file/(?:u/\d+/)?d/([A-Za-z0-9_-]+)[^\s<>"'\)\]` + "`" + `]*`)
+	googleDocsURLRe = regexp.MustCompile(`https?://docs\.google\.com/(?:document|spreadsheets|presentation)/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/[^\s<>"'\)\]` + "`" + `]*)?`)
+	driveFileURLRe  = regexp.MustCompile(`https?://drive\.google\.com/file/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/[^\s<>"'\)\]` + "`" + `]*)?`)
 	driveOpenURLRe  = regexp.MustCompile(`https?://drive\.google\.com/open\?[^\s<>"'\)\]` + "`" + `]+`)
 )
 
@@ -77,6 +77,10 @@ func ExtractRefs(text string, gdriveRemote string) []DocRef {
 	for _, loc := range googleDocsURLRe.FindAllStringSubmatchIndex(text, -1) {
 		raw := trimTrailingPunct(text[loc[0]:loc[1]])
 		fileID := text[loc[2]:loc[3]]
+		// Skip published web URLs (/d/e/2PACX-.../pub) which are not Drive file IDs.
+		if fileID == "e" && strings.Contains(raw, "/d/e/") {
+			continue
+		}
 		matches = append(matches, matchedRef{
 			pos: loc[0],
 			ref: DocRef{
@@ -177,7 +181,7 @@ func ExtractRefs(text string, gdriveRemote string) []DocRef {
 }
 
 func trimTrailingPunct(s string) string {
-	return strings.TrimRight(s, "),.`]")
+	return strings.TrimRight(s, "),.`]:;!?\"'")
 }
 
 // Fetcher downloads Google Docs, Drive files, and rclone paths via rclone.
@@ -198,7 +202,7 @@ func NewFetcher(rcloneBin, gdriveRemote, exportFormat string) *Fetcher {
 		gdriveRemote = "gdrive"
 	}
 	if strings.TrimSpace(exportFormat) == "" {
-		exportFormat = "md"
+		exportFormat = "md,xlsx,pptx,svg"
 	}
 	return &Fetcher{
 		rcloneBin:    rcloneBin,
@@ -250,12 +254,16 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		if source == "" {
 			source = ref.FileID
 		}
+		// rclone backend copyid delegates to copyto: destination MUST end with '/'
+		// to copy into a directory, and '--' guards against file IDs starting with '-'.
+		destDirSlash := strings.TrimRight(tempSubDir, string(filepath.Separator)) + "/"
 		args = []string{
 			"backend", "copyid",
+			"--drive-export-formats", f.exportFormat,
+			"--",
 			f.gdriveRemote + ":",
 			ref.FileID,
-			tempSubDir,
-			"--drive-export-formats", f.exportFormat,
+			destDirSlash,
 		}
 	case RefRclonePath:
 		source = ref.Raw
@@ -264,9 +272,10 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		}
 		args = []string{
 			"copy",
+			"--drive-export-formats", f.exportFormat,
+			"--",
 			ref.RemotePath,
 			tempSubDir,
-			"--drive-export-formats", f.exportFormat,
 		}
 	default:
 		return nil, fmt.Errorf("unsupported doc ref kind %q", ref.Kind)
@@ -419,16 +428,23 @@ func (f *Fetcher) PullSingle(ctx context.Context, input string, outPath string) 
 		}
 		target = filepath.Join(cwd, filepath.Base(src.LocalPath))
 	} else {
-		info, err := os.Stat(outPath)
-		if err == nil && info.IsDir() {
-			target = filepath.Join(outPath, filepath.Base(src.LocalPath))
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect output path %s: %w", outPath, err)
-		} else {
-			if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-				return "", fmt.Errorf("create output parent directory for %s: %w", outPath, err)
+		if strings.HasSuffix(outPath, string(filepath.Separator)) {
+			if err := os.MkdirAll(outPath, 0o755); err != nil {
+				return "", fmt.Errorf("create output directory %s: %w", outPath, err)
 			}
-			target = outPath
+			target = filepath.Join(outPath, filepath.Base(src.LocalPath))
+		} else {
+			info, err := os.Stat(outPath)
+			if err == nil && info.IsDir() {
+				target = filepath.Join(outPath, filepath.Base(src.LocalPath))
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("inspect output path %s: %w", outPath, err)
+			} else {
+				if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+					return "", fmt.Errorf("create output parent directory for %s: %w", outPath, err)
+				}
+				target = outPath
+			}
 		}
 	}
 

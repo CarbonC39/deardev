@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -81,9 +83,11 @@ type StateSnapshot struct {
 }
 
 type procEntry struct {
-	pid  int
-	ppid int
-	comm string
+	pid     int
+	ppid    int
+	state   byte
+	comm    string
+	cmdline []string
 }
 
 type cmdRunnerFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -108,8 +112,10 @@ type Guard struct {
 	procReader      procReaderFunc
 	cmdRunner       cmdRunnerFunc
 	now             func() time.Time
+	monotonicMicros func() (int64, bool)
 	selfPID         int
 	notifyDesktopFn func(ctx context.Context, summary, body string)
+	wg              sync.WaitGroup
 }
 
 // NewGuard constructs a Guard with normalized defaults.
@@ -136,9 +142,10 @@ func NewGuard(opts Options, activeTasks ActiveTasksFunc, notifier NotifierFunc) 
 		procReader: func(ctx context.Context) ([]procEntry, error) {
 			return readProcFS(ctx, "/proc")
 		},
-		cmdRunner: defaultCmdRunner,
-		now:       time.Now,
-		selfPID:   os.Getpid(),
+		cmdRunner:       defaultCmdRunner,
+		now:             time.Now,
+		monotonicMicros: defaultMonotonicMicros,
+		selfPID:         os.Getpid(),
 	}
 	g.notifyDesktopFn = g.defaultNotifyDesktop
 	return g
@@ -318,6 +325,21 @@ func (g *Guard) TickWhenIdle(ctx context.Context) {
 	g.startCountdown("when-idle", false, "", 0, true)
 }
 
+// Close cancels any active countdown and waits for background goroutines to finish.
+func (g *Guard) Close() {
+	g.mu.Lock()
+	cancel := g.countdownCancel
+	g.countdownCancel = nil
+	g.countdownActive = false
+	g.countdownGen++
+	g.whenIdleArmed = false
+	g.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	g.wg.Wait()
+}
+
 // State returns a snapshot of the guard's current armed/countdown state.
 func (g *Guard) State() StateSnapshot {
 	g.mu.Lock()
@@ -406,7 +428,11 @@ func (g *Guard) startCountdown(source string, force bool, fromTask string, calle
 	g.countdownCancel = cancel
 	g.mu.Unlock()
 
-	go g.runCountdown(cdCtx, gen, source, force, fromTask, callerPID)
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		g.runCountdown(cdCtx, gen, source, force, fromTask, callerPID)
+	}()
 	return true
 }
 
@@ -439,7 +465,9 @@ func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, f
 	}
 
 	if !force {
-		report := g.CheckActivity(cdCtx, fromTask, callerPID)
+		// Re-check with empty excludeTaskID and callerPID=0 so a restarted task
+		// or new activity during the grace window is never excluded.
+		report := g.CheckActivity(cdCtx, "", 0)
 		if cdCtx.Err() != nil {
 			return
 		}
@@ -547,10 +575,13 @@ func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int) []stri
 
 	var matched []procEntry
 	for _, e := range entries {
-		if excluded[e.pid] {
+		if excluded[e.pid] || e.state == 'Z' {
 			continue
 		}
-		if _, ok := targets[e.comm]; ok {
+		if isIgnoredBackgroundGit(e) {
+			continue
+		}
+		if matchWatchedProcess(e, targets) {
 			matched = append(matched, e)
 		}
 	}
@@ -633,8 +664,8 @@ func readProcFS(ctx context.Context, procRoot string) ([]procEntry, error) {
 			// Process may have exited between ReadDir and ReadFile.
 			continue
 		}
-		statComm, ppid, ok := parseProcStat(string(statBytes))
-		if !ok {
+		statComm, state, ppid, ok := parseProcStat(string(statBytes))
+		if !ok || state == 'Z' {
 			continue
 		}
 
@@ -645,33 +676,88 @@ func readProcFS(ctx context.Context, procRoot string) ([]procEntry, error) {
 			}
 		}
 
+		var cmdline []string
+		if rawCmd, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil && len(rawCmd) > 0 {
+			for _, part := range strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00") {
+				if part != "" {
+					cmdline = append(cmdline, part)
+				}
+			}
+		}
+
 		entries = append(entries, procEntry{
-			pid:  pid,
-			ppid: ppid,
-			comm: comm,
+			pid:     pid,
+			ppid:    ppid,
+			state:   state,
+			comm:    comm,
+			cmdline: cmdline,
 		})
 	}
 	return entries, nil
 }
 
 // parseProcStat parses `/proc/<pid>/stat` safely even when comm contains spaces or parentheses.
-func parseProcStat(raw string) (comm string, ppid int, ok bool) {
+func parseProcStat(raw string) (comm string, state byte, ppid int, ok bool) {
 	openIdx := strings.IndexByte(raw, '(')
 	closeIdx := strings.LastIndexByte(raw, ')')
 	if openIdx < 0 || closeIdx <= openIdx {
-		return "", 0, false
+		return "", 0, 0, false
 	}
 	comm = raw[openIdx+1 : closeIdx]
 	rest := strings.Fields(raw[closeIdx+1:])
 	// After "(comm)", fields[0] is state and fields[1] is ppid.
-	if len(rest) < 2 {
-		return "", 0, false
+	if len(rest) < 2 || len(rest[0]) == 0 {
+		return "", 0, 0, false
 	}
 	p, err := strconv.Atoi(rest[1])
 	if err != nil {
-		return "", 0, false
+		return "", 0, 0, false
 	}
-	return comm, p, true
+	return comm, rest[0][0], p, true
+}
+
+func isIgnoredBackgroundGit(e procEntry) bool {
+	if e.comm != "git" || len(e.cmdline) < 2 {
+		return false
+	}
+	for _, arg := range e.cmdline[1:] {
+		switch arg {
+		case "fsmonitor--daemon", "maintenance", "gc":
+			return true
+		}
+	}
+	return false
+}
+
+func matchWatchedProcess(e procEntry, targets map[string]struct{}) bool {
+	if _, ok := targets[e.comm]; ok {
+		return true
+	}
+	if len(e.cmdline) == 0 {
+		return false
+	}
+	checkToken := func(tok string) bool {
+		base := filepath.Base(tok)
+		if _, ok := targets[base]; ok {
+			return true
+		}
+		// Handle NixOS wrappers such as ".agy-wrapped".
+		if strings.HasPrefix(base, ".") && strings.HasSuffix(base, "-wrapped") {
+			unwrapped := strings.TrimSuffix(strings.TrimPrefix(base, "."), "-wrapped")
+			if _, ok := targets[unwrapped]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if checkToken(e.cmdline[0]) {
+		return true
+	}
+	// Check argv[1] for interpreter-launched CLIs (e.g. `node /.../codex`).
+	if len(e.cmdline) > 1 && checkToken(e.cmdline[1]) {
+		return true
+	}
+	return false
 }
 
 type loginctlSessionSummary struct {
@@ -687,8 +773,10 @@ func (g *Guard) checkLoginctlSessions(ctx context.Context) []string {
 
 	out, err := g.cmdRunner(listCtx, "loginctl", "list-sessions", "--no-legend")
 	if err != nil {
-		// Gracefully degrade when loginctl / systemd-logind is unavailable.
-		return nil
+		if isCommandNotFound(err) {
+			return nil
+		}
+		return []string{fmt.Sprintf("failed to query loginctl sessions: %v", err)}
 	}
 
 	sessions := parseListSessions(string(out))
@@ -710,14 +798,15 @@ func (g *Guard) checkLoginctlSessions(ctx context.Context) []string {
 			"-p", "Type",
 			"-p", "Class",
 			"-p", "IdleHint",
-			"-p", "IdleSinceHintUSec",
 			"-p", "IdleSinceHint",
+			"-p", "IdleSinceHintMonotonic",
 			"-p", "User",
 			"-p", "Name",
 			"-p", "TTY",
 		)
 		showCancel()
 		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("failed to inspect loginctl session %s: %v", sess.id, err))
 			continue
 		}
 
@@ -737,17 +826,8 @@ func parseListSessions(out string) []loginctlSessionSummary {
 		if len(fields) == 0 {
 			continue
 		}
-		s := loginctlSessionSummary{id: fields[0]}
-		if len(fields) >= 3 && fields[2] != "-" {
-			s.user = fields[2]
-		}
-		if len(fields) >= 6 && fields[5] != "-" {
-			s.class = fields[5]
-		}
-		if len(fields) >= 7 && fields[6] != "-" {
-			s.tty = fields[6]
-		}
-		sessions = append(sessions, s)
+		// Only rely on fields[0] (session ID) because column count varies across systemd versions.
+		sessions = append(sessions, loginctlSessionSummary{id: fields[0]})
 	}
 	return sessions
 }
@@ -795,9 +875,9 @@ func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]st
 		user = sess.user
 	}
 
-	// Check remote (SSH) session.
+	// Check remote (SSH / Remote-SSH / mosh) session, even without an allocated TTY.
 	if g.opts.CheckSSH && remote == "yes" {
-		if state == "active" || (state == "online" && tty != "") {
+		if state == "active" || state == "online" {
 			switch {
 			case user != "" && tty != "":
 				return fmt.Sprintf("active SSH session: %s (%s)", user, tty)
@@ -821,27 +901,46 @@ func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]st
 			return "desktop session active"
 		}
 		if idleHint == "yes" {
-			idleSinceRaw := props["IdleSinceHintUSec"]
-			if idleSinceRaw == "" || idleSinceRaw == "0" {
-				idleSinceRaw = props["IdleSinceHint"]
+			idleDur, ok := g.computeSessionIdleDuration(props)
+			if !ok {
+				// Fail-safe: do not bypass idle_threshold when timestamp is missing/unparseable.
+				return "desktop session idle timestamp unavailable"
 			}
-			if idleSince, ok := parseIdleSince(idleSinceRaw); ok {
-				idleDur := g.now().Sub(idleSince)
-				if idleDur < 0 {
-					idleDur = 0
-				}
-				if idleDur < g.opts.IdleThreshold {
-					return fmt.Sprintf(
-						"desktop session active (idle %s < %s)",
-						formatDuration(idleDur),
-						formatDuration(g.opts.IdleThreshold),
-					)
-				}
+			if idleDur < g.opts.IdleThreshold {
+				return fmt.Sprintf(
+					"desktop session active (idle %s < %s)",
+					formatDuration(idleDur),
+					formatDuration(g.opts.IdleThreshold),
+				)
 			}
 		}
 	}
 
 	return ""
+}
+
+func (g *Guard) computeSessionIdleDuration(props map[string]string) (time.Duration, bool) {
+	// Prefer monotonic clock microseconds when available (immune to timezone/DST/NTP shifts).
+	if rawMono := strings.TrimSpace(props["IdleSinceHintMonotonic"]); rawMono != "" && rawMono != "0" {
+		if monoSince, err := strconv.ParseInt(rawMono, 10, 64); err == nil && monoSince > 0 && g.monotonicMicros != nil {
+			if nowMono, ok := g.monotonicMicros(); ok && nowMono >= monoSince {
+				return time.Duration(nowMono-monoSince) * time.Microsecond, true
+			}
+		}
+	}
+
+	idleSinceRaw := props["IdleSinceHintUSec"]
+	if idleSinceRaw == "" || idleSinceRaw == "0" {
+		idleSinceRaw = props["IdleSinceHint"]
+	}
+	if idleSince, ok := parseIdleSince(idleSinceRaw); ok {
+		idleDur := g.now().Sub(idleSince)
+		if idleDur < 0 {
+			idleDur = 0
+		}
+		return idleDur, true
+	}
+	return 0, false
 }
 
 func isLocalInteractiveSession(sessType, tty string) bool {
@@ -857,29 +956,69 @@ func isLocalInteractiveSession(sessType, tty string) bool {
 
 func parseIdleSince(raw string) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "0" || raw == "n/a" {
+	if raw == "" || raw == "0" || strings.EqualFold(raw, "n/a") {
 		return time.Time{}, false
 	}
 	if usec, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if usec <= 0 {
+		// Require a plausible Unix epoch microsecond timestamp (> year 2001) so
+		// monotonic uptime values can never be misinterpreted as 1970 wall clock.
+		if usec < 1_000_000_000_000_000 {
 			return time.Time{}, false
 		}
 		return time.UnixMicro(usec), true
 	}
-	layouts := []string{
+	// Try explicit offset formats first.
+	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
-		"Mon 2006-01-02 15:04:05 MST",
-		"2006-01-02 15:04:05 MST",
 		"Mon 2006-01-02 15:04:05 -0700",
 		"2006-01-02 15:04:05 -0700",
-	}
-	for _, layout := range layouts {
+	} {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t, true
 		}
 	}
+	// For systemd local-time abbreviations ("Mon 2006-01-02 15:04:05 PST"),
+	// parse in time.Local so Go does not fall back to UTC on ambiguous zone names.
+	for _, layout := range []string{
+		"Mon 2006-01-02 15:04:05 MST",
+		"2006-01-02 15:04:05 MST",
+		"Mon 2006-01-02 15:04:05",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t, true
+		}
+	}
 	return time.Time{}, false
+}
+
+func defaultMonotonicMicros() (int64, bool) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, false
+	}
+	return ts.Sec*1_000_000 + ts.Nsec/1_000, true
+}
+
+func isCommandNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.Contains(err.Error(), exec.ErrNotFound.Error()) {
+		return true
+	}
+	var execErr *exec.Error
+	if ok := func() bool {
+		if e, ok := err.(*exec.Error); ok {
+			execErr = e
+			return true
+		}
+		return false
+	}(); ok && execErr.Err == exec.ErrNotFound {
+		return true
+	}
+	return false
 }
 
 func (g *Guard) runPreShutdownHook(ctx context.Context, cmd string) (string, bool) {
@@ -931,6 +1070,7 @@ func sourceDisplay(source string) string {
 
 func defaultCmdRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	return cmd.CombinedOutput()
 }
 

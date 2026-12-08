@@ -28,20 +28,21 @@ const defaultLogsLines = 20
 
 // Command holds a parsed Matrix ops remote command.
 type Command struct {
-	Kind           CommandKind
-	Raw            string
-	Target         string
-	Agent          string
-	Model          string
-	AllComments    bool
-	AutoShutdown   bool
-	Fresh          bool
-	Lines          int
-	Note           string
-	ShutdownNow    bool
-	ShutdownCancel bool
-	ShutdownForce  bool
-	Error          string
+	Kind             CommandKind
+	Raw              string
+	Target           string
+	Agent            string
+	Model            string
+	AllComments      bool
+	AutoShutdown     bool
+	Fresh            bool
+	Lines            int
+	Note             string
+	ShutdownNow      bool
+	ShutdownWhenIdle bool
+	ShutdownCancel   bool
+	ShutdownForce    bool
+	Error            string
 }
 
 // ParseCommand parses a !-prefixed Matrix command. Non-command messages return (zero, false).
@@ -198,16 +199,19 @@ func parseRework(raw, rest string) Command {
 				return unknownCmd(raw, errMsg)
 			}
 			cur = nextCur
-		case strings.HasPrefix(tok, "-"):
+		case strings.HasPrefix(tok, "--"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
 		case cmd.Target == "":
+			if strings.HasPrefix(tok, "-") {
+				return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
+			}
 			cmd.Target = tok
 			cur = tail
 		case cmd.Agent == "" && isValidAgent(strings.ToLower(tok)):
 			cmd.Agent = strings.ToLower(tok)
 			cur = tail
 		default:
-			// Preserve the remaining text verbatim (including newlines) as the rework note.
+			// Preserve the remaining text verbatim (including Markdown bullets and newlines) as the rework note.
 			cmd.Note = strings.TrimSpace(cur)
 			return cmd
 		}
@@ -233,12 +237,17 @@ func parseShutdown(raw, rest string) Command {
 	for _, tok := range strings.Fields(rest) {
 		switch strings.ToLower(tok) {
 		case "now":
-			if cmd.ShutdownNow || cmd.ShutdownCancel {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
 			cmd.ShutdownNow = true
+		case "when-idle", "--when-idle", "idle":
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
+				return unknownCmd(raw, "conflicting arguments for !shutdown")
+			}
+			cmd.ShutdownWhenIdle = true
 		case "cancel":
-			if cmd.ShutdownNow || cmd.ShutdownCancel {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
 			cmd.ShutdownCancel = true
@@ -332,7 +341,7 @@ func HelpText() (plain string, htmlBody string) {
 		{"!steer <id> <note>", "Interrupt the current turn and resume with new guidance"},
 		{"!stop <id>", "Stop a running task (preserves worktree and session)"},
 		{"!cleanup <id>", "Remove the local git worktree"},
-		{"!shutdown [now|cancel] [--force]", "Check activity and power off (or arm when-idle)"},
+		{"!shutdown [when-idle|now|cancel] [--force]", "Check activity and power off (or arm when-idle)"},
 		{"!help", "Show this help message"},
 	}
 

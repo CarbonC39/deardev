@@ -264,28 +264,39 @@ func startProcess(
 		logFile = f
 	}
 
-	stdoutPipe, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("create stdout pipe: %w", err)
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("create stderr pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	startTime := time.Now()
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		return nil, fmt.Errorf("start %q: %w", bin, err)
 	}
+	// Close write ends in the parent so readers get EOF when all children exit.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	rp := &RunningProcess{
 		pid:    cmd.Process.Pid,
@@ -310,7 +321,7 @@ func startProcess(
 		ioErrMu.Unlock()
 	}
 
-	readStream := func(r io.Reader, parse bool) {
+	readStream := func(r *os.File, parse bool) {
 		defer readersWg.Done()
 		br := bufio.NewReader(r)
 		for {
@@ -330,7 +341,7 @@ func startProcess(
 				}
 			}
 			if readErr != nil {
-				if !errors.Is(readErr, io.EOF) {
+				if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, os.ErrClosed) {
 					recordIOErr(fmt.Errorf("read process stream: %w", readErr))
 				}
 				return
@@ -339,15 +350,31 @@ func startProcess(
 	}
 
 	readersWg.Add(2)
-	go readStream(stdoutPipe, true)
-	go readStream(stderrPipe, false)
+	go readStream(stdoutR, true)
+	go readStream(stderrR, false)
 
 	go func() {
 		defer close(rp.doneCh)
 
-		readersWg.Wait()
 		waitErr := cmd.Wait()
 		duration := time.Since(startTime)
+
+		// Drain readers cleanly; if a detached grandchild escaped PGID and kept pipes open,
+		// close the read ends after a short grace period so we never deadlock.
+		readersDone := make(chan struct{})
+		go func() {
+			readersWg.Wait()
+			close(readersDone)
+		}()
+		select {
+		case <-readersDone:
+		case <-time.After(2 * time.Second):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-readersDone
+		}
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 
 		if logFile != nil {
 			if closeErr := logFile.Close(); closeErr != nil {
@@ -457,8 +484,11 @@ func (p *jsonStreamParser) parseLine(line string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if sid := extractSessionID(obj); sid != "" {
-		p.sessionID = sid
+	// Lock in the first root-level session ID so subagent/tool metadata cannot hijack it.
+	if p.sessionID == "" {
+		if sid := extractSessionID(obj); sid != "" {
+			p.sessionID = sid
+		}
 	}
 
 	if isDelta, text := extractAssistantText(obj); text != "" {
@@ -526,7 +556,16 @@ func extractAssistantText(obj map[string]any) (isDelta bool, text string) {
 	typeStr := strings.ToLower(stringField(obj, "type"))
 	roleStr := strings.ToLower(stringField(obj, "role"))
 
-	if roleStr == "user" || typeStr == "user" || typeStr == "user_message" {
+	if roleStr == "user" || roleStr == "tool" || roleStr == "system" {
+		return false, ""
+	}
+	switch typeStr {
+	case "user", "user_message", "error", "system", "tool", "tool_use", "tool_result",
+		"reasoning", "thinking", "command_execution", "mcp_tool_call", "file_change",
+		"turn.failed", "turn.started", "turn.completed", "thread.started", "step_start", "step_finish":
+		return false, ""
+	}
+	if strings.Contains(typeStr, "reasoning") || strings.Contains(typeStr, "thinking") || strings.Contains(typeStr, "tool") {
 		return false, ""
 	}
 

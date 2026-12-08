@@ -163,6 +163,9 @@ func TestClientIssuesAndLabels(t *testing.T) {
 				{ID: 22, Name: "bug"},
 			})
 
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/orgs/org/labels":
+			_ = json.NewEncoder(w).Encode([]Label{})
+
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/org/repo/issues":
 			var body struct {
 				Title  string  `json:"title"`

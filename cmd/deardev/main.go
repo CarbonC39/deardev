@@ -284,7 +284,7 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 
 			resp, err := newIPCClient(cfg).RunTask(ctx, ipc.RunTaskRequest{
@@ -323,7 +323,7 @@ func newReworkCmd() *cobra.Command {
 				return err
 			}
 			note := strings.Join(args[1:], " ")
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 
 			resp, err := newIPCClient(cfg).ReworkTask(ctx, args[0], ipc.ReworkRequest{
@@ -448,11 +448,13 @@ func newDocCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rcloneBin := "rclone"
 			gdriveRemote := "gdrive"
-			exportFmt := "md"
+			exportFmt := "md,xlsx,pptx,svg"
 			if cfg, err := config.Load(cfgPath); err == nil {
 				rcloneBin = cfg.Docs.RcloneBin
 				gdriveRemote = cfg.Docs.GDriveRemote
 				exportFmt = cfg.Docs.ExportFormat
+			} else if cmd.Flags().Changed("config") || !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("load config %s: %w", cfgPath, err)
 			}
 			if remote != "" {
 				gdriveRemote = remote
@@ -567,7 +569,7 @@ func editIssueInEditor(initialTitle string) (string, string, error) {
 	}
 	tmp.Close()
 
-	editorCmd := exec.Command("sh", "-c", fmt.Sprintf("%s %q", editor, tmpPath))
+	editorCmd := exec.Command("sh", "-c", editor+` "$1"`, "--", tmpPath)
 	editorCmd.Stdin = os.Stdin
 	editorCmd.Stdout = os.Stdout
 	editorCmd.Stderr = os.Stderr
@@ -580,15 +582,37 @@ func editIssueInEditor(initialTitle string) (string, string, error) {
 		return "", "", err
 	}
 	var title string
+	var titleSeen bool
+	var inComment bool
 	var bodyLines []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "<!--") && strings.HasSuffix(trimmed, "-->") {
+		if inComment {
+			if strings.Contains(trimmed, "-->") {
+				inComment = false
+			}
 			continue
 		}
-		if title == "" && strings.HasPrefix(trimmed, "# ") {
-			title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+		if strings.HasPrefix(trimmed, "<!--") {
+			if !strings.Contains(trimmed, "-->") {
+				inComment = true
+			}
 			continue
+		}
+		if !titleSeen {
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == "#" {
+				titleSeen = true
+				continue
+			}
+			if strings.HasPrefix(trimmed, "# ") {
+				title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+				titleSeen = true
+				continue
+			}
+			titleSeen = true
 		}
 		bodyLines = append(bodyLines, line)
 	}
@@ -606,10 +630,6 @@ func newShutdownCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if fromTask == "" {
-				fromTask = os.Getenv("DEARDEV_TASK_ID")
-			}
-
 			req := ipc.ShutdownRequest{
 				WhenIdle:  whenIdle,
 				Cancel:    cancelFlag,
@@ -623,7 +643,7 @@ func newShutdownCmd() *cobra.Command {
 				req.Source = "agent:" + fromTask
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 
 			// Try talking to running daemon first.
@@ -633,15 +653,20 @@ func newShutdownCmd() *cobra.Command {
 				for _, r := range resp.Reasons {
 					fmt.Printf("  - %s\n", r)
 				}
-				if resp.Busy && !resp.ArmedWhenIdle && !dryRun {
-					return errors.New("shutdown blocked by active work")
+				if (!resp.Accepted || (resp.Busy && !resp.ArmedWhenIdle)) && !dryRun {
+					return errors.New("shutdown was not accepted")
 				}
 				return nil
 			}
 
-			// Fallback: if daemon is not running and this is not an agent/when-idle/cancel request, run standalone check.
-			if whenIdle || cancelFlag || fromTask != "" {
+			// Only fall back to standalone mode when no daemon is listening on the socket.
+			// Never bypass a running daemon on HTTP errors or timeouts.
+			if !ipc.IsDaemonUnavailable(err) || whenIdle || cancelFlag || fromTask != "" {
 				return fmt.Errorf("cannot reach deardev daemon at %s: %w", cfg.SocketPath, err)
+			}
+
+			if !config.BoolVal(cfg.Power.Enabled, true) && !dryRun {
+				return errors.New("power guard is disabled in config")
 			}
 
 			guard := power.NewGuard(power.Options{
@@ -757,15 +782,25 @@ func newDoctorCmd() *cobra.Command {
 				return nil
 			}
 
-			// Check rclone remote if configured.
+			// Check rclone remote if configured (exact line match).
 			if cfg.Docs.GDriveRemote != "" {
 				out, err := exec.CommandContext(ctx, cfg.Docs.RcloneBin, "listremotes").Output()
 				if err != nil {
 					check("rclone remote", false, err.Error())
-				} else if strings.Contains(string(out), cfg.Docs.GDriveRemote+":") {
-					check("rclone remote", true, cfg.Docs.GDriveRemote+": configured")
 				} else {
-					check("rclone remote", false, fmt.Sprintf("%s: not listed in `rclone listremotes`", cfg.Docs.GDriveRemote))
+					want := cfg.Docs.GDriveRemote + ":"
+					found := false
+					for _, line := range strings.Split(string(out), "\n") {
+						if strings.TrimSpace(line) == want {
+							found = true
+							break
+						}
+					}
+					if found {
+						check("rclone remote", true, want+" configured")
+					} else {
+						check("rclone remote", false, fmt.Sprintf("%s not listed in `rclone listremotes`", want))
+					}
 				}
 			}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -76,6 +77,8 @@ func TestRunSyncLoopColdStartAndFiltering(t *testing.T) {
 	var tokens []string
 	var received []IncomingMessage
 
+	nowMs := time.Now().UnixMilli()
+	oldMs := time.Now().Add(-10 * time.Minute).UnixMilli()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -95,22 +98,23 @@ func TestRunSyncLoopColdStartAndFiltering(t *testing.T) {
 				_, _ = w.Write([]byte(`{
 					"next_batch": "batch_1",
 					"rooms": {"join": {"!ops:example.com": {"timeline": {"events": [
-						{"event_id":"$old","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"!shutdown"}}
+						{"event_id":"$old","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"!shutdown"}}
 					]}}}}
 				}`))
 			case 2:
-				// Live sync: mix of normal chat, self message, other room, unauthorized user, and valid command.
+				// Live sync: mix of normal chat, self message, stale message, other room, unauthorized user, and valid command.
 				_, _ = w.Write([]byte(`{
 					"next_batch": "batch_2",
 					"rooms": {"join": {
 						"!other:example.com": {"timeline": {"events": [
-							{"event_id":"$wrongroom","type":"m.room.message","sender":"@cc:example.com","content":{"msgtype":"m.text","body":"!status"}}
+							{"event_id":"$wrongroom","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"!status"}}
 						]}},
 						"!ops:example.com": {"timeline": {"events": [
-							{"event_id":"$chat","type":"m.room.message","sender":"@cc:example.com","content":{"msgtype":"m.text","body":"just chatting"}},
-							{"event_id":"$self","type":"m.room.message","sender":"@bot:example.com","content":{"msgtype":"m.text","body":"!status"}},
-							{"event_id":"$stranger","type":"m.room.message","sender":"@evil:example.com","content":{"msgtype":"m.text","body":"!shutdown"}},
-							{"event_id":"$ok","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":1700000005000,"content":{"msgtype":"m.text","body":"  !status  "}}
+							{"event_id":"$chat","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"just chatting"}},
+							{"event_id":"$self","type":"m.room.message","sender":"@bot:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"!status"}},
+							{"event_id":"$stranger","type":"m.room.message","sender":"@evil:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"!shutdown"}},
+							{"event_id":"$stale","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":` + fmtInt64(oldMs) + `,"content":{"msgtype":"m.text","body":"!shutdown"}},
+							{"event_id":"$ok","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":` + fmtInt64(nowMs) + `,"content":{"msgtype":"m.text","body":"  !status  "}}
 						]}}
 					}}
 				}`))
@@ -244,6 +248,24 @@ func TestParseCommand(t *testing.T) {
 			},
 		},
 		{
+			name:  "rework with markdown bullet note",
+			input: "!rework cc-demo-42\n- fix race\n- add test",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdRework || c.Target != "cc-demo-42" || c.Note != "- fix race\n- add test" {
+					t.Fatalf("unexpected rework bullet cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "shutdown when-idle",
+			input: "!shutdown when-idle",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdShutdown || !c.ShutdownWhenIdle || c.ShutdownNow || c.ShutdownCancel {
+					t.Fatalf("unexpected shutdown when-idle cmd: %+v", c)
+				}
+			},
+		},
+		{
 			name:  "unknown command",
 			input: "!nope",
 			check: func(t *testing.T, c Command) {
@@ -279,5 +301,11 @@ func TestHelpTextAndFormatters(t *testing.T) {
 	if got := FormatLink("https://example.com", "ok"); !strings.Contains(got, `href="https://example.com"`) {
 		t.Fatalf("unexpected FormatLink output: %q", got)
 	}
-	_ = time.Second
+	if truncated := truncateUTF8(strings.Repeat("a", maxPlainBodyBytes+100), maxPlainBodyBytes, "...trunc"); len(truncated) > maxPlainBodyBytes || !strings.HasSuffix(truncated, "...trunc") {
+		t.Fatalf("truncateUTF8 failed: len=%d", len(truncated))
+	}
+}
+
+func fmtInt64(v int64) string {
+	return strconv.FormatInt(v, 10)
 }

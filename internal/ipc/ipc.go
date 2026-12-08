@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"forge.lomia.uk/CarbonC/deardev/internal/store"
@@ -198,8 +199,8 @@ func (s *Server) Start(ctx context.Context) error {
 		defer close(serveDone)
 		err := srv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// Best-effort cleanup if Serve exits unexpectedly.
-			_ = s.Close()
+			// Run Close on a separate goroutine to avoid self-deadlocking on <-serveDone.
+			go func() { _ = s.Close() }()
 		}
 	}()
 
@@ -482,9 +483,20 @@ func NewClient(socketPath string) *Client {
 		socketPath: socketPath,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   30 * time.Second,
+			Timeout:   5 * time.Minute,
 		},
 	}
+}
+
+// IsDaemonUnavailable reports whether an IPC error indicates that no daemon
+// is listening on the Unix socket (as opposed to an HTTP error or timeout).
+func IsDaemonUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {

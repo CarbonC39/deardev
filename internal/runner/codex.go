@@ -54,6 +54,9 @@ func (r *CodexRunner) Name() string {
 
 // Start launches a new non-interactive codex exec session, passing Prompt via stdin.
 func (r *CodexRunner) Start(ctx context.Context, req RunRequest) (*RunningProcess, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, fmt.Errorf("codex start: prompt is required")
+	}
 	args := r.buildStartArgs(req)
 	return r.exec(ctx, args, req)
 }
@@ -63,6 +66,12 @@ func (r *CodexRunner) Resume(ctx context.Context, sessionID string, req RunReque
 	sid := strings.TrimSpace(firstNonEmpty(sessionID, req.SessionID))
 	if sid == "" {
 		return nil, fmt.Errorf("codex resume: sessionID is required")
+	}
+	if strings.HasPrefix(sid, "-") {
+		return nil, fmt.Errorf("codex resume: invalid sessionID %q", sid)
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, fmt.Errorf("codex resume: prompt is required")
 	}
 	req.SessionID = sid
 	args := r.buildResumeArgs(sid, req)
@@ -88,7 +97,16 @@ func (r *CodexRunner) buildStartArgs(req RunRequest) []string {
 }
 
 func (r *CodexRunner) buildResumeArgs(sessionID string, req RunRequest) []string {
-	args := []string{"exec", "resume", sessionID, "--json"}
+	args := []string{"exec"}
+	if req.WorktreePath != "" {
+		args = append(args, "-C", req.WorktreePath)
+	}
+	if r.opts.ApproveForMe {
+		args = append(args, "--approve-for-me")
+	} else {
+		args = append(args, "-s", r.opts.Sandbox)
+	}
+	args = append(args, "resume", sessionID, "--json")
 	if req.LastMessagePath != "" {
 		args = append(args, "-o", req.LastMessagePath)
 	}
@@ -113,6 +131,10 @@ func appendCodexCommonFlags(args []string, opts CodexOptions, req RunRequest) []
 func (r *CodexRunner) exec(ctx context.Context, args []string, req RunRequest) (*RunningProcess, error) {
 	if err := ensureParentDir(req.LastMessagePath); err != nil {
 		return nil, err
+	}
+	if req.LastMessagePath != "" {
+		// Clear any leftover file from a previous turn so it cannot be mistaken for this turn's output.
+		_ = os.Remove(req.LastMessagePath)
 	}
 	parser := newJSONStreamParser()
 	finalizer := func(res *RunResult) error {

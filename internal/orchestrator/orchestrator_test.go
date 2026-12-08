@@ -27,9 +27,12 @@ import (
 type mockRclone struct{}
 
 func (mockRclone) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
-	// args: backend copyid gdrive: <fileID> <tempSubDir> --drive-export-formats md
-	if len(args) >= 5 && args[0] == "backend" && args[1] == "copyid" {
-		destDir := args[4]
+	// args: backend copyid --drive-export-formats <fmt> -- gdrive: <fileID> <tempSubDir>/
+	if len(args) >= 8 && args[0] == "backend" && args[1] == "copyid" {
+		destDir := args[7]
+		if !strings.HasSuffix(destDir, "/") {
+			return nil, []byte("missing trailing slash"), fmt.Errorf("missing trailing slash: %q", destDir)
+		}
 		if err := os.WriteFile(filepath.Join(destDir, "plan.md"), []byte("# Implementation Plan\nDo the thing cleanly.\n"), 0o644); err != nil {
 			return nil, nil, err
 		}
@@ -155,7 +158,7 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 				_, _ = w.Write([]byte("[]"))
 			} else {
 				_ = json.NewEncoder(w).Encode([]map[string]any{
-					{"number": prNumber, "html_url": "https://forge.test/cc/demo/pulls/7", "head": map[string]any{"ref": "deardev/issue-42-fix-auth-race"}},
+					{"number": prNumber, "state": "open", "html_url": "https://forge.test/cc/demo/pulls/7", "head": map[string]any{"ref": "deardev/issue-42-fix-auth-race"}, "base": map[string]any{"ref": "main"}},
 				})
 			}
 		case r.Method == "POST" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":
@@ -165,6 +168,15 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 				"number":   prNumber,
 				"html_url": "https://forge.test/cc/demo/pulls/7",
 				"head":     map[string]any{"ref": "deardev/issue-42-fix-auth-race"},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls/7":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   7,
+				"state":    "open",
+				"merged":   false,
+				"html_url": "https://forge.test/cc/demo/pulls/7",
+				"head":     map[string]any{"ref": "deardev/issue-42-fix-auth-race"},
+				"base":     map[string]any{"ref": "main"},
 			})
 		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls/7/reviews":
 			_ = json.NewEncoder(w).Encode(prReviews)
@@ -424,6 +436,8 @@ git commit -m "ok" >/dev/null
 			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/repos/cc/demo/issues/%d/labels/", &num)
 			removedLabels[num]++
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls/99":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 99, "state": "open", "merged": false, "html_url": "https://forge.test/cc/demo/pulls/99"})
 		case r.Method == "GET" && (strings.HasSuffix(r.URL.Path, "/assets") || strings.HasSuffix(r.URL.Path, "/comments") || strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/reviews")):
 			_, _ = w.Write([]byte("[]"))
 		case r.Method == "POST" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":

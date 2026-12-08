@@ -16,7 +16,12 @@ import (
 	"time"
 )
 
-const defaultHTTPTimeout = 30 * time.Second
+const (
+	defaultHTTPTimeout = 30 * time.Second
+	maxAttachmentBytes = 256 << 20 // 256 MiB safety limit
+	defaultPageSize    = 50
+	maxPaginationPages = 20
+)
 
 // APIError represents a non-2xx HTTP response from the Forgejo API.
 type APIError struct {
@@ -176,22 +181,28 @@ func (c *PRReviewComment) UnmarshalJSON(data []byte) error {
 
 // Client is a Forgejo REST API v1 HTTP client.
 type Client struct {
-	baseURL    string
-	baseParsed *url.URL
-	token      string
-	httpClient *http.Client
+	baseURL        string
+	baseParsed     *url.URL
+	token          string
+	httpClient     *http.Client
+	downloadClient *http.Client
 }
 
 // NewClient constructs a Forgejo REST API v1 client.
 func NewClient(baseURL, token string) *Client {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	parsed, _ := url.Parse(trimmed)
+	dlTransport := http.DefaultTransport.(*http.Transport).Clone()
+	dlTransport.ResponseHeaderTimeout = defaultHTTPTimeout
 	return &Client{
 		baseURL:    trimmed,
 		baseParsed: parsed,
 		token:      token,
 		httpClient: &http.Client{
 			Timeout: defaultHTTPTimeout,
+		},
+		downloadClient: &http.Client{
+			Transport: dlTransport,
 		},
 	}
 }
@@ -208,22 +219,38 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 	return u.Username, nil
 }
 
-// ListOpenIssuesByLabel lists open issues (excluding PRs) matching the given label.
+// ListOpenIssuesByLabel lists all open issues (excluding PRs) matching the given label across pages.
 func (c *Client) ListOpenIssuesByLabel(ctx context.Context, owner, repo, label string) ([]Issue, error) {
-	q := url.Values{}
-	q.Set("state", "open")
-	q.Set("type", "issues")
-	if label != "" {
-		q.Set("labels", label)
-	}
-	q.Set("limit", "50")
+	var all []Issue
+	seen := make(map[int]struct{})
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("state", "open")
+		q.Set("type", "issues")
+		if label != "" {
+			q.Set("labels", label)
+		}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
 
-	path := repoBasePath(owner, repo) + "/issues?" + q.Encode()
-	var issues []Issue
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &issues); err != nil {
-		return nil, fmt.Errorf("list open issues for %s/%s: %w", owner, repo, err)
+		path := repoBasePath(owner, repo) + "/issues?" + q.Encode()
+		var batch []Issue
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, fmt.Errorf("list open issues for %s/%s: %w", owner, repo, err)
+		}
+		added := 0
+		for _, iss := range batch {
+			if _, dup := seen[iss.Number]; !dup {
+				seen[iss.Number] = struct{}{}
+				all = append(all, iss)
+				added++
+			}
+		}
+		if len(batch) < defaultPageSize || added == 0 {
+			break
+		}
 	}
-	return issues, nil
+	return all, nil
 }
 
 // GetIssue fetches a single issue by number.
@@ -244,8 +271,17 @@ func (c *Client) CreateIssue(ctx context.Context, owner, repo, title, body strin
 		if err != nil {
 			return nil, fmt.Errorf("create issue in %s/%s: %w", owner, repo, err)
 		}
+		var orgLabels []Label
+		var orgLoaded bool
 		for _, name := range labelNames {
 			id, ok := findLabelID(repoLabels, name)
+			if !ok {
+				if !orgLoaded {
+					orgLoaded = true
+					orgLabels, _ = c.listOrgLabels(ctx, owner)
+				}
+				id, ok = findLabelID(orgLabels, name)
+			}
 			if !ok {
 				return nil, fmt.Errorf("create issue in %s/%s: label %q not found", owner, repo, name)
 			}
@@ -307,14 +343,32 @@ func (c *Client) ListIssueAttachments(ctx context.Context, owner, repo string, n
 	return assets, nil
 }
 
-// ListIssueComments lists comments on an issue.
+// ListIssueComments lists all comments on an issue across pages.
 func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]Comment, error) {
-	path := fmt.Sprintf("%s/issues/%d/comments", repoBasePath(owner, repo), number)
-	var comments []Comment
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &comments); err != nil {
-		return nil, fmt.Errorf("list comments for %s/%s#%d: %w", owner, repo, number, err)
+	var all []Comment
+	seen := make(map[int64]struct{})
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+		path := fmt.Sprintf("%s/issues/%d/comments?%s", repoBasePath(owner, repo), number, q.Encode())
+		var batch []Comment
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, fmt.Errorf("list comments for %s/%s#%d: %w", owner, repo, number, err)
+		}
+		added := 0
+		for _, cm := range batch {
+			if _, dup := seen[cm.ID]; !dup {
+				seen[cm.ID] = struct{}{}
+				all = append(all, cm)
+				added++
+			}
+		}
+		if len(batch) < defaultPageSize || added == 0 {
+			break
+		}
 	}
-	return comments, nil
+	return all, nil
 }
 
 // GetIssueComment fetches a single issue comment by comment ID.
@@ -337,14 +391,24 @@ func (c *Client) ListCommentAttachments(ctx context.Context, owner, repo string,
 	return assets, nil
 }
 
-// ListCommentReactions lists reactions on a specific comment.
+// ListCommentReactions lists all reactions on a specific comment across pages.
 func (c *Client) ListCommentReactions(ctx context.Context, owner, repo string, commentID int64) ([]Reaction, error) {
-	path := fmt.Sprintf("%s/issues/comments/%d/reactions", repoBasePath(owner, repo), commentID)
-	var reactions []Reaction
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &reactions); err != nil {
-		return nil, fmt.Errorf("list reactions for comment %d in %s/%s: %w", commentID, owner, repo, err)
+	var all []Reaction
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+		path := fmt.Sprintf("%s/issues/comments/%d/reactions?%s", repoBasePath(owner, repo), commentID, q.Encode())
+		var batch []Reaction
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, fmt.Errorf("list reactions for comment %d in %s/%s: %w", commentID, owner, repo, err)
+		}
+		all = append(all, batch...)
+		if len(batch) < defaultPageSize {
+			break
+		}
 	}
-	return reactions, nil
+	return all, nil
 }
 
 // DownloadAttachment downloads downloadURL to destPath, attaching the Forgejo token
@@ -355,7 +419,17 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 		return 0, fmt.Errorf("parse attachment url %q: %w", downloadURL, err)
 	}
 	if parsed.Scheme == "" && parsed.Host == "" && c.baseParsed != nil {
-		parsed = c.baseParsed.ResolveReference(parsed)
+		basePath := strings.TrimRight(c.baseParsed.Path, "/")
+		if basePath != "" && strings.HasPrefix(parsed.Path, "/") && !strings.HasPrefix(parsed.Path, basePath+"/") {
+			joined, jerr := url.Parse(c.baseURL + parsed.RequestURI())
+			if jerr == nil {
+				parsed = joined
+			} else {
+				parsed = c.baseParsed.ResolveReference(parsed)
+			}
+		} else {
+			parsed = c.baseParsed.ResolveReference(parsed)
+		}
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return 0, fmt.Errorf("download attachment %q: unsupported scheme %q", downloadURL, parsed.Scheme)
@@ -369,7 +443,11 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 		req.Header.Set("Authorization", "token "+c.token)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	dlClient := c.downloadClient
+	if dlClient == nil {
+		dlClient = c.httpClient
+	}
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("download attachment %q: %w", parsed.String(), err)
 	}
@@ -401,10 +479,13 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 		}
 	}()
 
-	written, copyErr := io.Copy(tmp, resp.Body)
+	written, copyErr := io.Copy(tmp, io.LimitReader(resp.Body, maxAttachmentBytes+1))
 	closeErr := tmp.Close()
 	if copyErr != nil {
 		return 0, fmt.Errorf("write attachment %q: %w", destPath, copyErr)
+	}
+	if written > maxAttachmentBytes {
+		return 0, fmt.Errorf("attachment %q exceeds maximum size limit (%d bytes)", destPath, maxAttachmentBytes)
 	}
 	if closeErr != nil {
 		return 0, fmt.Errorf("close attachment %q: %w", destPath, closeErr)
@@ -417,31 +498,67 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 	return written, nil
 }
 
-// FindPRByHeadBranch searches pull requests for one whose Head.Ref matches headBranch.
-// Returns (nil, nil) if no matching pull request exists.
-func (c *Client) FindPRByHeadBranch(ctx context.Context, owner, repo, headBranch string) (*PullRequest, error) {
-	q := url.Values{}
-	q.Set("state", "all")
-	q.Set("limit", "50")
+// FindOpenPRByHeadBranch searches open pull requests across pages for one matching headBranch
+// (and optional baseBranch when non-empty). Returns (nil, nil) if none exists.
+func (c *Client) FindOpenPRByHeadBranch(ctx context.Context, owner, repo, headBranch, baseBranch string) (*PullRequest, error) {
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("state", "open")
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
 
-	path := repoBasePath(owner, repo) + "/pulls?" + q.Encode()
-	var prs []PullRequest
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &prs); err != nil {
-		return nil, fmt.Errorf("find pull request by head %q in %s/%s: %w", headBranch, owner, repo, err)
-	}
-
-	var fallback *PullRequest
-	for i := range prs {
-		if prs[i].Head.Ref != headBranch {
-			continue
+		path := repoBasePath(owner, repo) + "/pulls?" + q.Encode()
+		var prs []PullRequest
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			return nil, fmt.Errorf("find open pull request by head %q in %s/%s: %w", headBranch, owner, repo, err)
 		}
-		if prs[i].State == "open" {
+		for i := range prs {
+			if prs[i].Head.Ref != headBranch {
+				continue
+			}
+			if baseBranch != "" && prs[i].Base.Ref != "" && prs[i].Base.Ref != baseBranch {
+				continue
+			}
 			pr := prs[i]
 			return &pr, nil
 		}
-		if fallback == nil {
-			pr := prs[i]
-			fallback = &pr
+		if len(prs) < defaultPageSize {
+			break
+		}
+	}
+	return nil, nil
+}
+
+// FindPRByHeadBranch searches pull requests across pages for one whose Head.Ref matches headBranch,
+// preferring open PRs. Returns (nil, nil) if no matching pull request exists.
+func (c *Client) FindPRByHeadBranch(ctx context.Context, owner, repo, headBranch string) (*PullRequest, error) {
+	var fallback *PullRequest
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("state", "all")
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+
+		path := repoBasePath(owner, repo) + "/pulls?" + q.Encode()
+		var prs []PullRequest
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			return nil, fmt.Errorf("find pull request by head %q in %s/%s: %w", headBranch, owner, repo, err)
+		}
+		for i := range prs {
+			if prs[i].Head.Ref != headBranch {
+				continue
+			}
+			if prs[i].State == "open" {
+				pr := prs[i]
+				return &pr, nil
+			}
+			if fallback == nil {
+				pr := prs[i]
+				fallback = &pr
+			}
+		}
+		if len(prs) < defaultPageSize {
+			break
 		}
 	}
 	return fallback, nil
@@ -479,24 +596,60 @@ func (c *Client) CreatePR(ctx context.Context, owner, repo, title, body, head, b
 	return &pr, nil
 }
 
-// ListPRReviews lists reviews submitted on a pull request.
+// ListPRReviews lists all reviews submitted on a pull request across pages.
 func (c *Client) ListPRReviews(ctx context.Context, owner, repo string, prNumber int) ([]PRReview, error) {
-	path := fmt.Sprintf("%s/pulls/%d/reviews", repoBasePath(owner, repo), prNumber)
-	var reviews []PRReview
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &reviews); err != nil {
-		return nil, fmt.Errorf("list reviews for %s/%s#%d: %w", owner, repo, prNumber, err)
+	var all []PRReview
+	seen := make(map[int64]struct{})
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+		path := fmt.Sprintf("%s/pulls/%d/reviews?%s", repoBasePath(owner, repo), prNumber, q.Encode())
+		var batch []PRReview
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, fmt.Errorf("list reviews for %s/%s#%d: %w", owner, repo, prNumber, err)
+		}
+		added := 0
+		for _, rev := range batch {
+			if _, dup := seen[rev.ID]; !dup {
+				seen[rev.ID] = struct{}{}
+				all = append(all, rev)
+				added++
+			}
+		}
+		if len(batch) < defaultPageSize || added == 0 {
+			break
+		}
 	}
-	return reviews, nil
+	return all, nil
 }
 
-// ListPRReviewComments lists inline review comments for a specific PR review.
+// ListPRReviewComments lists all inline review comments for a specific PR review across pages.
 func (c *Client) ListPRReviewComments(ctx context.Context, owner, repo string, prNumber int, reviewID int64) ([]PRReviewComment, error) {
-	path := fmt.Sprintf("%s/pulls/%d/reviews/%d/comments", repoBasePath(owner, repo), prNumber, reviewID)
-	var comments []PRReviewComment
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &comments); err != nil {
-		return nil, fmt.Errorf("list review comments for %s/%s#%d review %d: %w", owner, repo, prNumber, reviewID, err)
+	var all []PRReviewComment
+	seen := make(map[int64]struct{})
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+		path := fmt.Sprintf("%s/pulls/%d/reviews/%d/comments?%s", repoBasePath(owner, repo), prNumber, reviewID, q.Encode())
+		var batch []PRReviewComment
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, fmt.Errorf("list review comments for %s/%s#%d review %d: %w", owner, repo, prNumber, reviewID, err)
+		}
+		added := 0
+		for _, cm := range batch {
+			if _, dup := seen[cm.ID]; !dup {
+				seen[cm.ID] = struct{}{}
+				all = append(all, cm)
+				added++
+			}
+		}
+		if len(batch) < defaultPageSize || added == 0 {
+			break
+		}
 	}
-	return comments, nil
+	return all, nil
 }
 
 // HasReactionByAllowedUser reports whether any reaction matches reactionName
@@ -543,6 +696,34 @@ func (c *Client) listRepoLabels(ctx context.Context, owner, repo string) ([]Labe
 			}
 		}
 		if len(batch) < pageLimit || added == 0 {
+			break
+		}
+	}
+	return all, nil
+}
+
+func (c *Client) listOrgLabels(ctx context.Context, org string) ([]Label, error) {
+	var all []Label
+	seen := make(map[int64]struct{})
+	for page := 1; page <= maxPaginationPages; page++ {
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(defaultPageSize))
+		path := "/api/v1/orgs/" + url.PathEscape(org) + "/labels?" + q.Encode()
+
+		var batch []Label
+		if err := c.doJSON(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, lbl := range batch {
+			if _, exists := seen[lbl.ID]; !exists {
+				seen[lbl.ID] = struct{}{}
+				all = append(all, lbl)
+				added++
+			}
+		}
+		if len(batch) < defaultPageSize || added == 0 {
 			break
 		}
 	}

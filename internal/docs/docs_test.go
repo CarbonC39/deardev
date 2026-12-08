@@ -113,7 +113,7 @@ func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 
 func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 	fetcher := NewFetcher("", "", "")
-	if fetcher.rcloneBin != "rclone" || fetcher.gdriveRemote != "gdrive" || fetcher.exportFormat != "md" {
+	if fetcher.rcloneBin != "rclone" || fetcher.gdriveRemote != "gdrive" || fetcher.exportFormat != "md,xlsx,pptx,svg" {
 		t.Fatalf("unexpected defaults: %+v", fetcher)
 	}
 
@@ -122,15 +122,18 @@ func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 			var outDir string
 			switch args[0] {
 			case "backend":
-				// backend copyid gdrive: <fileID> <tempSubDir> --drive-export-formats md
-				outDir = args[4]
+				// backend copyid --drive-export-formats <fmt> -- gdrive: <fileID> <tempSubDir>/
+				outDir = args[7]
+				if !strings.HasSuffix(outDir, "/") {
+					return nil, []byte("dest dir must end with /"), errors.New("missing trailing slash")
+				}
 				// Both Google Docs export as "spec.md" to trigger collision!
-				if err := os.WriteFile(filepath.Join(outDir, "spec.md"), []byte("content-"+args[3]), 0o644); err != nil {
+				if err := os.WriteFile(filepath.Join(outDir, "spec.md"), []byte("content-"+args[6]), 0o644); err != nil {
 					return nil, nil, err
 				}
 			case "copy":
-				// copy <remotePath> <tempSubDir> --drive-export-formats md
-				outDir = args[2]
+				// copy --drive-export-formats <fmt> -- <remotePath> <tempSubDir>
+				outDir = args[5]
 				if err := os.WriteFile(filepath.Join(outDir, "notes.txt"), []byte("rclone-notes"), 0o644); err != nil {
 					return nil, nil, err
 				}
@@ -201,16 +204,16 @@ func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 	if len(runner.calls) != 3 {
 		t.Fatalf("calls = %d, want 3", len(runner.calls))
 	}
-	wantCall0 := []string{"backend", "copyid", "gdrive:", "1234567890abcdef"}
+	wantCall0 := []string{"backend", "copyid", "--drive-export-formats", "md,xlsx,pptx,svg", "--", "gdrive:", "1234567890abcdef"}
 	for i, w := range wantCall0 {
 		if runner.calls[0].args[i] != w {
 			t.Errorf("call[0].args[%d] = %q, want %q", i, runner.calls[0].args[i], w)
 		}
 	}
-	if runner.calls[0].args[5] != "--drive-export-formats" || runner.calls[0].args[6] != "md" {
-		t.Errorf("unexpected export format args: %v", runner.calls[0].args)
+	if !strings.HasSuffix(runner.calls[0].args[7], "/") {
+		t.Errorf("copyid destination must end with '/': %v", runner.calls[0].args)
 	}
-	if runner.calls[2].args[0] != "copy" || runner.calls[2].args[1] != "gdrive:Plans/notes.txt" {
+	if runner.calls[2].args[0] != "copy" || runner.calls[2].args[4] != "gdrive:Plans/notes.txt" {
 		t.Errorf("unexpected rclone copy args: %v", runner.calls[2].args)
 	}
 }
@@ -222,9 +225,9 @@ func TestFetcher_PullSingle(t *testing.T) {
 			fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
 				var outDir string
 				if args[0] == "backend" {
-					outDir = args[4]
+					outDir = args[7]
 				} else {
-					outDir = args[2]
+					outDir = args[5]
 				}
 				return nil, nil, os.WriteFile(filepath.Join(outDir, filename), []byte(content), 0o644)
 			},

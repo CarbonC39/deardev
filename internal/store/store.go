@@ -301,7 +301,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (*Task, error) {
 
 // GetTaskByRepoIssue fetches the most recently updated task for the given repository and issue number.
 func (s *Store) GetTaskByRepoIssue(ctx context.Context, repo string, issueNum int) (*Task, error) {
-	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? AND issue_number = ? ORDER BY updated_at DESC LIMIT 1`
+	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE AND issue_number = ? ORDER BY updated_at DESC LIMIT 1`
 	t, err := scanTask(s.db.QueryRowContext(ctx, q, repo, issueNum))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

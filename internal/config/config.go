@@ -124,7 +124,7 @@ type OpencodeConfig struct {
 	Model      string   `toml:"model"`
 	Agent      string   `toml:"agent"`
 	Auto       *bool    `toml:"auto"`
-	Standalone bool     `toml:"standalone"`
+	Standalone *bool    `toml:"standalone"`
 	ExtraArgs  []string `toml:"extra_args"`
 }
 
@@ -181,6 +181,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return nil, fmt.Errorf("parse config %s: unknown configuration key(s): %s", path, strings.Join(keys, ", "))
+	}
+
 	cfg.applyDefaults(&md)
 	cfg.expandPaths()
 
@@ -235,7 +243,7 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 		c.Docs.GDriveRemote = "gdrive"
 	}
 	if strings.TrimSpace(c.Docs.ExportFormat) == "" {
-		c.Docs.ExportFormat = "md"
+		c.Docs.ExportFormat = "md,xlsx,pptx,svg"
 	}
 
 	// Matrix normalization.
@@ -263,6 +271,9 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 	if c.Runners.Opencode.Auto == nil {
 		c.Runners.Opencode.Auto = boolPtr(true)
 	}
+	if c.Runners.Opencode.Standalone == nil {
+		c.Runners.Opencode.Standalone = boolPtr(true)
+	}
 
 	// Power defaults.
 	if c.Power.Enabled == nil {
@@ -281,7 +292,7 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 		c.Power.CheckDesktopIdle = boolPtr(true)
 	}
 	if c.Power.WatchProcesses == nil {
-		c.Power.WatchProcesses = []string{"agy", "codex", "opencode", "nvim", "git", "rclone", "nix"}
+		c.Power.WatchProcesses = []string{"agy", "codex", "opencode", "nvim", "rclone", "nix"}
 	}
 	if strings.TrimSpace(c.Power.PoweroffCmd) == "" {
 		c.Power.PoweroffCmd = "systemctl poweroff"
@@ -305,18 +316,45 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 }
 
 func (c *Config) expandPaths() {
-	c.DataDir = expandHome(c.DataDir)
-	c.SocketPath = expandHome(c.SocketPath)
-	c.Forgejo.TokenFile = expandHome(c.Forgejo.TokenFile)
-	c.Matrix.AccessTokenFile = expandHome(c.Matrix.AccessTokenFile)
+	c.DataDir = absExpand(c.DataDir)
+	c.SocketPath = absExpand(c.SocketPath)
+	c.Forgejo.TokenFile = absExpand(c.Forgejo.TokenFile)
+	c.Matrix.AccessTokenFile = absExpand(c.Matrix.AccessTokenFile)
+	c.Docs.RcloneBin = expandBinaryPath(c.Docs.RcloneBin)
+	c.Runners.Agy.Bin = expandBinaryPath(c.Runners.Agy.Bin)
+	c.Runners.Codex.Bin = expandBinaryPath(c.Runners.Codex.Bin)
+	c.Runners.Opencode.Bin = expandBinaryPath(c.Runners.Opencode.Bin)
 	for i := range c.Repos {
-		c.Repos[i].LocalPath = expandHome(c.Repos[i].LocalPath)
+		c.Repos[i].LocalPath = absExpand(c.Repos[i].LocalPath)
 	}
+}
+
+func absExpand(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = expandHome(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+func expandBinaryPath(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "~") {
+		return expandHome(p)
+	}
+	return p
 }
 
 func (c *Config) validate() error {
 	if c.MaxConcurrentTasks < 1 {
 		return fmt.Errorf("max_concurrent_tasks must be >= 1, got %d", c.MaxConcurrentTasks)
+	}
+	if !isValidAgentName(c.DefaultAgent) {
+		return fmt.Errorf("default_agent %q must be one of agy, codex, opencode", c.DefaultAgent)
 	}
 	if c.Forgejo.PollInterval < 0 {
 		return fmt.Errorf("forgejo.poll_interval must be >= 0, got %s", c.Forgejo.PollInterval)
@@ -336,6 +374,11 @@ func (c *Config) validate() error {
 		if strings.TrimSpace(c.Matrix.RoomID) == "" {
 			return errors.New("matrix.room_id is required when matrix.enabled is true")
 		}
+		if strings.TrimSpace(c.Matrix.AccessToken) == "" &&
+			strings.TrimSpace(c.Matrix.AccessTokenEnv) == "" &&
+			strings.TrimSpace(c.Matrix.AccessTokenFile) == "" {
+			return errors.New("matrix access token (access_token, access_token_env, or access_token_file) is required when matrix.enabled is true")
+		}
 	} else if c.Matrix.HomeserverURL != "" {
 		if err := validateHTTPURL(c.Matrix.HomeserverURL); err != nil {
 			return fmt.Errorf("matrix.homeserver_url: %w", err)
@@ -347,6 +390,8 @@ func (c *Config) validate() error {
 	if c.Power.IdleThreshold < 0 {
 		return fmt.Errorf("power.idle_threshold must be >= 0, got %s", c.Power.IdleThreshold)
 	}
+	seenNames := make(map[string]struct{}, len(c.Repos))
+	seenAliases := make(map[string]struct{}, len(c.Repos))
 	for i, r := range c.Repos {
 		name := strings.TrimSpace(r.Name)
 		if name == "" {
@@ -356,8 +401,32 @@ func (c *Config) validate() error {
 		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 			return fmt.Errorf("repos[%d].name %q must be in owner/repo format", i, r.Name)
 		}
+		lowerName := strings.ToLower(name)
+		if _, dup := seenNames[lowerName]; dup {
+			return fmt.Errorf("repos[%d].name %q is duplicated", i, r.Name)
+		}
+		seenNames[lowerName] = struct{}{}
+		if alias := strings.TrimSpace(r.Alias); alias != "" {
+			lowerAlias := strings.ToLower(alias)
+			if _, dup := seenAliases[lowerAlias]; dup {
+				return fmt.Errorf("repos[%d].alias %q is duplicated", i, r.Alias)
+			}
+			seenAliases[lowerAlias] = struct{}{}
+		}
+		if strings.TrimSpace(r.DefaultAgent) != "" && !isValidAgentName(r.DefaultAgent) {
+			return fmt.Errorf("repos[%d].default_agent %q must be one of agy, codex, opencode", i, r.DefaultAgent)
+		}
 	}
 	return nil
+}
+
+func isValidAgentName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "agy", "codex", "opencode":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateHTTPURL(raw string) error {
@@ -377,7 +446,7 @@ func ResolveSecret(direct, envVar, filePath string) (string, error) {
 	if s := strings.TrimSpace(direct); s != "" {
 		return s, nil
 	}
-	if envVar = strings.TrimSpace(envVar); envVar != "" {
+	if envVar = strings.TrimPrefix(strings.TrimSpace(envVar), "$"); envVar != "" {
 		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
 			return v, nil
 		}
@@ -429,12 +498,16 @@ func (c *Config) ResolveRepo(query string) (*RepoConfig, bool) {
 			return &c.Repos[i], true
 		}
 	}
-	// 3. Short repo name match (after "/").
+	// 3. Short repo name match (after "/") — only if unambiguous.
+	var shortMatches []*RepoConfig
 	for i := range c.Repos {
 		name := strings.TrimSpace(c.Repos[i].Name)
 		if _, short, ok := strings.Cut(name, "/"); ok && strings.EqualFold(short, q) {
-			return &c.Repos[i], true
+			shortMatches = append(shortMatches, &c.Repos[i])
 		}
+	}
+	if len(shortMatches) == 1 {
+		return shortMatches[0], true
 	}
 
 	return nil, false
