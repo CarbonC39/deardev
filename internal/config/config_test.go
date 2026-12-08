@@ -113,6 +113,19 @@ local_path = "~/src/deardev"
 		t.Errorf("IgnoreSections = %v, want empty slice by default", cfg.Forgejo.IgnoreSections)
 	}
 
+	// Verify explicit empty trigger_label disables label triggering instead of reverting to "ai".
+	noLabelPath := filepath.Join(tmp, "nolabel.toml")
+	if err := os.WriteFile(noLabelPath, []byte("[forgejo]\ntrigger_label = \"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noLabelCfg, err := Load(noLabelPath)
+	if err != nil {
+		t.Fatalf("Load nolabel.toml: %v", err)
+	}
+	if noLabelCfg.Forgejo.TriggerLabel != "" {
+		t.Errorf("explicit empty trigger_label = %q, want empty", noLabelCfg.Forgejo.TriggerLabel)
+	}
+
 	if cfg.Docs.RcloneBin != "rclone" || cfg.Docs.GDriveRemote != "gdrive" || cfg.Docs.ExportFormat != "md" {
 		t.Errorf("unexpected Docs defaults: %+v", cfg.Docs)
 	}

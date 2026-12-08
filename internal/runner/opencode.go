@@ -88,7 +88,7 @@ func (r *OpencodeRunner) buildArgs(sessionID string, req RunRequest) []string {
 		args = append(args, "-s", sessionID)
 	}
 	if req.Prompt != "" {
-		args = append(args, req.Prompt)
+		args = append(args, "--", req.Prompt)
 	}
 	return args
 }

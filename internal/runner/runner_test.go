@@ -127,9 +127,9 @@ echo "stderr diagnostic line" >&2
 	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
 	assertNoDangerousFlags(t, gotArgs)
 	wantArgs := []string{
-		"-p", "--output-format", "stream-json", "--mode", "auto",
+		"--output-format", "stream-json", "--mode", "auto",
 		"--model", "override-model", "--effort", "high", "--agent", "coder",
-		"--disable-slash-commands", "Implement feature X",
+		"--disable-slash-commands", "-p=Implement feature X",
 	}
 	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
 		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
@@ -180,8 +180,8 @@ echo "stderr diagnostic line" >&2
 	}
 	rawArgs, _ = os.ReadFile(argsFile)
 	gotResumeArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
-	if !strings.Contains(strings.Join(gotResumeArgs, " "), "-r conv-abc-123 Continue work") {
-		t.Fatalf("resume args missing -r sessionID: %v", gotResumeArgs)
+	if !strings.Contains(strings.Join(gotResumeArgs, " "), "-r conv-abc-123 -p=Continue work") {
+		t.Fatalf("resume args missing -r sessionID and -p=<prompt>: %v", gotResumeArgs)
 	}
 
 	if _, err := r.Resume(context.Background(), "", RunRequest{}); err == nil {
@@ -359,7 +359,7 @@ echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Open
 	assertNoDangerousFlags(t, gotArgs)
 	wantArgs := []string{
 		"run", "--format", "json", "--auto", "--standalone",
-		"-m", "openai/gpt-5", "--agent", "build", "--thinking", "Refactor module",
+		"-m", "openai/gpt-5", "--agent", "build", "--thinking", "--", "Refactor module",
 	}
 	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
 		t.Fatalf("opencode args = %v, want %v", gotArgs, wantArgs)
@@ -378,7 +378,7 @@ echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Open
 	}
 	rawArgs2, _ := os.ReadFile(argsFile)
 	gotArgs2 := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
-	if !strings.Contains(strings.Join(gotArgs2, " "), "-s ses_op_777 Continue") {
+	if !strings.Contains(strings.Join(gotArgs2, " "), "-s ses_op_777 -- Continue") {
 		t.Fatalf("opencode resume args missing -s sessionID: %v", gotArgs2)
 	}
 

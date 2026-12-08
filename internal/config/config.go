@@ -176,11 +176,12 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
+	md, err := toml.Decode(string(data), cfg)
+	if err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
-	cfg.applyDefaults()
+	cfg.applyDefaults(&md)
 	cfg.expandPaths()
 
 	if err := cfg.validate(); err != nil {
@@ -190,7 +191,7 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func (c *Config) applyDefaults() {
+func (c *Config) applyDefaults(md *toml.MetaData) {
 	if strings.TrimSpace(c.DataDir) == "" {
 		c.DataDir = "~/.local/share/deardev"
 	}
@@ -213,7 +214,7 @@ func (c *Config) applyDefaults() {
 	if c.Forgejo.PollInterval == 0 {
 		c.Forgejo.PollInterval = Duration(20 * time.Second)
 	}
-	if strings.TrimSpace(c.Forgejo.TriggerLabel) == "" {
+	if (md == nil || !md.IsDefined("forgejo", "trigger_label")) && strings.TrimSpace(c.Forgejo.TriggerLabel) == "" {
 		c.Forgejo.TriggerLabel = "ai"
 	}
 	if c.Forgejo.RemoveTriggerLabel == nil {

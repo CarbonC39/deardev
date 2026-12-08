@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,8 @@ import (
 const (
 	kvMatrixNextBatch = "matrix:next_batch"
 	kvLastReviewPref  = "forgejo:last_review:"
+	kvLabelInitPref   = "forgejo:label_init:"
+	kvLabelSeenPref   = "forgejo:label_seen:"
 )
 
 type activeExecution struct {
@@ -349,44 +353,117 @@ func (o *Orchestrator) PollForgejoOnce(ctx context.Context) {
 		}
 
 		if triggerLabel != "" {
-			issues, err := o.forgejo.ListOpenIssuesByLabel(ctx, owner, repo, triggerLabel)
-			if err != nil {
-				o.logger.Printf("forgejo poll issues (%s): %v", repoCfg.Name, err)
-			} else {
-				for _, iss := range issues {
-					if iss.PullRequest != nil {
-						continue
-					}
-					taskID := store.MakeTaskID(repoCfg.Name, iss.Number)
-					if o.isTaskBusy(ctx, taskID) {
-						continue
-					}
-					if !o.isAuthorizedForIssue(ctx, owner, repo, iss) {
-						continue
-					}
-					// Remove trigger label immediately if configured so it won't re-trigger on next poll.
-					if config.BoolVal(o.cfg.Forgejo.RemoveTriggerLabel, true) {
-						if err := o.forgejo.RemoveIssueLabelByName(ctx, owner, repo, iss.Number, triggerLabel); err != nil {
-							o.logger.Printf("remove trigger label %q on %s#%d: %v", triggerLabel, repoCfg.Name, iss.Number, err)
-						}
-					}
-					if _, err := o.RunTask(ctx, ipc.RunTaskRequest{
-						Repo:         repoCfg.Name,
-						IssueNumber:  iss.Number,
-						AutoShutdown: repoCfg.AutoShutdown,
-					}); err != nil {
-						o.logger.Printf("auto-dispatch %s#%d failed: %v", repoCfg.Name, iss.Number, err)
-						o.notifyMatrix(ctx,
-							fmt.Sprintf("⚠️ Could not dispatch %s#%d: %v", repoCfg.Name, iss.Number, err),
-							fmt.Sprintf("⚠️ Could not dispatch %s: %s", matrix.FormatBold(fmt.Sprintf("%s#%d", repoCfg.Name, iss.Number)), matrix.EscapeHTML(err.Error())),
-						)
-					}
-				}
-			}
+			o.pollTriggerLabelForRepo(ctx, repoCfg, owner, repo, triggerLabel)
 		}
 
 		o.pollPRReviewsForRepo(ctx, repoCfg, owner, repo)
 	}
+}
+
+func (o *Orchestrator) pollTriggerLabelForRepo(ctx context.Context, repoCfg config.RepoConfig, owner, repo, triggerLabel string) {
+	issues, err := o.forgejo.ListOpenIssuesByLabel(ctx, owner, repo, triggerLabel)
+	if err != nil {
+		o.logger.Printf("forgejo poll issues (%s): %v", repoCfg.Name, err)
+		return
+	}
+
+	currentSet := make(map[int]struct{}, len(issues))
+	var openIssues []forgejo.Issue
+	for _, iss := range issues {
+		if iss.PullRequest != nil {
+			continue
+		}
+		currentSet[iss.Number] = struct{}{}
+		openIssues = append(openIssues, iss)
+	}
+
+	initKey := kvLabelInitPref + repoCfg.Name
+	seenKey := kvLabelSeenPref + repoCfg.Name
+
+	// Cold start for a repo: record pre-existing labeled issues as baseline so
+	// existing tags are never ambushed and auto-dispatched on first startup.
+	if _, initialized, err := o.store.GetKV(ctx, initKey); err == nil && !initialized {
+		_ = o.saveIntSetKV(ctx, seenKey, currentSet)
+		_ = o.store.SetKV(ctx, initKey, "1")
+		if len(currentSet) > 0 {
+			nums := formatIssueNumbers(currentSet)
+			msg := fmt.Sprintf("Initial sync for %s: skipped %d pre-existing %q-labeled issue(s) (%s). Re-apply the label or use !run to dispatch.",
+				repoCfg.Name, len(currentSet), triggerLabel, nums)
+			o.logger.Print(msg)
+			o.notifyMatrix(ctx, "ℹ️ "+msg, "ℹ️ "+matrix.EscapeHTML(msg))
+		}
+		return
+	}
+
+	prevSet := o.loadIntSetKV(ctx, seenKey)
+	_ = o.saveIntSetKV(ctx, seenKey, currentSet)
+
+	for _, iss := range openIssues {
+		// Edge-triggered: skip issues that already had the label on the previous poll.
+		if _, alreadySeen := prevSet[iss.Number]; alreadySeen {
+			continue
+		}
+		taskID := store.MakeTaskID(repoCfg.Name, iss.Number)
+		if o.isTaskBusy(ctx, taskID) {
+			continue
+		}
+		if !o.isAuthorizedForIssue(ctx, owner, repo, iss) {
+			continue
+		}
+		if _, err := o.RunTask(ctx, ipc.RunTaskRequest{
+			Repo:         repoCfg.Name,
+			IssueNumber:  iss.Number,
+			AutoShutdown: repoCfg.AutoShutdown,
+		}); err != nil {
+			o.logger.Printf("auto-dispatch %s#%d failed: %v", repoCfg.Name, iss.Number, err)
+			o.notifyMatrix(ctx,
+				fmt.Sprintf("⚠️ Could not dispatch %s#%d: %v", repoCfg.Name, iss.Number, err),
+				fmt.Sprintf("⚠️ Could not dispatch %s: %s", matrix.FormatBold(fmt.Sprintf("%s#%d", repoCfg.Name, iss.Number)), matrix.EscapeHTML(err.Error())),
+			)
+		}
+	}
+}
+
+func (o *Orchestrator) loadIntSetKV(ctx context.Context, key string) map[int]struct{} {
+	set := make(map[int]struct{})
+	raw, ok, err := o.store.GetKV(ctx, key)
+	if err != nil || !ok || raw == "" {
+		return set
+	}
+	var nums []int
+	if err := json.Unmarshal([]byte(raw), &nums); err != nil {
+		return set
+	}
+	for _, n := range nums {
+		set[n] = struct{}{}
+	}
+	return set
+}
+
+func (o *Orchestrator) saveIntSetKV(ctx context.Context, key string, set map[int]struct{}) error {
+	nums := make([]int, 0, len(set))
+	for n := range set {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	raw, err := json.Marshal(nums)
+	if err != nil {
+		return err
+	}
+	return o.store.SetKV(ctx, key, string(raw))
+}
+
+func formatIssueNumbers(set map[int]struct{}) string {
+	nums := make([]int, 0, len(set))
+	for n := range set {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	parts := make([]string, len(nums))
+	for i, n := range nums {
+		parts[i] = fmt.Sprintf("#%d", n)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (o *Orchestrator) isAuthorizedForIssue(ctx context.Context, owner, repo string, iss forgejo.Issue) bool {
@@ -1631,9 +1708,30 @@ func (o *Orchestrator) finalizeSuccess(ctx context.Context, repoCfg *config.Repo
 		t.DiffStat = diff
 	}
 
-	if o.forgejo != nil && config.BoolVal(repoCfg.AutoCreatePR, true) {
+	if o.forgejo != nil {
 		if owner, repo, ok := splitOwnerRepo(t.Repo); ok {
-			o.ensurePR(ctx, owner, repo, t)
+			if config.BoolVal(repoCfg.AutoCreatePR, true) {
+				o.ensurePR(ctx, owner, repo, t)
+			}
+			// Only remove the trigger label after the task actually succeeds.
+			triggerLabel := strings.TrimSpace(o.cfg.Forgejo.TriggerLabel)
+			if triggerLabel != "" && config.BoolVal(o.cfg.Forgejo.RemoveTriggerLabel, true) {
+				if iss, err := o.forgejo.GetIssue(ctx, owner, repo, t.IssueNumber); err == nil {
+					for _, lbl := range iss.Labels {
+						if strings.EqualFold(lbl.Name, triggerLabel) {
+							if err := o.forgejo.RemoveIssueLabelByName(ctx, owner, repo, t.IssueNumber, triggerLabel); err != nil {
+								o.logger.Printf("remove trigger label %q on %s#%d: %v", triggerLabel, t.Repo, t.IssueNumber, err)
+							} else {
+								seenKey := kvLabelSeenPref + t.Repo
+								seen := o.loadIntSetKV(ctx, seenKey)
+								delete(seen, t.IssueNumber)
+								_ = o.saveIntSetKV(ctx, seenKey, seen)
+							}
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 

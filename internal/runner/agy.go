@@ -64,7 +64,6 @@ func (r *AgyRunner) Resume(ctx context.Context, sessionID string, req RunRequest
 
 func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) []string {
 	args := []string{
-		"-p",
 		"--output-format", "stream-json",
 		"--mode", r.opts.Mode,
 	}
@@ -85,7 +84,9 @@ func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) []string {
 		args = append(args, "-r", sessionID)
 	}
 	if req.Prompt != "" {
-		args = append(args, req.Prompt)
+		// -p is a string flag in agy (-p=<prompt>); attaching with '=' avoids
+		// eating adjacent flags and handles prompts starting with '-'.
+		args = append(args, "-p="+req.Prompt)
 	}
 	return args
 }

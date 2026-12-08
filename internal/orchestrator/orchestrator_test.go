@@ -357,3 +357,172 @@ func waitForStatus(t *testing.T, st *store.Store, taskID, want string, timeout t
 	task, _ := st.GetTask(context.Background(), taskID)
 	t.Fatalf("timed out waiting for task %s status=%s (last=%+v)", taskID, want, task)
 }
+
+func TestPollTriggerLabelColdStartAndFailurePreservesLabel(t *testing.T) {
+	_, localRepo := initTestGitRepo(t)
+	tmpData := t.TempDir()
+
+	// Fake agy script: fails with exit code 2 for issue #11, succeeds for #12.
+	fakeAgy := filepath.Join(tmpData, "fake-agy-cond.sh")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${DEARDEV_TASK_ID:-}" == *"-11" ]]; then
+  echo "simulated runner error" >&2
+  exit 2
+fi
+echo '{"conversation_id":"conv-ok","text":"Done."}'
+echo "ok" >> work.txt
+git config user.name "Agent"
+git config user.email "agent@example.com"
+git add work.txt
+git commit -m "ok" >/dev/null
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	labeledIssues := []int{10} // #10 pre-exists before daemon cold start!
+	removedLabels := map[int]int{}
+
+	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues":
+			var list []map[string]any
+			for _, num := range labeledIssues {
+				list = append(list, map[string]any{
+					"id":       num,
+					"number":   num,
+					"title":    fmt.Sprintf("Issue %d", num),
+					"body":     fmt.Sprintf("Implement issue %d", num),
+					"state":    "open",
+					"html_url": fmt.Sprintf("https://forge.test/cc/demo/issues/%d", num),
+					"user":     map[string]any{"username": "cc"},
+					"labels":   []map[string]any{{"id": 9, "name": "ai"}},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(list)
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/repos/cc/demo/issues/") &&
+			!strings.Contains(r.URL.Path, "/assets") && !strings.Contains(r.URL.Path, "/comments"):
+			var num int
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/repos/cc/demo/issues/%d", &num)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       num,
+				"number":   num,
+				"title":    fmt.Sprintf("Issue %d", num),
+				"body":     fmt.Sprintf("Implement issue %d", num),
+				"state":    "open",
+				"html_url": fmt.Sprintf("https://forge.test/cc/demo/issues/%d", num),
+				"user":     map[string]any{"username": "cc"},
+				"labels":   []map[string]any{{"id": 9, "name": "ai"}},
+			})
+		case r.Method == "DELETE" && strings.Contains(r.URL.Path, "/labels/"):
+			var num int
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/v1/repos/cc/demo/issues/%d/labels/", &num)
+			removedLabels[num]++
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == "GET" && (strings.HasSuffix(r.URL.Path, "/assets") || strings.HasSuffix(r.URL.Path, "/comments") || strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/reviews")):
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "POST" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 99, "html_url": "https://forge.test/cc/demo/pulls/99"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fjSrv.Close()
+
+	boolTrue := true
+	cfg := &config.Config{
+		DataDir:            tmpData,
+		SocketPath:         filepath.Join(tmpData, "deardev.sock"),
+		MaxConcurrentTasks: 2,
+		DefaultAgent:       "agy",
+		Forgejo: config.ForgejoConfig{
+			URL:                fjSrv.URL,
+			AllowedAuthors:     []string{"cc"},
+			TriggerLabel:       "ai",
+			RemoveTriggerLabel: &boolTrue,
+			SolutionReaction:   "rocket",
+		},
+		Repos: []config.RepoConfig{
+			{
+				Alias:        "demo",
+				Name:         "cc/demo",
+				LocalPath:    localRepo,
+				DefaultBase:  "main",
+				DefaultAgent: "agy",
+				BranchPrefix: "deardev",
+				AutoCreatePR: &boolTrue,
+			},
+		},
+	}
+
+	st, err := store.Open(filepath.Join(tmpData, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.NewRegistry(runner.NewAgyRunner(runner.AgyOptions{Bin: fakeAgy, Mode: "auto"}))
+	orch, err := New(Options{
+		Config:  cfg,
+		Store:   st,
+		Forgejo: forgejo.NewClient(fjSrv.URL, "tok"),
+		Runners: reg,
+		Power:   power.NewGuard(power.Options{Enabled: false}, nil, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Cold start: pre-existing labeled issue #10 MUST NOT be dispatched and label MUST NOT be removed.
+	orch.PollForgejoOnce(ctx)
+	if _, err := st.GetTask(ctx, store.MakeTaskID("cc/demo", 10)); err == nil {
+		t.Fatalf("cold start should NOT dispatch pre-existing labeled issue #10")
+	}
+	mu.Lock()
+	if removedLabels[10] != 0 {
+		t.Fatalf("cold start should NOT remove label from #10")
+	}
+	// 2. Newly add label to #11 (which exits with code 2).
+	labeledIssues = []int{10, 11}
+	mu.Unlock()
+
+	orch.PollForgejoOnce(ctx)
+	id11 := store.MakeTaskID("cc/demo", 11)
+	waitForStatus(t, st, id11, store.StatusFailed, 10*time.Second)
+
+	mu.Lock()
+	if removedLabels[11] != 0 {
+		t.Fatalf("failed task #11 MUST NOT have its trigger label removed, got %d removals", removedLabels[11])
+	}
+	mu.Unlock()
+
+	// 3. Subsequent poll while #11 still carries label MUST NOT re-trigger it.
+	orch.PollForgejoOnce(ctx)
+	time.Sleep(150 * time.Millisecond)
+	t11, _ := st.GetTask(ctx, id11)
+	if t11.Status != store.StatusFailed {
+		t.Fatalf("expected #11 to stay failed without loop re-trigger, got %s", t11.Status)
+	}
+
+	// 4. Newly add label to #12 (which succeeds) -> label SHOULD be removed after success.
+	mu.Lock()
+	labeledIssues = []int{10, 11, 12}
+	mu.Unlock()
+
+	orch.PollForgejoOnce(ctx)
+	id12 := store.MakeTaskID("cc/demo", 12)
+	waitForStatus(t, st, id12, store.StatusReview, 10*time.Second)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if removedLabels[12] != 1 {
+		t.Fatalf("expected trigger label removed once after #12 succeeded, got %d", removedLabels[12])
+	}
+}
