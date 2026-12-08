@@ -730,3 +730,172 @@ git commit -m "done" >/dev/null
 	}
 	mu.Unlock()
 }
+
+func TestShortIDResolution_FreshSessionUpdate_And_LateDocsLink(t *testing.T) {
+	_, localRepo := initTestGitRepo(t)
+	tmpData := t.TempDir()
+
+	// Fake agy script: emits session ID "conv-old" on run 1, "conv-fresh" on run 2 (--fresh),
+	// and commits a file on each run so finalizeSuccess passes.
+	counterFile := filepath.Join(tmpData, "run-count")
+	fakeAgy := filepath.Join(tmpData, "fake-agy.sh")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [ -f %q ]; then n=$(cat %q); fi
+n=$((n + 1))
+echo "$n" > %q
+if [ "$n" -eq 1 ]; then
+  echo '{"type":"system","conversation_id":"conv-old"}'
+  echo "v1" > work.txt
+elif [ "$n" -eq 2 ]; then
+  echo '{"type":"system","conversation_id":"conv-fresh"}'
+  sleep 0.4
+  echo "v2" > work.txt
+else
+  echo '{"type":"system","conversation_id":"conv-fresh"}'
+  if [ ! -L ".deardev-docs" ]; then
+    echo "missing .deardev-docs symlink on late doc append" >&2
+    exit 9
+  fi
+  echo "v3" > work.txt
+fi
+git add work.txt
+git commit -m "step $n" >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step done"}]}}'
+`, counterFile, counterFile, counterFile)
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/77":
+			_ = json.NewEncoder(w).Encode(forgejo.Issue{
+				Number:  77,
+				Title:   "Short ID & Fresh Rework",
+				Body:    "Initial task with no docs attached.",
+				State:   "open",
+				HTMLURL: "https://forge.test/cc/demo/issues/77",
+			})
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/assets"):
+			_ = json.NewEncoder(w).Encode([]forgejo.Attachment{})
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/comments"):
+			_ = json.NewEncoder(w).Encode([]forgejo.Comment{})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("[]"))
+		}
+	}))
+	defer fjSrv.Close()
+
+	boolFalse := false
+	cfg := &config.Config{
+		DataDir:            tmpData,
+		SocketPath:         filepath.Join(tmpData, "deardev.sock"),
+		MaxConcurrentTasks: 2,
+		DefaultAgent:       "agy",
+		Forgejo: config.ForgejoConfig{
+			URL:              fjSrv.URL,
+			AllowedAuthors:   []string{"cc"},
+			SolutionReaction: "rocket",
+		},
+		Docs: config.DocsConfig{
+			GDriveRemote: "gdrive",
+			ExportFormat: "md,xlsx,pptx,svg",
+		},
+		Repos: []config.RepoConfig{{
+			Alias:        "demo",
+			Name:         "cc/demo",
+			LocalPath:    localRepo,
+			DefaultBase:  "main",
+			DefaultAgent: "agy",
+			BranchPrefix: "deardev",
+			AutoCreatePR: &boolFalse,
+		}},
+	}
+
+	st, err := store.Open(filepath.Join(tmpData, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	fetcher := docs.NewFetcher("rclone", "gdrive", "md,xlsx,pptx,svg")
+	fetcher.SetRunner(mockRclone{})
+
+	orch, err := New(Options{
+		Config:  cfg,
+		Store:   st,
+		Forgejo: forgejo.NewClient(fjSrv.URL, "tok"),
+		Docs:    fetcher,
+		Runners: runner.NewRegistry(runner.NewAgyRunner(runner.AgyOptions{Bin: fakeAgy, Mode: "auto"})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	runResp, err := orch.RunTask(ctx, ipc.RunTaskRequest{Repo: "demo", IssueNumber: 77})
+	if err != nil {
+		t.Fatalf("RunTask: %v", err)
+	}
+	if !strings.Contains(runResp.Message, "#1 ") {
+		t.Fatalf("expected #1 short ID in RunTask message, got %q", runResp.Message)
+	}
+	taskID := runResp.TaskID
+	waitForStatus(t, st, taskID, store.StatusReview, 10*time.Second)
+
+	// Verify resolving by both "1" and "#1", and status/detail formatting includes #1.
+	det1, err := orch.TaskDetail(ctx, "1")
+	if err != nil || det1.Task.ID != taskID || det1.Task.ShortID != 1 {
+		t.Fatalf("TaskDetail(\"1\") = (%+v, %v)", det1, err)
+	}
+	detHash, err := orch.TaskDetail(ctx, "#1")
+	if err != nil || detHash.Task.ID != taskID {
+		t.Fatalf("TaskDetail(\"#1\") = (%+v, %v)", detHash, err)
+	}
+	stResp, err := orch.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainStatus, htmlStatus := formatStatusMessage(stResp)
+	if !strings.Contains(plainStatus, "#1 "+taskID) || !strings.Contains(htmlStatus, "<strong>#1</strong>") {
+		t.Fatalf("status message missing #1 tag:\nplain=%s\nhtml=%s", plainStatus, htmlStatus)
+	}
+
+	// Verify --fresh rework using short ID "1" clears conv-old and live-captures conv-fresh via OnSessionID.
+	if _, err := orch.ReworkTask(ctx, "1", ipc.ReworkRequest{Fresh: true, Note: "Fresh pass"}); err != nil {
+		t.Fatalf("ReworkTask(1, --fresh): %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	capturedFreshLive := false
+	for time.Now().Before(deadline) {
+		if tk, err := st.GetTask(ctx, taskID); err == nil && tk.SessionID == "conv-fresh" {
+			capturedFreshLive = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !capturedFreshLive {
+		t.Fatal("expected OnSessionID to update task SessionID to conv-fresh during --fresh rework")
+	}
+	waitForStatus(t, st, taskID, store.StatusReview, 10*time.Second)
+
+	// Verify AppendTask using "#1" with a Google Doc URL on a task that initially had 0 docs links .deardev-docs!
+	if _, err := orch.AppendTask(ctx, "#1", ipc.SupplementRequest{
+		Content: "Follow https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit",
+	}); err != nil {
+		t.Fatalf("AppendTask(#1, doc): %v", err)
+	}
+	waitForStatus(t, st, taskID, store.StatusReview, 10*time.Second)
+
+	// Verify CleanupTask works with short ID "1".
+	cleanResp, err := orch.CleanupTask(ctx, "1")
+	if err != nil || !cleanResp.OK {
+		t.Fatalf("CleanupTask(1) failed: resp=%+v err=%v", cleanResp, err)
+	}
+	if !strings.Contains(cleanResp.Message, "#1 ") {
+		t.Fatalf("expected #1 in cleanup message, got %q", cleanResp.Message)
+	}
+}

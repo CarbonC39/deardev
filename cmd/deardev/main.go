@@ -161,7 +161,7 @@ func newStatusCmd() *cobra.Command {
 				fmt.Println("  (none)")
 			}
 			for _, t := range st.ActiveTasks {
-				fmt.Printf("  %-24s %-8s %-10s %s#%d  %s\n", t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, t.IssueTitle)
+				fmt.Printf("  #%-4d %-24s %-8s %-10s %s#%d  %s\n", t.ShortID, t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, t.IssueTitle)
 			}
 
 			fmt.Printf("\nRecent tasks:\n")
@@ -175,7 +175,7 @@ func newStatusCmd() *cobra.Command {
 				if t.PRNumber > 0 {
 					pr = fmt.Sprintf(" PR #%d", t.PRNumber)
 				}
-				fmt.Printf("  %-24s %-8s %-10s %s#%d%s\n", t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, pr)
+				fmt.Printf("  #%-4d %-24s %-8s %-10s %s#%d%s\n", t.ShortID, t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, pr)
 				if shown >= 8 {
 					break
 				}

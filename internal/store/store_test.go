@@ -308,3 +308,104 @@ func TestKVStore(t *testing.T) {
 		t.Fatalf("GetKV after update = (%q, %v, %v)", v, ok, err)
 	}
 }
+
+func TestShortIDAssignmentPreservationAndMigration(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	t1 := &Task{Repo: "CarbonC/deardev", IssueNumber: 10, IssueTitle: "Ten", Status: StatusQueued}
+	if err := st.UpsertTask(ctx, t1); err != nil {
+		t.Fatalf("UpsertTask t1: %v", err)
+	}
+	t2 := &Task{Repo: "CarbonC/deardev", IssueNumber: 20, IssueTitle: "Twenty", Status: StatusQueued}
+	if err := st.UpsertTask(ctx, t2); err != nil {
+		t.Fatalf("UpsertTask t2: %v", err)
+	}
+	if t1.ShortID != 1 || t2.ShortID != 2 {
+		t.Fatalf("unexpected short IDs: t1=%d t2=%d, want 1, 2", t1.ShortID, t2.ShortID)
+	}
+
+	// Re-upserting an existing task (even with ShortID=0 on the caller struct) must preserve ShortID=1.
+	t1Update := &Task{ID: t1.ID, Repo: t1.Repo, IssueNumber: t1.IssueNumber, IssueTitle: "Ten Updated", Status: StatusRunning}
+	if err := st.UpsertTask(ctx, t1Update); err != nil {
+		t.Fatalf("UpsertTask t1Update: %v", err)
+	}
+	if t1Update.ShortID != 1 {
+		t.Fatalf("ShortID changed on update: got %d, want 1", t1Update.ShortID)
+	}
+
+	got, err := st.GetTaskByShortID(ctx, 2)
+	if err != nil {
+		t.Fatalf("GetTaskByShortID(2): %v", err)
+	}
+	if got.ID != t2.ID || got.ShortID != 2 {
+		t.Fatalf("GetTaskByShortID(2) = %+v, want %s", got, t2.ID)
+	}
+	if _, err := st.GetTaskByShortID(ctx, 999); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetTaskByShortID(999) err = %v, want sql.ErrNoRows", err)
+	}
+
+	// Verify legacy database without short_id column migrates cleanly and backfills sequentially.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE tasks (
+			id TEXT PRIMARY KEY,
+			repo TEXT NOT NULL,
+			issue_number INTEGER NOT NULL,
+			issue_title TEXT NOT NULL DEFAULT '',
+			issue_url TEXT NOT NULL DEFAULT '',
+			branch TEXT NOT NULL DEFAULT '',
+			base_branch TEXT NOT NULL DEFAULT 'main',
+			worktree_path TEXT NOT NULL DEFAULT '',
+			agent TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'queued',
+			pr_number INTEGER NOT NULL DEFAULT 0,
+			pr_url TEXT NOT NULL DEFAULT '',
+			auto_shutdown INTEGER NOT NULL DEFAULT 0,
+			source_comment_id INTEGER NOT NULL DEFAULT 0,
+			all_comments INTEGER NOT NULL DEFAULT 0,
+			diff_stat TEXT NOT NULL DEFAULT '',
+			last_summary TEXT NOT NULL DEFAULT '',
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			started_at TEXT,
+			finished_at TEXT
+		);
+		INSERT INTO tasks (id, repo, issue_number, created_at, updated_at) VALUES
+			('owner-repo-2', 'owner/repo', 2, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z'),
+			('owner-repo-1', 'owner/repo', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+	`)
+	if err != nil {
+		t.Fatalf("seed legacy table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	migrated, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(legacy): %v", err)
+	}
+	defer migrated.Close()
+
+	first, err := migrated.GetTaskByShortID(ctx, 1)
+	if err != nil || first.ID != "owner-repo-1" {
+		t.Fatalf("backfilled #1 = (%+v, %v), want owner-repo-1", first, err)
+	}
+	second, err := migrated.GetTaskByShortID(ctx, 2)
+	if err != nil || second.ID != "owner-repo-2" {
+		t.Fatalf("backfilled #2 = (%+v, %v), want owner-repo-2", second, err)
+	}
+	t3 := &Task{Repo: "owner/repo", IssueNumber: 3, Status: StatusQueued}
+	if err := migrated.UpsertTask(ctx, t3); err != nil {
+		t.Fatalf("UpsertTask after migration: %v", err)
+	}
+	if t3.ShortID != 3 {
+		t.Fatalf("new task after migration got ShortID=%d, want 3", t3.ShortID)
+	}
+}

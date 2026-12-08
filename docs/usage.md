@@ -194,7 +194,7 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 | `!shutdown cancel` | 取消正在进行的 60s 倒计时或撤销 `when-idle` 预约 |
 | `!help` | 查看命令速查 |
 
-> 提示：`<id>` 支持完整任务 ID（如 `CarbonC-deardev-42`）、短后缀（如 `deardev-42`）或 `repo#42`。
+> 提示：每个任务都会分配一个**永久递增的数字短 ID**（如 `#1`、`#2`、`#3`），会在通知、`!status` 和 `deardev status` 最前面显示。所有接受 `<id>` 的 Matrix / CLI 指令都可以直接填数字短 ID（如 `!logs 3`、`!append #3 补一句`、`!stop 3`、`!shutdown 3`），也兼容完整任务 ID（如 `CarbonC-deardev-42`）、短后缀（如 `deardev-42`）或 `repo#42`。
 
 ### 6.2 `!append` 在三款 Runner 下的实际行为
 
@@ -226,12 +226,12 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 ## 8. 常用本地 CLI 与排障
 
 ```bash
-deardev status                                    # 查看状态与电源预约
-deardev logs <id> -f                              # 实时跟踪某任务原始日志
+deardev status                                    # 查看状态（含 #短ID）与电源预约
+deardev logs 3 -f                                 # 用短 ID 实时跟踪某任务原始日志
 deardev issue new -r <repo> [--ai]                # 用 nvim 起草干净的 Forgejo Issue
 deardev run <repo#id> -t foreman                  # 本地指定模板派发
-deardev append <id> "补一句要求"                   # 本地实时插入补充
-deardev shutdown --after <id>                     # 给运行中任务追加结束后关机
+deardev append 3 "补一句要求"                      # 本地实时插入补充
+deardev shutdown --after 3                        # 给运行中任务追加结束后关机
 deardev shutdown --dry-run                        # 只测当前是否满足关机条件，不真关机
 ```
 

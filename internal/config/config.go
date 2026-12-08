@@ -555,8 +555,9 @@ func (c *Config) TaskDir(taskID string) string {
 	return filepath.Join(c.DataDir, "tasks", taskID)
 }
 
-// TriggerLabels returns all configured Forgejo trigger labels (TriggerLabel plus any keys
-// in LabelTemplates), deduplicated and sorted.
+// TriggerLabels returns all configured Forgejo trigger labels, placing specific
+// LabelTemplates keys BEFORE the generic TriggerLabel so a specific template label
+// wins if both are attached to the same issue.
 func (c *Config) TriggerLabels() []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -572,7 +573,6 @@ func (c *Config) TriggerLabels() []string {
 		seen[key] = struct{}{}
 		out = append(out, lbl)
 	}
-	add(c.Forgejo.TriggerLabel)
 	var extra []string
 	for k := range c.Forgejo.LabelTemplates {
 		extra = append(extra, k)
@@ -581,6 +581,7 @@ func (c *Config) TriggerLabels() []string {
 	for _, k := range extra {
 		add(k)
 	}
+	add(c.Forgejo.TriggerLabel)
 	return out
 }
 
@@ -613,7 +614,7 @@ func (c *Config) ResolvePromptTemplate(override, repoTemplate, globalDefault str
 		return preset, nil
 	}
 
-	if explicit && !looksLikePathOrInlineTemplate(pick) {
+	if !looksLikePathOrInlineTemplate(pick) {
 		return "", fmt.Errorf("unknown prompt template preset %q", pick)
 	}
 	return pick, nil

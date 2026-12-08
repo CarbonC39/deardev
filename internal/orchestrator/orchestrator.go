@@ -1109,7 +1109,7 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 	return &ipc.ActionResponse{
 		OK:      true,
 		TaskID:  taskID,
-		Message: fmt.Sprintf("Queued %s (%s#%d) with %s (%d docs)", taskID, repoCfg.Name, req.IssueNumber, agentName, snap.docCount),
+		Message: fmt.Sprintf("Queued %s (%s#%d) with %s (%d docs)", taskTag(task), repoCfg.Name, req.IssueNumber, agentName, snap.docCount),
 	}, nil
 }
 
@@ -1145,6 +1145,9 @@ func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.Re
 	}
 
 	useFresh := req.Fresh || (agentName != t.Agent) || t.SessionID == ""
+	if useFresh {
+		t.SessionID = ""
+	}
 	if req.Model != "" {
 		t.Model = req.Model
 	}
@@ -1187,6 +1190,7 @@ func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.Re
 
 	if len(newDocFiles) > 0 {
 		o.refreshDocsManifest(docsDir)
+		o.ensureDocsLinked(ctx, t.WorktreePath, docsDir)
 	}
 
 	reworkTmpl, err := o.cfg.ResolvePromptTemplate("", "", o.cfg.Prompts.Rework)
@@ -1214,7 +1218,7 @@ func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.Re
 	return &ipc.ActionResponse{
 		OK:      true,
 		TaskID:  t.ID,
-		Message: fmt.Sprintf("Queued rework for %s with %s (%s, %d review items)", t.ID, agentName, modeLabel, len(reviewContexts)),
+		Message: fmt.Sprintf("Queued rework for %s with %s (%s, %d review items)", taskTag(t), agentName, modeLabel, len(reviewContexts)),
 	}, nil
 }
 
@@ -1246,7 +1250,7 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 				return &ipc.ActionResponse{
 					OK:      true,
 					TaskID:  t.ID,
-					Message: fmt.Sprintf("Queued supplement for %s; it will run after the current turn finishes", t.ID),
+					Message: fmt.Sprintf("Queued supplement for %s; it will run after the current turn finishes", taskTag(t)),
 				}, nil
 			}
 			ex.mu.Unlock()
@@ -1261,13 +1265,13 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 				if r, rErr := o.runners.Get(t.Agent); rErr == nil {
 					if injector, ok := r.(runner.LiveInjector); ok && sid != "" {
 						docsDir := filepath.Join(o.cfg.TaskDir(t.ID), "docs")
-						rendered, buildErr := o.buildSingleSupplementPrompt(ctx, "append", req.Content, docsDir)
+						rendered, buildErr := o.buildSingleSupplementPrompt(ctx, "append", req.Content, t.WorktreePath, docsDir)
 						if buildErr == nil {
 							if injErr := injector.Inject(ctx, sid, t.WorktreePath, rendered); injErr == nil {
 								return &ipc.ActionResponse{
 									OK:      true,
 									TaskID:  t.ID,
-									Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, t.ID),
+									Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t)),
 								}, nil
 							} else {
 								o.logger.Printf("live inject for %s (%s) failed, falling back to interrupt+resume: %v", t.ID, t.Agent, injErr)
@@ -1297,7 +1301,7 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 				return &ipc.ActionResponse{
 					OK:      true,
 					TaskID:  t.ID,
-					Message: fmt.Sprintf("Interrupting current step of %s and immediately resuming with your supplement", t.ID),
+					Message: fmt.Sprintf("Interrupting current step of %s and immediately resuming with your supplement", taskTag(t)),
 				}, nil
 			}
 			ex.mu.Unlock()
@@ -1311,7 +1315,7 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 		return &ipc.ActionResponse{
 			OK:      true,
 			TaskID:  t.ID,
-			Message: fmt.Sprintf("Queued supplement for %s; it will be fed automatically after the queued turn", t.ID),
+			Message: fmt.Sprintf("Queued supplement for %s; it will be fed automatically after the queued turn", taskTag(t)),
 		}, nil
 	}
 
@@ -1352,7 +1356,7 @@ func (o *Orchestrator) SteerTask(ctx context.Context, taskID string, content str
 			return &ipc.ActionResponse{
 				OK:      true,
 				TaskID:  t.ID,
-				Message: fmt.Sprintf("Interrupting current turn of %s and resuming immediately with your steering instruction", t.ID),
+				Message: fmt.Sprintf("Interrupting current turn of %s and resuming immediately with your steering instruction", taskTag(t)),
 			}, nil
 		}
 		ex.mu.Unlock()
@@ -1363,7 +1367,7 @@ func (o *Orchestrator) SteerTask(ctx context.Context, taskID string, content str
 		return &ipc.ActionResponse{
 			OK:      true,
 			TaskID:  t.ID,
-			Message: fmt.Sprintf("Task %s is queued; steering instruction attached", t.ID),
+			Message: fmt.Sprintf("Task %s is queued; steering instruction attached", taskTag(t)),
 		}, nil
 	}
 
@@ -1394,7 +1398,7 @@ func (o *Orchestrator) resumeWithSupplement(ctx context.Context, t *store.Task, 
 		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
 	docsDir := filepath.Join(o.cfg.TaskDir(t.ID), "docs")
-	prompt, err := o.buildSingleSupplementPrompt(ctx, kind, content, docsDir)
+	prompt, err := o.buildSingleSupplementPrompt(ctx, kind, content, t.WorktreePath, docsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -1410,11 +1414,11 @@ func (o *Orchestrator) resumeWithSupplement(ctx context.Context, t *store.Task, 
 	return &ipc.ActionResponse{
 		OK:      true,
 		TaskID:  t.ID,
-		Message: fmt.Sprintf("Resuming %s with %s instruction", t.ID, kind),
+		Message: fmt.Sprintf("Resuming %s with %s instruction", taskTag(t), kind),
 	}, nil
 }
 
-func (o *Orchestrator) buildSingleSupplementPrompt(ctx context.Context, kind, content, docsDir string) (string, error) {
+func (o *Orchestrator) buildSingleSupplementPrompt(ctx context.Context, kind, content, worktreePath, docsDir string) (string, error) {
 	var newDocFiles []string
 	refs := docs.ExtractRefs(content, o.cfg.Docs.GDriveRemote)
 	if len(refs) > 0 {
@@ -1426,6 +1430,7 @@ func (o *Orchestrator) buildSingleSupplementPrompt(ctx context.Context, kind, co
 			newDocFiles = append(newDocFiles, ".deardev-docs/"+d.RelName)
 		}
 		o.refreshDocsManifest(docsDir)
+		o.ensureDocsLinked(ctx, worktreePath, docsDir)
 	}
 	supTmpl, err := o.cfg.ResolvePromptTemplate("", "", o.cfg.Prompts.Supplement)
 	if err != nil {
@@ -1458,13 +1463,13 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 			return &ipc.ActionResponse{
 				OK:      true,
 				TaskID:  t.ID,
-				Message: fmt.Sprintf("Cancelled queued task %s", t.ID),
+				Message: fmt.Sprintf("Cancelled queued task %s", taskTag(t)),
 			}, nil
 		}
 		return &ipc.ActionResponse{
 			OK:      true,
 			TaskID:  t.ID,
-			Message: fmt.Sprintf("Task %s is not currently running (status: %s)", t.ID, t.Status),
+			Message: fmt.Sprintf("Task %s is not currently running (status: %s)", taskTag(t), t.Status),
 		}, nil
 	}
 
@@ -1481,7 +1486,7 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 	return &ipc.ActionResponse{
 		OK:      true,
 		TaskID:  t.ID,
-		Message: fmt.Sprintf("Stop signal sent to %s (worktree and session preserved)", t.ID),
+		Message: fmt.Sprintf("Stop signal sent to %s (worktree and session preserved)", taskTag(t)),
 	}, nil
 }
 
@@ -1516,7 +1521,7 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	return &ipc.ActionResponse{
 		OK:      true,
 		TaskID:  t.ID,
-		Message: fmt.Sprintf("Cleaned local worktree for %s", t.ID),
+		Message: fmt.Sprintf("Cleaned local worktree for %s", taskTag(t)),
 	}, nil
 }
 
@@ -1547,7 +1552,7 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 			CallerPID: req.CallerPID,
 			Source:    req.Source,
 		})
-		msg := fmt.Sprintf("Armed shutdown after %s finishes and system is idle. Send !shutdown cancel to abort.", t.ID)
+		msg := fmt.Sprintf("Armed shutdown after %s finishes and system is idle. Send !shutdown cancel to abort.", taskTag(t))
 		if !res.Busy && res.Accepted && !res.ArmedWhenIdle {
 			msg = res.Message
 		}
@@ -1616,17 +1621,18 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 // =============================================================================
 
 func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool, docCount int) {
+	taskCopy := *task
 	execCtx, cancel := context.WithCancel(o.daemonContext())
 	o.mu.Lock()
-	o.queuedStop[task.ID] = cancel
+	o.queuedStop[taskCopy.ID] = cancel
 	o.mu.Unlock()
 
 	o.wg.Add(1)
 	go func() {
 		defer o.wg.Done()
 		defer cancel()
-		defer o.releaseInFlight(task.ID)
-		o.executeTask(execCtx, repoCfg, task, kind, prompt, resume, docCount)
+		defer o.releaseInFlight(taskCopy.ID)
+		o.executeTask(execCtx, repoCfg, &taskCopy, kind, prompt, resume, docCount)
 	}()
 }
 
@@ -2028,6 +2034,16 @@ func (o *Orchestrator) executeTask(
 		o.mu.Unlock()
 	}()
 
+	// Sync any fields updated while the task was waiting in queue (e.g. ShortID, AutoShutdown).
+	if latest, err := o.store.GetTask(ctx, t.ID); err == nil {
+		if latest.ShortID > 0 {
+			t.ShortID = latest.ShortID
+		}
+		if latest.AutoShutdown {
+			t.AutoShutdown = true
+		}
+	}
+
 	startTime := time.Now().UTC()
 	t.Status = store.StatusRunning
 	t.StartedAt = &startTime
@@ -2108,7 +2124,7 @@ func (o *Orchestrator) executeTask(
 				if sid == "" {
 					return
 				}
-				if latest, err := o.store.GetTask(context.Background(), t.ID); err == nil && latest.SessionID == "" {
+				if latest, err := o.store.GetTask(context.Background(), t.ID); err == nil && latest.SessionID != sid {
 					latest.SessionID = sid
 					_ = o.store.UpsertTask(context.Background(), latest)
 				}
@@ -2164,7 +2180,7 @@ func (o *Orchestrator) executeTask(
 			_ = o.store.FinishRun(context.Background(), runID, "stopped", exitCodeOf(res), "steered to next turn")
 			sups, _ := o.store.PopPendingSupplements(ctx, t.ID)
 			if len(sups) > 0 {
-				nextPrompt, supErr := o.buildSupplementTurnPrompt(ctx, "steer", sups, docsDir)
+				nextPrompt, supErr := o.buildSupplementTurnPrompt(ctx, "steer", sups, t.WorktreePath, docsDir)
 				if supErr != nil {
 					o.failTask(ctx, t, supErr)
 					return
@@ -2196,7 +2212,7 @@ func (o *Orchestrator) executeTask(
 		if supErr == nil && len(sups) > 0 {
 			ex.mu.Unlock()
 			o.logger.Printf("task %s consuming %d queued supplement(s)", t.ID, len(sups))
-			nextPrompt, buildErr := o.buildSupplementTurnPrompt(ctx, "append", sups, docsDir)
+			nextPrompt, buildErr := o.buildSupplementTurnPrompt(ctx, "append", sups, t.WorktreePath, docsDir)
 			if buildErr != nil {
 				o.failTask(ctx, t, buildErr)
 				return
@@ -2220,14 +2236,15 @@ func (o *Orchestrator) markStopped(t *store.Task, reason string) {
 	t.LastError = reason
 	t.FinishedAt = &now
 	_ = o.store.UpsertTask(context.Background(), t)
+	tag := taskTag(t)
 	o.notifyMatrix(context.Background(),
-		fmt.Sprintf("🛑 [%s] Stopped (%s; worktree & session preserved)", t.ID, reason),
-		fmt.Sprintf("🛑 %s Stopped (%s; worktree & session preserved)", matrix.FormatBold("["+t.ID+"]"), matrix.EscapeHTML(reason)),
+		fmt.Sprintf("🛑 [%s] Stopped (%s; worktree & session preserved)", tag, reason),
+		fmt.Sprintf("🛑 %s Stopped (%s; worktree & session preserved)", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(reason)),
 	)
 	o.power.TickWhenIdle(context.Background())
 }
 
-func (o *Orchestrator) buildSupplementTurnPrompt(ctx context.Context, kind string, sups []*store.Supplement, docsDir string) (string, error) {
+func (o *Orchestrator) buildSupplementTurnPrompt(ctx context.Context, kind string, sups []*store.Supplement, worktreePath, docsDir string) (string, error) {
 	var contents []string
 	var newDocFiles []string
 	for _, s := range sups {
@@ -2245,12 +2262,28 @@ func (o *Orchestrator) buildSupplementTurnPrompt(ctx context.Context, kind strin
 	}
 	if len(newDocFiles) > 0 {
 		o.refreshDocsManifest(docsDir)
+		o.ensureDocsLinked(ctx, worktreePath, docsDir)
 	}
 	supTmpl, err := o.cfg.ResolvePromptTemplate("", "", o.cfg.Prompts.Supplement)
 	if err != nil {
 		return "", err
 	}
 	return runner.RenderSupplementPrompt(supTmpl, kind, contents, newDocFiles)
+}
+
+func (o *Orchestrator) ensureDocsLinked(ctx context.Context, worktreePath, docsDir string) {
+	if worktreePath == "" || docsDir == "" {
+		return
+	}
+	if _, err := os.Stat(worktreePath); err != nil {
+		return
+	}
+	if _, err := os.Stat(docsDir); err != nil {
+		return
+	}
+	if _, err := o.worktree.LinkDocsDir(ctx, worktreePath, docsDir); err != nil {
+		o.logger.Printf("link docs dir %s -> %s: %v", worktreePath, docsDir, err)
+	}
 }
 
 func (o *Orchestrator) finalizeSuccess(ctx context.Context, repoCfg *config.RepoConfig, t *store.Task, elapsed time.Duration, ex *activeExecution) {
@@ -2381,9 +2414,10 @@ func (o *Orchestrator) failTask(ctx context.Context, t *store.Task, err error) {
 	_ = o.store.UpsertTask(context.Background(), t)
 
 	o.logger.Printf("task %s failed: %v", t.ID, err)
+	tag := taskTag(t)
 	o.notifyMatrix(context.Background(),
-		fmt.Sprintf("❌ [%s] Failed: %s", t.ID, err.Error()),
-		fmt.Sprintf("❌ %s Failed: %s", matrix.FormatBold("["+t.ID+"]"), matrix.EscapeHTML(err.Error())),
+		fmt.Sprintf("❌ [%s] Failed: %s", tag, err.Error()),
+		fmt.Sprintf("❌ %s Failed: %s", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(err.Error())),
 	)
 	o.power.TickWhenIdle(context.Background())
 }
@@ -2392,6 +2426,14 @@ func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Ta
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil, fmt.Errorf("%w: task ID is required", ipc.ErrBadRequest)
+	}
+	// Resolve stable numeric short ID (e.g. "3" or "#3") first.
+	if numStr := strings.TrimPrefix(q, "#"); numStr != "" {
+		if sid, err := strconv.ParseInt(numStr, 10, 64); err == nil && sid > 0 {
+			if t, err := o.store.GetTaskByShortID(ctx, sid); err == nil {
+				return t, nil
+			}
+		}
 	}
 	if t, err := o.store.GetTask(ctx, q); err == nil {
 		return t, nil
@@ -2425,12 +2467,23 @@ func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Ta
 // Formatting & Utilities (Human-readable Matrix & CLI notifications)
 // =============================================================================
 
+func taskTag(t *store.Task) string {
+	if t == nil {
+		return ""
+	}
+	if t.ShortID > 0 {
+		return fmt.Sprintf("#%d %s", t.ShortID, t.ID)
+	}
+	return t.ID
+}
+
 func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kind string, docCount int) {
 	runnerInfo := t.Agent
 	if t.Model != "" {
 		runnerInfo += " / " + t.Model
 	}
-	plain := fmt.Sprintf("🚀 [%s] Started (%s, %s)", t.ID, kind, runnerInfo)
+	tag := taskTag(t)
+	plain := fmt.Sprintf("🚀 [%s] Started (%s, %s)", tag, kind, runnerInfo)
 	if docCount > 0 {
 		plain += fmt.Sprintf(" — %d docs attached", docCount)
 	}
@@ -2438,7 +2491,7 @@ func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kin
 		plain += "\n" + t.IssueURL
 	}
 
-	label := fmt.Sprintf("[%s]", t.ID)
+	label := fmt.Sprintf("[%s]", tag)
 	if t.IssueURL != "" {
 		label = matrix.FormatLink(t.IssueURL, label)
 	} else {
@@ -2454,9 +2507,10 @@ func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kin
 func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, elapsed time.Duration) {
 	remaining, _ := o.activeTaskDescriptions(ctx, t.ID)
 	dur := elapsed.Round(time.Second).String()
+	tag := taskTag(t)
 
 	var plainParts []string
-	plainParts = append(plainParts, fmt.Sprintf("✅ [%s] Ready (%s)", t.ID, dur))
+	plainParts = append(plainParts, fmt.Sprintf("✅ [%s] Ready (%s)", tag, dur))
 	if t.DiffStat != "" {
 		plainParts = append(plainParts, t.DiffStat)
 	}
@@ -2468,9 +2522,9 @@ func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, e
 	plainParts = append(plainParts, fmt.Sprintf("Remaining active: %d", len(remaining)))
 
 	var htmlParts []string
-	title := matrix.FormatBold("[" + t.ID + "]")
+	title := matrix.FormatBold("[" + tag + "]")
 	if t.IssueURL != "" {
-		title = matrix.FormatLink(t.IssueURL, "["+t.ID+"]")
+		title = matrix.FormatLink(t.IssueURL, "["+tag+"]")
 	}
 	htmlParts = append(htmlParts, fmt.Sprintf("✅ %s Ready (%s)", title, matrix.EscapeHTML(dur)))
 	if t.DiffStat != "" {
@@ -2496,9 +2550,13 @@ func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 		fmt.Fprintf(&plain, "Active (%d):\n", len(st.ActiveTasks))
 		fmt.Fprintf(&html, "Active (%d):<ul>", len(st.ActiveTasks))
 		for _, t := range st.ActiveTasks {
-			line := fmt.Sprintf("- %s [%s] (%s)", t.ID, t.Status, t.Agent)
+			line := fmt.Sprintf("- %s [%s] (%s)", taskTag(t), t.Status, t.Agent)
 			plain.WriteString(line + "\n")
-			fmt.Fprintf(&html, "<li>%s [%s] (%s)</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+			if t.ShortID > 0 {
+				fmt.Fprintf(&html, "<li>%s %s [%s] (%s)</li>", matrix.FormatBold(fmt.Sprintf("#%d", t.ShortID)), matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+			} else {
+				fmt.Fprintf(&html, "<li>%s [%s] (%s)</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+			}
 		}
 		html.WriteString("</ul>")
 	}
@@ -2521,8 +2579,12 @@ func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 				prPart = fmt.Sprintf(" PR #%d", t.PRNumber)
 				htmlPR = " " + matrix.FormatLink(t.PRURL, fmt.Sprintf("PR #%d", t.PRNumber))
 			}
-			fmt.Fprintf(&plain, "- %s [%s]%s\n", t.ID, t.Status, prPart)
-			fmt.Fprintf(&html, "<li>%s [%s]%s</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
+			fmt.Fprintf(&plain, "- %s [%s]%s\n", taskTag(t), t.Status, prPart)
+			if t.ShortID > 0 {
+				fmt.Fprintf(&html, "<li>%s %s [%s]%s</li>", matrix.FormatBold(fmt.Sprintf("#%d", t.ShortID)), matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
+			} else {
+				fmt.Fprintf(&html, "<li>%s [%s]%s</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
+			}
 		}
 		html.WriteString("</ul>")
 	}
@@ -2541,11 +2603,12 @@ func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 
 func formatTaskDetailMessage(det *ipc.TaskDetailResponse) (string, string) {
 	t := det.Task
+	tag := taskTag(t)
 	var plain, html strings.Builder
 	fmt.Fprintf(&plain, "Task %s (%s)\nRepo: %s #%d — %s\nAgent: %s\nBranch: %s -> %s\n",
-		t.ID, t.Status, t.Repo, t.IssueNumber, t.IssueTitle, t.Agent, t.Branch, t.BaseBranch)
+		tag, t.Status, t.Repo, t.IssueNumber, t.IssueTitle, t.Agent, t.Branch, t.BaseBranch)
 	fmt.Fprintf(&html, "<b>Task %s</b> [%s]<br>Repo: %s #%d — %s<br>Agent: %s<br>Branch: %s → %s<br>",
-		matrix.EscapeHTML(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Repo), t.IssueNumber,
+		matrix.EscapeHTML(tag), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Repo), t.IssueNumber,
 		matrix.EscapeHTML(t.IssueTitle), matrix.FormatCode(t.Agent), matrix.FormatCode(t.Branch), matrix.FormatCode(t.BaseBranch))
 	if t.SessionID != "" {
 		fmt.Fprintf(&plain, "Session: %s\n", t.SessionID)

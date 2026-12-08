@@ -28,6 +28,7 @@ const timeFormat = "2006-01-02T15:04:05.000000000Z"
 // Task represents an issue-driven coding task managed by deardev.
 type Task struct {
 	ID              string     `json:"id"`
+	ShortID         int64      `json:"short_id"`
 	Repo            string     `json:"repo"`
 	IssueNumber     int        `json:"issue_number"`
 	IssueTitle      string     `json:"issue_title"`
@@ -133,6 +134,7 @@ func (s *Store) migrate() error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
+	short_id INTEGER NOT NULL DEFAULT 0,
 	repo TEXT NOT NULL,
 	issue_number INTEGER NOT NULL,
 	issue_title TEXT NOT NULL DEFAULT '',
@@ -199,7 +201,67 @@ CREATE TABLE IF NOT EXISTS kv (
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	return nil
+	return s.migrateShortIDs()
+}
+
+func (s *Store) migrateShortIDs() error {
+	// Add short_id column on existing databases created before short_id existed.
+	rows, err := s.db.Query(`PRAGMA table_info(tasks)`)
+	if err != nil {
+		return fmt.Errorf("inspect tasks schema: %w", err)
+	}
+	hasShortID := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "short_id" {
+			hasShortID = true
+		}
+	}
+	rows.Close()
+	if !hasShortID {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN short_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add tasks.short_id column: %w", err)
+		}
+	}
+
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_short_id ON tasks(short_id) WHERE short_id > 0`); err != nil {
+		return fmt.Errorf("create idx_tasks_short_id: %w", err)
+	}
+
+	// Backfill any pre-existing tasks without a short_id in creation order.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var maxID int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(short_id), 0) FROM tasks`).Scan(&maxID); err != nil {
+		return err
+	}
+	missingRows, err := tx.Query(`SELECT id FROM tasks WHERE short_id <= 0 ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for missingRows.Next() {
+		var id string
+		if err := missingRows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	missingRows.Close()
+
+	for _, id := range ids {
+		maxID++
+		if _, err := tx.Exec(`UPDATE tasks SET short_id = ? WHERE id = ?`, maxID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // MakeTaskID builds a deterministic, owner-qualified task ID such as "CarbonC-deardev-42".
@@ -213,7 +275,8 @@ func (s *Store) MakeTaskID(repo string, issueNum int) string {
 	return MakeTaskID(repo, issueNum)
 }
 
-// UpsertTask inserts or updates a task record.
+// UpsertTask inserts or updates a task record, assigning a stable auto-incrementing
+// ShortID on first creation and preserving it on subsequent updates.
 func (s *Store) UpsertTask(ctx context.Context, t *Task) error {
 	if t == nil {
 		return errors.New("task must not be nil")
@@ -227,21 +290,45 @@ func (s *Store) UpsertTask(ctx context.Context, t *Task) error {
 	}
 	t.UpdatedAt = now
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin upsert task %s: %w", t.ID, err)
+	}
+	defer tx.Rollback()
+
+	var existingShortID int64
+	err = tx.QueryRowContext(ctx, `SELECT short_id FROM tasks WHERE id = ?`, t.ID).Scan(&existingShortID)
+	switch {
+	case err == nil && existingShortID > 0:
+		t.ShortID = existingShortID
+	case err == nil || errors.Is(err, sql.ErrNoRows):
+		if t.ShortID <= 0 {
+			var maxID int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(short_id), 0) FROM tasks`).Scan(&maxID); err != nil {
+				return fmt.Errorf("allocate short_id for %s: %w", t.ID, err)
+			}
+			t.ShortID = maxID + 1
+		}
+	default:
+		return fmt.Errorf("lookup short_id for %s: %w", t.ID, err)
+	}
+
 	const q = `
 INSERT INTO tasks (
-	id, repo, issue_number, issue_title, issue_url,
+	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
 	last_error, last_summary, diff_stat, source_comment_id, all_comments,
 	created_at, updated_at, started_at, finished_at
 ) VALUES (
-	?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?
 )
 ON CONFLICT(id) DO UPDATE SET
+	short_id = CASE WHEN tasks.short_id > 0 THEN tasks.short_id ELSE excluded.short_id END,
 	repo = excluded.repo,
 	issue_number = excluded.issue_number,
 	issue_title = excluded.issue_title,
@@ -265,26 +352,41 @@ ON CONFLICT(id) DO UPDATE SET
 	started_at = excluded.started_at,
 	finished_at = excluded.finished_at;
 `
-	_, err := s.db.ExecContext(ctx, q,
-		t.ID, t.Repo, t.IssueNumber, t.IssueTitle, t.IssueURL,
+	if _, err := tx.ExecContext(ctx, q,
+		t.ID, t.ShortID, t.Repo, t.IssueNumber, t.IssueTitle, t.IssueURL,
 		t.PRNumber, t.PRURL, t.Branch, t.BaseBranch, t.WorktreePath,
 		t.Agent, t.Model, t.SessionID, t.Status, boolToInt(t.AutoShutdown),
 		t.LastError, t.LastSummary, t.DiffStat, t.SourceCommentID, boolToInt(t.AllComments),
 		formatTime(t.CreatedAt), formatTime(t.UpdatedAt), formatNullTime(t.StartedAt), formatNullTime(t.FinishedAt),
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("upsert task %s: %w", t.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit upsert task %s: %w", t.ID, err)
 	}
 	return nil
 }
 
 const taskSelectCols = `
-	id, repo, issue_number, issue_title, issue_url,
+	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
 	last_error, last_summary, diff_stat, source_comment_id, all_comments,
 	created_at, updated_at, started_at, finished_at
 `
+
+// GetTaskByShortID fetches a task by its stable numeric short_id.
+func (s *Store) GetTaskByShortID(ctx context.Context, shortID int64) (*Task, error) {
+	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE short_id = ?`
+	t, err := scanTask(s.db.QueryRowContext(ctx, q, shortID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("get task #%d: %w", shortID, err)
+	}
+	return t, nil
+}
 
 // GetTask fetches a task by ID. It returns sql.ErrNoRows if not found.
 func (s *Store) GetTask(ctx context.Context, id string) (*Task, error) {
@@ -538,7 +640,7 @@ func scanTask(row rowScanner) (*Task, error) {
 	var startedStr, finishedStr sql.NullString
 
 	err := row.Scan(
-		&t.ID, &t.Repo, &t.IssueNumber, &t.IssueTitle, &t.IssueURL,
+		&t.ID, &t.ShortID, &t.Repo, &t.IssueNumber, &t.IssueTitle, &t.IssueURL,
 		&t.PRNumber, &t.PRURL, &t.Branch, &t.BaseBranch, &t.WorktreePath,
 		&t.Agent, &t.Model, &t.SessionID, &t.Status, &autoShutdown,
 		&t.LastError, &t.LastSummary, &t.DiffStat, &t.SourceCommentID, &allComments,

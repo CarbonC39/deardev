@@ -405,8 +405,8 @@ func HelpText() (plain string, htmlBody string) {
 	}
 
 	var p, h strings.Builder
-	p.WriteString("deardev commands:\n")
-	h.WriteString("<strong>deardev commands</strong><ul>")
+	p.WriteString("deardev commands (use short ID like 3 or #3 anywhere <id> is accepted):\n")
+	h.WriteString("<strong>deardev commands</strong> (use short ID like <code>3</code> or <code>#3</code> anywhere <code>&lt;id&gt;</code> is accepted)<ul>")
 	for _, it := range items {
 		fmt.Fprintf(&p, "  %s — %s\n", it.usage, it.desc)
 		fmt.Fprintf(&h, "<li>%s &mdash; %s</li>", FormatCode(it.usage), EscapeHTML(it.desc))

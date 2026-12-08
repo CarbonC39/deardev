@@ -40,6 +40,8 @@ deardev daemon
 | `!shutdown [after <id> \| when-idle \| now \| cancel] [--force]` | Safe activity-checked shutdown or post-task / when-idle latch |
 | `!help` | Show command reference |
 
+> Tip: Every task is assigned a stable short numeric ID (shown as `#1`, `#2`, `#3` in notifications and `status`). Any Matrix or CLI `<id>` argument accepts `3` or `#3`, as well as the full task ID or `repo#issue`.
+
 ## CLI Commands
 
 ```bash

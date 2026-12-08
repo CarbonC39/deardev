@@ -428,3 +428,55 @@ func TestResolveRepoAndHelpers(t *testing.T) {
 		t.Error("BoolVal(non-nil) mismatch")
 	}
 }
+
+func TestTriggerLabelsOrderAndTemplatePresetValidation(t *testing.T) {
+	cfg := &Config{
+		Forgejo: ForgejoConfig{
+			TriggerLabel: "ai",
+			LabelTemplates: map[string]string{
+				"ai:quick":   "quick",
+				"ai:foreman": "foreman",
+			},
+		},
+		Prompts: PromptsConfig{
+			Presets: map[string]string{
+				"foreman": "Foreman: {{.Goal}}",
+				"quick":   "Quick: {{.Goal}}",
+			},
+		},
+	}
+
+	// Specific label_templates keys must come before generic trigger_label so specific templates win.
+	wantLabels := []string{"ai:foreman", "ai:quick", "ai"}
+	if got := cfg.TriggerLabels(); !reflect.DeepEqual(got, wantLabels) {
+		t.Fatalf("TriggerLabels() = %v, want %v", got, wantLabels)
+	}
+
+	// Known preset resolves cleanly.
+	got, err := cfg.ResolvePromptTemplate("", "foreman", "")
+	if err != nil || got != "Foreman: {{.Goal}}" {
+		t.Fatalf("ResolvePromptTemplate(repo preset) = (%q, %v)", got, err)
+	}
+
+	// Typos in repo/global/explicit presets must all fail fast instead of becoming literal prompt strings.
+	for _, tc := range []struct {
+		name               string
+		explicit, repo, gl string
+	}{
+		{"explicit typo", "forreman", "", ""},
+		{"repo typo", "", "forreman", ""},
+		{"global typo", "", "", "forreman"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := cfg.ResolvePromptTemplate(tc.explicit, tc.repo, tc.gl); err == nil || !strings.Contains(err.Error(), "unknown prompt template preset") {
+				t.Fatalf("expected unknown preset error, got %v", err)
+			}
+		})
+	}
+
+	// Inline template string with Go template placeholders is still allowed.
+	inline, err := cfg.ResolvePromptTemplate("", "Custom {{.Goal}}", "")
+	if err != nil || inline != "Custom {{.Goal}}" {
+		t.Fatalf("inline template = (%q, %v)", inline, err)
+	}
+}
