@@ -1,0 +1,359 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/config"
+	"forge.lomia.uk/CarbonC/deardev/internal/docs"
+	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
+	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
+	"forge.lomia.uk/CarbonC/deardev/internal/power"
+	"forge.lomia.uk/CarbonC/deardev/internal/runner"
+	"forge.lomia.uk/CarbonC/deardev/internal/store"
+)
+
+type mockRclone struct{}
+
+func (mockRclone) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	// args: backend copyid gdrive: <fileID> <tempSubDir> --drive-export-formats md
+	if len(args) >= 5 && args[0] == "backend" && args[1] == "copyid" {
+		destDir := args[4]
+		if err := os.WriteFile(filepath.Join(destDir, "plan.md"), []byte("# Implementation Plan\nDo the thing cleanly.\n"), 0o644); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, nil
+	}
+	return nil, []byte("unexpected rclone args"), fmt.Errorf("unexpected args: %v", args)
+}
+
+func initTestGitRepo(t *testing.T) (bareOrigin, localClone string) {
+	t.Helper()
+	base := t.TempDir()
+	bareOrigin = filepath.Join(base, "origin.git")
+	localClone = filepath.Join(base, "repo")
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+	}
+
+	if err := os.MkdirAll(bareOrigin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(bareOrigin, "init", "--bare", "--initial-branch=main")
+	runGit(base, "clone", bareOrigin, localClone)
+	if err := os.WriteFile(filepath.Join(localClone, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(localClone, "add", "README.md")
+	runGit(localClone, "commit", "-m", "initial")
+	runGit(localClone, "push", "-u", "origin", "main")
+	return bareOrigin, localClone
+}
+
+func writeFakeAgyScript(t *testing.T, captureFile string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-agy.sh")
+	body := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf "ARGS: %%s\n" "$*" >> %q
+echo '{"conversation_id":"conv-123","text":"Implemented changes and verified."}'
+# Make a real git commit in the worktree
+echo "change $(date +%%s%%N)" >> work.txt
+git config user.name "Agent"
+git config user.email "agent@example.com"
+git add work.txt
+git commit -m "agent commit" >/dev/null
+`, captureFile)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework(t *testing.T) {
+	_, localRepo := initTestGitRepo(t)
+	tmpData := t.TempDir()
+	captureFile := filepath.Join(tmpData, "agy-calls.txt")
+	fakeAgy := writeFakeAgyScript(t, captureFile)
+
+	var mu sync.Mutex
+	prCreated := false
+	prNumber := 0
+	var prReviews []map[string]any
+	var matrixMsgs []string
+
+	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/42":
+			// Blank issue body except a ## 备忘 memo section!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       42,
+				"number":   42,
+				"title":    "Fix auth race",
+				"body":     "## 备忘\njust my private scratchpad note\n",
+				"state":    "open",
+				"html_url": "https://forge.test/cc/demo/issues/42",
+				"user":     map[string]any{"username": "cc"},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/43":
+			// Completely empty issue with no comments (should be rejected by empty-context guard)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       43,
+				"number":   43,
+				"title":    "Blank memo only",
+				"body":     "## Memo\nnothing actionable here",
+				"state":    "open",
+				"html_url": "https://forge.test/cc/demo/issues/43",
+				"user":     map[string]any{"username": "cc"},
+			})
+		case r.Method == "GET" && (r.URL.Path == "/api/v1/repos/cc/demo/issues/42/assets" || r.URL.Path == "/api/v1/repos/cc/demo/issues/43/assets"):
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/43/comments":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/42/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 100, "body": "random memo comment", "user": map[string]any{"username": "cc"}, "created_at": time.Now().UTC()},
+				{"id": 101, "body": "Approved plan: https://docs.google.com/document/d/1AbCdEfGhIjKlMn/edit", "user": map[string]any{"username": "other"}, "created_at": time.Now().UTC()},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/100/reactions":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/101/reactions":
+			// Allowed user `cc` reacted with rocket on collaborator's solution comment!
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"user": map[string]any{"username": "cc"}, "content": "rocket"},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/101/assets":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":
+			if !prCreated {
+				_, _ = w.Write([]byte("[]"))
+			} else {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"number": prNumber, "html_url": "https://forge.test/cc/demo/pulls/7", "head": map[string]any{"ref": "deardev/issue-42-fix-auth-race"}},
+				})
+			}
+		case r.Method == "POST" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":
+			prCreated = true
+			prNumber = 7
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   prNumber,
+				"html_url": "https://forge.test/cc/demo/pulls/7",
+				"head":     map[string]any{"ref": "deardev/issue-42-fix-auth-race"},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls/7/reviews":
+			_ = json.NewEncoder(w).Encode(prReviews)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/pulls/7/reviews/501/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 9001, "user": map[string]any{"username": "cc"}, "path": "work.txt", "line": 1, "body": "Please add a unit test."},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues":
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fjSrv.Close()
+
+	mxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/send/m.room.message/") {
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			if body, ok := payload["body"].(string); ok {
+				matrixMsgs = append(matrixMsgs, body)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"event_id":"$evt1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mxSrv.Close()
+
+	boolTrue := true
+	cfg := &config.Config{
+		DataDir:            tmpData,
+		SocketPath:         filepath.Join(tmpData, "deardev.sock"),
+		MaxConcurrentTasks: 2,
+		DefaultAgent:       "agy",
+		Forgejo: config.ForgejoConfig{
+			URL:                fjSrv.URL,
+			AllowedAuthors:     []string{"cc"},
+			TriggerLabel:       "ai",
+			RemoveTriggerLabel: &boolTrue,
+			SolutionReaction:   "rocket",
+			IgnoreSections:     []string{"Memo", "备忘"},
+		},
+		Docs: config.DocsConfig{
+			RcloneBin:    "rclone",
+			GDriveRemote: "gdrive",
+			ExportFormat: "md",
+		},
+		Matrix: config.MatrixConfig{
+			Enabled:       true,
+			HomeserverURL: mxSrv.URL,
+			RoomID:        "!ops:test",
+			AllowedUsers:  []string{"@cc:test"},
+		},
+		Repos: []config.RepoConfig{
+			{
+				Alias:        "demo",
+				Name:         "cc/demo",
+				LocalPath:    localRepo,
+				DefaultBase:  "main",
+				DefaultAgent: "agy",
+				BranchPrefix: "deardev",
+				AutoCreatePR: &boolTrue,
+			},
+		},
+	}
+
+	st, err := store.Open(filepath.Join(tmpData, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	fetcher := docs.NewFetcher("rclone", "gdrive", "md")
+	fetcher.SetRunner(mockRclone{})
+
+	reg := runner.NewRegistry(runner.NewAgyRunner(runner.AgyOptions{Bin: fakeAgy, Mode: "auto"}))
+	pwr := power.NewGuard(power.Options{Enabled: true, GracePeriod: 50 * time.Millisecond}, nil, nil)
+
+	orch, err := New(Options{
+		Config:  cfg,
+		Store:   st,
+		Forgejo: forgejo.NewClient(fjSrv.URL, "tok"),
+		Docs:    fetcher,
+		Runners: reg,
+		Matrix:  matrix.NewClient(mxSrv.URL, "mxtok", "!ops:test", []string{"@cc:test"}),
+		Power:   pwr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Empty-context safety guard rejects issue #43 (only has ## Memo, no rocket comment).
+	if _, err := orch.RunTask(ctx, ipc.RunTaskRequest{Repo: "demo", IssueNumber: 43}); err == nil {
+		t.Fatalf("expected empty-context error for issue #43, got nil")
+	}
+
+	// 2. Dispatch issue #42 (blank body except ## 备忘 + 🚀 reaction on comment #101 with Google Doc URL).
+	resp, err := orch.RunTask(ctx, ipc.RunTaskRequest{Repo: "demo", IssueNumber: 42})
+	if err != nil {
+		t.Fatalf("RunTask #42 failed: %v", err)
+	}
+	if !strings.Contains(resp.Message, "1 docs") {
+		t.Fatalf("expected 1 doc attached in response, got %q", resp.Message)
+	}
+
+	// Wait for execution to reach review status.
+	waitForStatus(t, st, resp.TaskID, store.StatusReview, 10*time.Second)
+
+	task, err := st.GetTask(ctx, resp.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.SessionID != "conv-123" {
+		t.Fatalf("expected captured session_id conv-123, got %q", task.SessionID)
+	}
+	if task.PRNumber != 7 || task.PRURL == "" {
+		t.Fatalf("expected fallback PR #7 created, got PRNumber=%d PRURL=%q", task.PRNumber, task.PRURL)
+	}
+
+	// Verify the prompt excluded ## 备忘 and random memo comment #100, and included comment #101 & docs manifest.
+	prompts, _ := filepath.Glob(filepath.Join(cfg.TaskDir(resp.TaskID), "prompt-initial-*.md"))
+	if len(prompts) == 0 {
+		t.Fatalf("expected saved initial prompt file")
+	}
+	promptBytes, _ := os.ReadFile(prompts[0])
+	promptStr := string(promptBytes)
+	if strings.Contains(promptStr, "private scratchpad note") || strings.Contains(promptStr, "random memo comment") {
+		t.Fatalf("memo content leaked into prompt:\n%s", promptStr)
+	}
+	if !strings.Contains(promptStr, "## Approved Plan") || !strings.Contains(promptStr, ".deardev-docs/plan.md") {
+		t.Fatalf("expected approved plan and plan.md in prompt:\n%s", promptStr)
+	}
+
+	// 3. Simulate Forgejo native PR REQUEST_CHANGES review -> PollForgejoOnce triggers automatic rework resuming conv-123!
+	mu.Lock()
+	prReviews = []map[string]any{
+		{"id": 501, "user": map[string]any{"username": "cc"}, "state": "REQUEST_CHANGES", "body": "Needs tests"},
+	}
+	mu.Unlock()
+
+	orch.PollForgejoOnce(ctx)
+	// Wait for rework run to finish (wait until agy-calls.txt has 2 invocations).
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(captureFile)
+		if strings.Count(string(raw), "ARGS:") >= 2 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	waitForStatus(t, st, resp.TaskID, store.StatusReview, 10*time.Second)
+
+	callsRaw, _ := os.ReadFile(captureFile)
+	if !strings.Contains(string(callsRaw), "-r conv-123") {
+		t.Fatalf("expected rework to resume session conv-123, got calls:\n%s", string(callsRaw))
+	}
+
+	// 4. Verify Matrix notifications were delivered.
+	mu.Lock()
+	gotMsgs := append([]string(nil), matrixMsgs...)
+	mu.Unlock()
+	if len(gotMsgs) < 2 {
+		t.Fatalf("expected Matrix start and completion notifications, got %v", gotMsgs)
+	}
+
+	// 5. Cleanup worktree cleanly.
+	if _, err := orch.CleanupTask(ctx, resp.TaskID); err != nil {
+		t.Fatalf("CleanupTask failed: %v", err)
+	}
+	if _, err := os.Stat(task.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree %s to be removed", task.WorktreePath)
+	}
+}
+
+func waitForStatus(t *testing.T, st *store.Store, taskID, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		task, err := st.GetTask(context.Background(), taskID)
+		if err == nil && task.Status == want {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	task, _ := st.GetTask(context.Background(), taskID)
+	t.Fatalf("timed out waiting for task %s status=%s (last=%+v)", taskID, want, task)
+}

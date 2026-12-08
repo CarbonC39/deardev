@@ -1,0 +1,134 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// CodexOptions configures the codex CLI adapter.
+type CodexOptions struct {
+	Bin             string
+	Model           string
+	Sandbox         string
+	ReasoningEffort string
+	ApproveForMe    bool
+	ExtraArgs       []string
+}
+
+// DefaultCodexOptions returns safe default options for CodexRunner.
+func DefaultCodexOptions() CodexOptions {
+	return CodexOptions{
+		Bin:          "codex",
+		ApproveForMe: true,
+		Sandbox:      "workspace-write",
+	}
+}
+
+// CodexRunner executes coding tasks via the codex CLI.
+type CodexRunner struct {
+	opts CodexOptions
+}
+
+// NewCodexRunner constructs a CodexRunner with safe defaults applied.
+// If neither ApproveForMe nor Sandbox is set, ApproveForMe defaults to true
+// with Sandbox set to "workspace-write".
+func NewCodexRunner(opts CodexOptions) *CodexRunner {
+	if strings.TrimSpace(opts.Bin) == "" {
+		opts.Bin = "codex"
+	}
+	if !opts.ApproveForMe && strings.TrimSpace(opts.Sandbox) == "" {
+		opts.ApproveForMe = true
+		opts.Sandbox = "workspace-write"
+	} else if strings.TrimSpace(opts.Sandbox) == "" {
+		opts.Sandbox = "workspace-write"
+	}
+	return &CodexRunner{opts: opts}
+}
+
+// Name returns the runner identifier ("codex").
+func (r *CodexRunner) Name() string {
+	return "codex"
+}
+
+// Start launches a new non-interactive codex exec session, passing Prompt via stdin.
+func (r *CodexRunner) Start(ctx context.Context, req RunRequest) (*RunningProcess, error) {
+	args := r.buildStartArgs(req)
+	return r.exec(ctx, args, req)
+}
+
+// Resume continues an existing codex exec session by thread/session ID.
+func (r *CodexRunner) Resume(ctx context.Context, sessionID string, req RunRequest) (*RunningProcess, error) {
+	sid := strings.TrimSpace(firstNonEmpty(sessionID, req.SessionID))
+	if sid == "" {
+		return nil, fmt.Errorf("codex resume: sessionID is required")
+	}
+	req.SessionID = sid
+	args := r.buildResumeArgs(sid, req)
+	return r.exec(ctx, args, req)
+}
+
+func (r *CodexRunner) buildStartArgs(req RunRequest) []string {
+	args := []string{"exec", "--json"}
+	if req.WorktreePath != "" {
+		args = append(args, "-C", req.WorktreePath)
+	}
+	if req.LastMessagePath != "" {
+		args = append(args, "-o", req.LastMessagePath)
+	}
+	if r.opts.ApproveForMe {
+		args = append(args, "--approve-for-me")
+	} else {
+		args = append(args, "-s", r.opts.Sandbox)
+	}
+	args = appendCodexCommonFlags(args, r.opts, req)
+	args = append(args, "-")
+	return args
+}
+
+func (r *CodexRunner) buildResumeArgs(sessionID string, req RunRequest) []string {
+	args := []string{"exec", "resume", sessionID, "--json"}
+	if req.LastMessagePath != "" {
+		args = append(args, "-o", req.LastMessagePath)
+	}
+	args = appendCodexCommonFlags(args, r.opts, req)
+	args = append(args, "-")
+	return args
+}
+
+func appendCodexCommonFlags(args []string, opts CodexOptions, req RunRequest) []string {
+	if model := firstNonEmpty(req.Model, opts.Model); model != "" {
+		args = append(args, "-m", model)
+	}
+	if effort := firstNonEmpty(req.Effort, opts.ReasoningEffort); effort != "" {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+	}
+	if len(opts.ExtraArgs) > 0 {
+		args = append(args, opts.ExtraArgs...)
+	}
+	return args
+}
+
+func (r *CodexRunner) exec(ctx context.Context, args []string, req RunRequest) (*RunningProcess, error) {
+	if err := ensureParentDir(req.LastMessagePath); err != nil {
+		return nil, err
+	}
+	parser := newJSONStreamParser()
+	finalizer := func(res *RunResult) error {
+		if req.LastMessagePath == "" {
+			return nil
+		}
+		if data, err := os.ReadFile(req.LastMessagePath); err == nil {
+			if msg := strings.TrimRight(string(data), "\r\n"); strings.TrimSpace(msg) != "" {
+				res.LastMessage = msg
+				return nil
+			}
+		}
+		if res.LastMessage != "" {
+			return writeLastMessageFile(req.LastMessagePath, res.LastMessage)
+		}
+		return nil
+	}
+	return startProcess(ctx, r.opts.Bin, args, req, req.Prompt, true, parser, finalizer)
+}

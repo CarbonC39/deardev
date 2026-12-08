@@ -1,0 +1,971 @@
+package power
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultGracePeriod   = 60 * time.Second
+	defaultIdleThreshold = 10 * time.Minute
+	defaultPoweroffCmd   = "systemctl poweroff"
+
+	preShutdownTimeout   = 15 * time.Second
+	loginctlTimeout      = 10 * time.Second
+	poweroffCmdTimeout   = 30 * time.Second
+	notifyDesktopTimeout = 3 * time.Second
+	doctorCmdTimeout     = 5 * time.Second
+)
+
+// Options configures the power guard activity checks and shutdown behavior.
+type Options struct {
+	Enabled             bool
+	GracePeriod         time.Duration
+	IdleThreshold       time.Duration
+	CheckSSH            bool
+	CheckDesktopIdle    bool
+	WatchProcesses      []string
+	PreShutdownCheckCmd string
+	PoweroffCmd         string
+	AllowAgentShutdown  bool
+	NotifyDesktop       bool
+}
+
+// ActiveTasksFunc returns descriptions of active or queued tasks, excluding excludeTaskID if non-empty.
+type ActiveTasksFunc func(ctx context.Context, excludeTaskID string) ([]string, error)
+
+// NotifierFunc broadcasts shutdown lifecycle messages (countdown, cancelled, aborted, failed).
+type NotifierFunc func(ctx context.Context, plain, html string)
+
+// ActivityReport describes whether the system is currently idle and any reasons it is busy.
+type ActivityReport struct {
+	Idle    bool
+	Reasons []string
+}
+
+// Request represents a shutdown, when-idle, dry-run, or cancel command.
+type Request struct {
+	WhenIdle  bool
+	Cancel    bool
+	DryRun    bool
+	Force     bool
+	FromTask  string
+	CallerPID int
+	Source    string
+}
+
+// Result describes the outcome of handling a Request.
+type Result struct {
+	Accepted      bool
+	ArmedWhenIdle bool
+	Busy          bool
+	Reasons       []string
+	Message       string
+}
+
+// StateSnapshot represents a point-in-time view of the guard's armed and countdown state.
+type StateSnapshot struct {
+	WhenIdleArmed      bool
+	CountdownActive    bool
+	CountdownRemaining time.Duration
+	CountdownSource    string
+}
+
+type procEntry struct {
+	pid  int
+	ppid int
+	comm string
+}
+
+type cmdRunnerFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
+type procReaderFunc func(ctx context.Context) ([]procEntry, error)
+
+// Guard coordinates multi-dimensional idle detection, shutdown-when-idle arming,
+// and cancellable grace-period poweroff countdowns.
+type Guard struct {
+	opts        Options
+	activeTasks ActiveTasksFunc
+	notifier    NotifierFunc
+
+	mu              sync.Mutex
+	whenIdleArmed   bool
+	countdownActive bool
+	countdownStart  time.Time
+	countdownDur    time.Duration
+	countdownSource string
+	countdownCancel context.CancelFunc
+	countdownGen    uint64
+
+	procReader      procReaderFunc
+	cmdRunner       cmdRunnerFunc
+	now             func() time.Time
+	selfPID         int
+	notifyDesktopFn func(ctx context.Context, summary, body string)
+}
+
+// NewGuard constructs a Guard with normalized defaults.
+func NewGuard(opts Options, activeTasks ActiveTasksFunc, notifier NotifierFunc) *Guard {
+	if opts.GracePeriod <= 0 {
+		opts.GracePeriod = defaultGracePeriod
+	}
+	if opts.IdleThreshold <= 0 {
+		opts.IdleThreshold = defaultIdleThreshold
+	}
+	if strings.TrimSpace(opts.PoweroffCmd) == "" {
+		opts.PoweroffCmd = defaultPoweroffCmd
+	}
+	if len(opts.WatchProcesses) > 0 {
+		copied := make([]string, len(opts.WatchProcesses))
+		copy(copied, opts.WatchProcesses)
+		opts.WatchProcesses = copied
+	}
+
+	g := &Guard{
+		opts:        opts,
+		activeTasks: activeTasks,
+		notifier:    notifier,
+		procReader: func(ctx context.Context) ([]procEntry, error) {
+			return readProcFS(ctx, "/proc")
+		},
+		cmdRunner: defaultCmdRunner,
+		now:       time.Now,
+		selfPID:   os.Getpid(),
+	}
+	g.notifyDesktopFn = g.defaultNotifyDesktop
+	return g
+}
+
+// CheckActivity inspects tasks, watched processes, loginctl sessions, and any
+// configured pre-shutdown hook to determine whether the host is idle.
+func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerPID int) ActivityReport {
+	var reasons []string
+
+	// 1. Active/queued tasks managed by daemon.
+	if g.activeTasks != nil {
+		tasks, err := g.activeTasks(ctx, excludeTaskID)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("failed to check active tasks: %v", err))
+		} else if len(tasks) > 0 {
+			reasons = append(reasons, formatActiveTasksReason(tasks))
+		}
+	}
+
+	// 2. Watched processes in /proc (excluding self, callerPID, and their ancestor/descendant chains).
+	if len(g.opts.WatchProcesses) > 0 {
+		procReasons := g.checkWatchedProcesses(ctx, callerPID)
+		reasons = append(reasons, procReasons...)
+	}
+
+	// 3. loginctl SSH & desktop idle sessions.
+	if g.opts.CheckSSH || g.opts.CheckDesktopIdle {
+		sessionReasons := g.checkLoginctlSessions(ctx)
+		reasons = append(reasons, sessionReasons...)
+	}
+
+	// 4. Optional pre-shutdown check command.
+	if cmd := strings.TrimSpace(g.opts.PreShutdownCheckCmd); cmd != "" {
+		if reason, busy := g.runPreShutdownHook(ctx, cmd); busy {
+			reasons = append(reasons, reason)
+		}
+	}
+
+	return ActivityReport{
+		Idle:    len(reasons) == 0,
+		Reasons: reasons,
+	}
+}
+
+// Handle processes a shutdown, when-idle, dry-run, or cancel request.
+func (g *Guard) Handle(ctx context.Context, req Request) Result {
+	if req.Cancel {
+		return g.handleCancel(ctx, req)
+	}
+
+	if req.DryRun {
+		report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
+		snap := g.State()
+		msg := "system is idle (dry-run)"
+		if !report.Idle {
+			msg = fmt.Sprintf("system is busy (dry-run): %s", strings.Join(report.Reasons, "; "))
+		}
+		return Result{
+			Accepted:      true,
+			ArmedWhenIdle: snap.WhenIdleArmed,
+			Busy:          !report.Idle,
+			Reasons:       report.Reasons,
+			Message:       msg,
+		}
+	}
+
+	if !g.opts.Enabled {
+		return Result{
+			Accepted: false,
+			Message:  "power guard is disabled",
+		}
+	}
+
+	srcLower := strings.ToLower(strings.TrimSpace(req.Source))
+	if (srcLower == "agent" || (strings.HasPrefix(srcLower, "agent:") && req.FromTask == "")) && !g.opts.AllowAgentShutdown {
+		return Result{
+			Accepted: false,
+			Message:  "agent-initiated shutdown is disabled",
+		}
+	}
+
+	if req.WhenIdle {
+		g.mu.Lock()
+		g.whenIdleArmed = true
+		alreadyCountdown := g.countdownActive
+		g.mu.Unlock()
+
+		if alreadyCountdown {
+			return Result{
+				Accepted:      true,
+				ArmedWhenIdle: true,
+				Message:       "shutdown-when-idle armed; countdown already active",
+			}
+		}
+
+		if !req.Force {
+			report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
+			if !report.Idle {
+				return Result{
+					Accepted:      true,
+					ArmedWhenIdle: true,
+					Busy:          true,
+					Reasons:       report.Reasons,
+					Message:       "armed shutdown when idle; system is currently busy",
+				}
+			}
+		}
+
+		started := g.startCountdown(req.Source, req.Force, req.FromTask, req.CallerPID, true)
+		if !started {
+			return Result{
+				Accepted:      true,
+				ArmedWhenIdle: true,
+				Message:       "shutdown countdown already active",
+			}
+		}
+		return Result{
+			Accepted:      true,
+			ArmedWhenIdle: true,
+			Message:       fmt.Sprintf("system is idle; starting poweroff countdown (%s)", formatDuration(g.opts.GracePeriod)),
+		}
+	}
+
+	// Immediate shutdown request.
+	if !req.Force {
+		report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
+		if !report.Idle {
+			return Result{
+				Accepted: false,
+				Busy:     true,
+				Reasons:  report.Reasons,
+				Message:  fmt.Sprintf("shutdown blocked: %s", strings.Join(report.Reasons, "; ")),
+			}
+		}
+	}
+
+	started := g.startCountdown(req.Source, req.Force, req.FromTask, req.CallerPID, false)
+	if !started {
+		snap := g.State()
+		return Result{
+			Accepted:      true,
+			ArmedWhenIdle: snap.WhenIdleArmed,
+			Message:       "shutdown countdown already active",
+		}
+	}
+
+	snap := g.State()
+	return Result{
+		Accepted:      true,
+		ArmedWhenIdle: snap.WhenIdleArmed,
+		Message:       fmt.Sprintf("poweroff countdown started (%s)", formatDuration(g.opts.GracePeriod)),
+	}
+}
+
+// TickWhenIdle checks whether shutdown-when-idle is armed and starts the
+// grace-period countdown if the system has become idle.
+func (g *Guard) TickWhenIdle(ctx context.Context) {
+	if !g.opts.Enabled {
+		return
+	}
+
+	g.mu.Lock()
+	armed := g.whenIdleArmed
+	active := g.countdownActive
+	g.mu.Unlock()
+
+	if !armed || active {
+		return
+	}
+
+	report := g.CheckActivity(ctx, "", 0)
+	if !report.Idle {
+		return
+	}
+
+	g.startCountdown("when-idle", false, "", 0, true)
+}
+
+// State returns a snapshot of the guard's current armed/countdown state.
+func (g *Guard) State() StateSnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	snap := StateSnapshot{
+		WhenIdleArmed:   g.whenIdleArmed,
+		CountdownActive: g.countdownActive,
+		CountdownSource: g.countdownSource,
+	}
+	if g.countdownActive {
+		rem := g.countdownDur - g.now().Sub(g.countdownStart)
+		if rem < 0 {
+			rem = 0
+		}
+		snap.CountdownRemaining = rem
+	}
+	return snap
+}
+
+func (g *Guard) handleCancel(ctx context.Context, req Request) Result {
+	g.mu.Lock()
+	wasCountdown := g.countdownActive
+	wasArmed := g.whenIdleArmed
+	cancel := g.countdownCancel
+	g.countdownCancel = nil
+	g.countdownActive = false
+	g.countdownStart = time.Time{}
+	g.countdownDur = 0
+	g.countdownSource = ""
+	g.countdownGen++
+	g.whenIdleArmed = false
+	g.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	source := sourceDisplay(req.Source)
+	if wasCountdown || wasArmed {
+		var what, plain string
+		switch {
+		case wasCountdown && wasArmed:
+			what = "shutdown countdown cancelled and shutdown-when-idle disarmed"
+			plain = fmt.Sprintf("Poweroff countdown cancelled and shutdown-when-idle disarmed (by %s).", source)
+		case wasCountdown:
+			what = "shutdown countdown cancelled"
+			plain = fmt.Sprintf("Poweroff countdown cancelled (by %s).", source)
+		default:
+			what = "shutdown-when-idle disarmed"
+			plain = fmt.Sprintf("Shutdown-when-idle disarmed (by %s).", source)
+		}
+		htmlMsg := fmt.Sprintf("<p>%s</p>", html.EscapeString(plain))
+		g.notify(ctx, plain, htmlMsg)
+
+		return Result{
+			Accepted: true,
+			Message:  what,
+		}
+	}
+
+	return Result{
+		Accepted: true,
+		Message:  "no active shutdown countdown or armed idle shutdown",
+	}
+}
+
+func (g *Guard) startCountdown(source string, force bool, fromTask string, callerPID int, requireArmed bool) bool {
+	g.mu.Lock()
+	if g.countdownActive {
+		g.mu.Unlock()
+		return false
+	}
+	if requireArmed && !g.whenIdleArmed {
+		g.mu.Unlock()
+		return false
+	}
+
+	cdCtx, cancel := context.WithCancel(context.Background())
+	g.countdownGen++
+	gen := g.countdownGen
+	g.countdownActive = true
+	g.countdownStart = g.now()
+	g.countdownDur = g.opts.GracePeriod
+	g.countdownSource = source
+	g.countdownCancel = cancel
+	g.mu.Unlock()
+
+	go g.runCountdown(cdCtx, gen, source, force, fromTask, callerPID)
+	return true
+}
+
+func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, force bool, fromTask string, callerPID int) {
+	if cdCtx.Err() != nil {
+		return
+	}
+
+	durStr := formatDuration(g.opts.GracePeriod)
+	srcLabel := sourceDisplay(source)
+	plain := fmt.Sprintf("System will power off in %s (source: %s). Cancel before timer expires to abort.", durStr, srcLabel)
+	htmlMsg := fmt.Sprintf(
+		"<p><strong>System will power off in %s</strong> (source: <code>%s</code>). Cancel before timer expires to abort.</p>",
+		html.EscapeString(durStr),
+		html.EscapeString(srcLabel),
+	)
+	g.notify(cdCtx, plain, htmlMsg)
+
+	if g.opts.NotifyDesktop && g.notifyDesktopFn != nil {
+		go g.notifyDesktopFn(cdCtx, "System Poweroff Scheduled", plain)
+	}
+
+	timer := time.NewTimer(g.opts.GracePeriod)
+	defer timer.Stop()
+
+	select {
+	case <-cdCtx.Done():
+		return
+	case <-timer.C:
+	}
+
+	if !force {
+		report := g.CheckActivity(cdCtx, fromTask, callerPID)
+		if cdCtx.Err() != nil {
+			return
+		}
+		if !report.Idle {
+			g.clearCountdown(gen, false)
+			reasonText := strings.Join(report.Reasons, "; ")
+			abortPlain := fmt.Sprintf("System poweroff aborted: activity detected (%s).", reasonText)
+			abortHTML := fmt.Sprintf(
+				"<p><strong>System poweroff aborted:</strong> activity detected (%s).</p>",
+				html.EscapeString(reasonText),
+			)
+			g.notify(context.Background(), abortPlain, abortHTML)
+			return
+		}
+	}
+
+	if cdCtx.Err() != nil {
+		return
+	}
+
+	g.clearCountdown(gen, true)
+
+	execCtx, cancel := context.WithTimeout(context.Background(), poweroffCmdTimeout)
+	defer cancel()
+	out, err := g.cmdRunner(execCtx, "sh", "-c", g.opts.PoweroffCmd)
+	if err != nil {
+		trimmed := strings.TrimSpace(string(out))
+		detail := err.Error()
+		if trimmed != "" {
+			detail = fmt.Sprintf("%v: %s", err, trimmed)
+		}
+		failPlain := fmt.Sprintf("Poweroff command failed (%s): %s", g.opts.PoweroffCmd, detail)
+		failHTML := fmt.Sprintf(
+			"<p><strong>Poweroff command failed</strong> (<code>%s</code>): %s</p>",
+			html.EscapeString(g.opts.PoweroffCmd),
+			html.EscapeString(detail),
+		)
+		g.notify(context.Background(), failPlain, failHTML)
+	}
+}
+
+func (g *Guard) clearCountdown(gen uint64, disarmWhenIdle bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.countdownGen != gen {
+		return
+	}
+	g.countdownActive = false
+	g.countdownStart = time.Time{}
+	g.countdownDur = 0
+	g.countdownSource = ""
+	g.countdownCancel = nil
+	if disarmWhenIdle {
+		g.whenIdleArmed = false
+	}
+}
+
+func (g *Guard) notify(ctx context.Context, plain, htmlMsg string) {
+	if g.notifier == nil {
+		return
+	}
+	g.notifier(ctx, plain, htmlMsg)
+}
+
+func (g *Guard) defaultNotifyDesktop(parentCtx context.Context, summary, body string) {
+	if _, err := exec.LookPath("notify-send"); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, notifyDesktopTimeout)
+	defer cancel()
+	_, _ = g.cmdRunner(ctx, "notify-send", "-u", "critical", summary, body)
+}
+
+func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int) []string {
+	targets := make(map[string]struct{}, len(g.opts.WatchProcesses))
+	for _, w := range g.opts.WatchProcesses {
+		w = strings.TrimSpace(w)
+		if w == "" {
+			continue
+		}
+		targets[w] = struct{}{}
+		if base := filepath.Base(w); base != "" && base != "." && base != string(filepath.Separator) {
+			targets[base] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	entries, err := g.procReader(ctx)
+	if err != nil {
+		return []string{fmt.Sprintf("failed to inspect /proc: %v", err)}
+	}
+
+	byPID := make(map[int]procEntry, len(entries))
+	children := make(map[int][]int, len(entries))
+	for _, e := range entries {
+		byPID[e.pid] = e
+		if e.ppid > 0 {
+			children[e.ppid] = append(children[e.ppid], e.pid)
+		}
+	}
+
+	excluded := computeExcludedPIDs(byPID, children, g.selfPID, callerPID)
+
+	var matched []procEntry
+	for _, e := range entries {
+		if excluded[e.pid] {
+			continue
+		}
+		if _, ok := targets[e.comm]; ok {
+			matched = append(matched, e)
+		}
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].pid < matched[j].pid
+	})
+
+	reasons := make([]string, 0, len(matched))
+	for _, e := range matched {
+		reasons = append(reasons, fmt.Sprintf("watched process running: %s (pid %d)", e.comm, e.pid))
+	}
+	return reasons
+}
+
+func computeExcludedPIDs(byPID map[int]procEntry, children map[int][]int, selfPID, callerPID int) map[int]bool {
+	excluded := make(map[int]bool)
+
+	markAncestors := func(start int) {
+		cur := start
+		for cur > 0 && !excluded[cur] {
+			excluded[cur] = true
+			entry, ok := byPID[cur]
+			if !ok {
+				break
+			}
+			cur = entry.ppid
+		}
+	}
+
+	markDescendants := func(start int) {
+		if start <= 0 {
+			return
+		}
+		queue := []int{start}
+		seen := map[int]bool{start: true}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			excluded[cur] = true
+			for _, child := range children[cur] {
+				if !seen[child] {
+					seen[child] = true
+					queue = append(queue, child)
+				}
+			}
+		}
+	}
+
+	markAncestors(selfPID)
+	markAncestors(callerPID)
+	markDescendants(selfPID)
+	markDescendants(callerPID)
+
+	return excluded
+}
+
+func readProcFS(ctx context.Context, procRoot string) ([]procEntry, error) {
+	dirEntries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", procRoot, err)
+	}
+
+	var entries []procEntry
+	for _, de := range dirEntries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !de.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(de.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+
+		pidDir := filepath.Join(procRoot, de.Name())
+		statBytes, err := os.ReadFile(filepath.Join(pidDir, "stat"))
+		if err != nil {
+			// Process may have exited between ReadDir and ReadFile.
+			continue
+		}
+		statComm, ppid, ok := parseProcStat(string(statBytes))
+		if !ok {
+			continue
+		}
+
+		comm := statComm
+		if commBytes, err := os.ReadFile(filepath.Join(pidDir, "comm")); err == nil {
+			if trimmed := strings.TrimSpace(string(commBytes)); trimmed != "" {
+				comm = trimmed
+			}
+		}
+
+		entries = append(entries, procEntry{
+			pid:  pid,
+			ppid: ppid,
+			comm: comm,
+		})
+	}
+	return entries, nil
+}
+
+// parseProcStat parses `/proc/<pid>/stat` safely even when comm contains spaces or parentheses.
+func parseProcStat(raw string) (comm string, ppid int, ok bool) {
+	openIdx := strings.IndexByte(raw, '(')
+	closeIdx := strings.LastIndexByte(raw, ')')
+	if openIdx < 0 || closeIdx <= openIdx {
+		return "", 0, false
+	}
+	comm = raw[openIdx+1 : closeIdx]
+	rest := strings.Fields(raw[closeIdx+1:])
+	// After "(comm)", fields[0] is state and fields[1] is ppid.
+	if len(rest) < 2 {
+		return "", 0, false
+	}
+	p, err := strconv.Atoi(rest[1])
+	if err != nil {
+		return "", 0, false
+	}
+	return comm, p, true
+}
+
+type loginctlSessionSummary struct {
+	id    string
+	user  string
+	class string
+	tty   string
+}
+
+func (g *Guard) checkLoginctlSessions(ctx context.Context) []string {
+	listCtx, cancel := context.WithTimeout(ctx, loginctlTimeout)
+	defer cancel()
+
+	out, err := g.cmdRunner(listCtx, "loginctl", "list-sessions", "--no-legend")
+	if err != nil {
+		// Gracefully degrade when loginctl / systemd-logind is unavailable.
+		return nil
+	}
+
+	sessions := parseListSessions(string(out))
+	if len(sessions) == 0 {
+		return nil
+	}
+
+	var reasons []string
+	for _, sess := range sessions {
+		if ctx.Err() != nil {
+			break
+		}
+		showCtx, showCancel := context.WithTimeout(ctx, loginctlTimeout)
+		propsOut, err := g.cmdRunner(
+			showCtx,
+			"loginctl", "show-session", sess.id,
+			"-p", "State",
+			"-p", "Remote",
+			"-p", "Type",
+			"-p", "Class",
+			"-p", "IdleHint",
+			"-p", "IdleSinceHintUSec",
+			"-p", "IdleSinceHint",
+			"-p", "User",
+			"-p", "Name",
+			"-p", "TTY",
+		)
+		showCancel()
+		if err != nil {
+			continue
+		}
+
+		props := parseKeyValueProps(string(propsOut))
+		reason := g.evaluateSession(sess, props)
+		if reason != "" {
+			reasons = append(reasons, reason)
+		}
+	}
+	return reasons
+}
+
+func parseListSessions(out string) []loginctlSessionSummary {
+	var sessions []loginctlSessionSummary
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		s := loginctlSessionSummary{id: fields[0]}
+		if len(fields) >= 3 && fields[2] != "-" {
+			s.user = fields[2]
+		}
+		if len(fields) >= 6 && fields[5] != "-" {
+			s.class = fields[5]
+		}
+		if len(fields) >= 7 && fields[6] != "-" {
+			s.tty = fields[6]
+		}
+		sessions = append(sessions, s)
+	}
+	return sessions
+}
+
+func parseKeyValueProps(out string) map[string]string {
+	props := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return props
+}
+
+func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]string) string {
+	state := strings.ToLower(props["State"])
+	remote := strings.ToLower(props["Remote"])
+	sessType := strings.ToLower(props["Type"])
+	class := strings.ToLower(props["Class"])
+	if class == "" {
+		class = strings.ToLower(sess.class)
+	}
+
+	// Ignore systemd --user manager or background/greeter sessions.
+	if class != "" && class != "user" {
+		return ""
+	}
+
+	tty := props["TTY"]
+	if tty == "" || tty == "-" {
+		tty = sess.tty
+	}
+
+	user := props["Name"]
+	if user == "" {
+		user = props["User"]
+	}
+	if user == "" {
+		user = sess.user
+	}
+
+	// Check remote (SSH) session.
+	if g.opts.CheckSSH && remote == "yes" {
+		if state == "active" || (state == "online" && tty != "") {
+			switch {
+			case user != "" && tty != "":
+				return fmt.Sprintf("active SSH session: %s (%s)", user, tty)
+			case user != "":
+				return fmt.Sprintf("active SSH session: %s (session %s)", user, sess.id)
+			default:
+				return fmt.Sprintf("active SSH session: %s", sess.id)
+			}
+		}
+		return ""
+	}
+
+	// Check local graphical/tty desktop session.
+	if g.opts.CheckDesktopIdle && remote == "no" && state == "active" {
+		if !isLocalInteractiveSession(sessType, tty) {
+			return ""
+		}
+
+		idleHint := strings.ToLower(props["IdleHint"])
+		if idleHint == "no" || idleHint == "" {
+			return "desktop session active"
+		}
+		if idleHint == "yes" {
+			idleSinceRaw := props["IdleSinceHintUSec"]
+			if idleSinceRaw == "" || idleSinceRaw == "0" {
+				idleSinceRaw = props["IdleSinceHint"]
+			}
+			if idleSince, ok := parseIdleSince(idleSinceRaw); ok {
+				idleDur := g.now().Sub(idleSince)
+				if idleDur < 0 {
+					idleDur = 0
+				}
+				if idleDur < g.opts.IdleThreshold {
+					return fmt.Sprintf(
+						"desktop session active (idle %s < %s)",
+						formatDuration(idleDur),
+						formatDuration(g.opts.IdleThreshold),
+					)
+				}
+			}
+		}
+	}
+
+	return ""
+}
+
+func isLocalInteractiveSession(sessType, tty string) bool {
+	switch sessType {
+	case "x11", "wayland", "mir", "tty":
+		return true
+	case "", "unspecified":
+		return tty != ""
+	default:
+		return false
+	}
+}
+
+func parseIdleSince(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" || raw == "n/a" {
+		return time.Time{}, false
+	}
+	if usec, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if usec <= 0 {
+			return time.Time{}, false
+		}
+		return time.UnixMicro(usec), true
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"Mon 2006-01-02 15:04:05 MST",
+		"2006-01-02 15:04:05 MST",
+		"Mon 2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05 -0700",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func (g *Guard) runPreShutdownHook(ctx context.Context, cmd string) (string, bool) {
+	hookCtx, cancel := context.WithTimeout(ctx, preShutdownTimeout)
+	defer cancel()
+
+	out, err := g.cmdRunner(hookCtx, "sh", "-c", cmd)
+	if err == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed != "" {
+		return fmt.Sprintf("pre-shutdown hook rejected: %s", trimmed), true
+	}
+	return fmt.Sprintf("pre-shutdown hook rejected: %v", err), true
+}
+
+func formatActiveTasksReason(tasks []string) string {
+	const maxListed = 5
+	noun := "tasks"
+	if len(tasks) == 1 {
+		noun = "task"
+	}
+	if len(tasks) <= maxListed {
+		return fmt.Sprintf("%d active %s: %s", len(tasks), noun, strings.Join(tasks, ", "))
+	}
+	shown := strings.Join(tasks[:maxListed], ", ")
+	return fmt.Sprintf("%d active %s: %s (+%d more)", len(tasks), noun, shown, len(tasks)-maxListed)
+}
+
+func formatDuration(d time.Duration) string {
+	d = d.Round(time.Second)
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	if d >= time.Hour && d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	return d.String()
+}
+
+func sourceDisplay(source string) string {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func defaultCmdRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.CombinedOutput()
+}
+
+// CheckPoweroffPermission verifies that systemctl and loginctl are available and
+// responsive for `deardev doctor`.
+func CheckPoweroffPermission(ctx context.Context) (string, error) {
+	return checkPoweroffPermissionWith(ctx, exec.LookPath, defaultCmdRunner)
+}
+
+func checkPoweroffPermissionWith(
+	ctx context.Context,
+	lookPath func(string) (string, error),
+	runner cmdRunnerFunc,
+) (string, error) {
+	systemctlPath, err := lookPath("systemctl")
+	if err != nil {
+		return "", fmt.Errorf("systemctl not found in PATH: %w", err)
+	}
+
+	loginctlPath, err := lookPath("loginctl")
+	if err != nil {
+		return fmt.Sprintf("systemctl at %s", systemctlPath), fmt.Errorf("loginctl not found in PATH: %w", err)
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, doctorCmdTimeout)
+	defer cancel()
+	out, err := runner(checkCtx, loginctlPath, "list-sessions", "--no-legend")
+	if err != nil {
+		trimmed := strings.TrimSpace(string(out))
+		if trimmed != "" {
+			return fmt.Sprintf("systemctl at %s", systemctlPath), fmt.Errorf("loginctl check failed: %w (%s)", err, trimmed)
+		}
+		return fmt.Sprintf("systemctl at %s", systemctlPath), fmt.Errorf("loginctl check failed: %w", err)
+	}
+
+	sessions := parseListSessions(string(out))
+	return fmt.Sprintf("systemctl at %s; loginctl ok (%d sessions)", systemctlPath, len(sessions)), nil
+}

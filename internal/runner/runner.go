@@ -1,0 +1,660 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// RunRequest describes a single CLI agent execution or resume request.
+type RunRequest struct {
+	TaskID          string
+	WorktreePath    string
+	Prompt          string
+	SessionID       string
+	Model           string
+	Effort          string
+	LogPath         string
+	LastMessagePath string
+	ExtraEnv        []string
+}
+
+// RunResult summarizes the outcome of a completed runner invocation.
+type RunResult struct {
+	SessionID   string
+	LastMessage string
+	ExitCode    int
+	Duration    time.Duration
+	Stopped     bool
+}
+
+// Runner abstracts an external AI coding CLI adapter.
+type Runner interface {
+	Name() string
+	Start(ctx context.Context, req RunRequest) (*RunningProcess, error)
+	Resume(ctx context.Context, sessionID string, req RunRequest) (*RunningProcess, error)
+}
+
+// Registry stores named Runner implementations.
+type Registry struct {
+	mu      sync.RWMutex
+	runners map[string]Runner
+}
+
+// NewRegistry builds a Registry populated with the provided runners.
+func NewRegistry(runners ...Runner) *Registry {
+	reg := &Registry{
+		runners: make(map[string]Runner, len(runners)),
+	}
+	for _, r := range runners {
+		if r == nil {
+			continue
+		}
+		key := normalizeRunnerName(r.Name())
+		if key == "" {
+			continue
+		}
+		reg.runners[key] = r
+	}
+	return reg
+}
+
+// Get returns the Runner registered under name.
+func (r *Registry) Get(name string) (Runner, error) {
+	if r == nil {
+		return nil, fmt.Errorf("runner registry is nil")
+	}
+	key := normalizeRunnerName(name)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	runner, ok := r.runners[key]
+	if !ok {
+		return nil, fmt.Errorf("runner not found: %q", name)
+	}
+	return runner, nil
+}
+
+// Names returns all registered runner names sorted alphabetically.
+func (r *Registry) Names() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.runners))
+	for _, runner := range r.runners {
+		names = append(names, runner.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+func normalizeRunnerName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// RunningProcess tracks an active subprocess and its process group.
+type RunningProcess struct {
+	pid     int
+	cmd     *exec.Cmd
+	doneCh  chan struct{}
+	stopMu  sync.Mutex
+	stopped atomic.Bool
+
+	result  *RunResult
+	waitErr error
+}
+
+// PID returns the OS process ID (also the process group ID) of the running process.
+func (p *RunningProcess) PID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+// Stop gracefully stops the process group: SIGINT -> wait grace -> SIGTERM -> wait 5s -> SIGKILL.
+// Calling Stop after the process has already exited is a no-op.
+func (p *RunningProcess) Stop(grace time.Duration) error {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return nil
+	}
+
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+
+	select {
+	case <-p.doneCh:
+		return nil
+	default:
+	}
+
+	p.stopped.Store(true)
+
+	pgid := p.pid
+	if actualPGID, err := syscall.Getpgid(p.pid); err == nil && actualPGID > 0 {
+		pgid = actualPGID
+	}
+
+	if err := signalPGID(pgid, syscall.SIGINT); err != nil {
+		<-p.doneCh
+		return err
+	}
+	if waitDone(p.doneCh, grace) {
+		return nil
+	}
+
+	if err := signalPGID(pgid, syscall.SIGTERM); err != nil {
+		<-p.doneCh
+		return err
+	}
+	if waitDone(p.doneCh, 5*time.Second) {
+		return nil
+	}
+
+	if err := signalPGID(pgid, syscall.SIGKILL); err != nil {
+		<-p.doneCh
+		return err
+	}
+	<-p.doneCh
+	return nil
+}
+
+// Wait blocks until the subprocess and its log/stream readers finish, then returns the RunResult.
+func (p *RunningProcess) Wait() (*RunResult, error) {
+	if p == nil {
+		return nil, fmt.Errorf("running process is nil")
+	}
+	<-p.doneCh
+	return p.result, p.waitErr
+}
+
+func signalPGID(pgid int, sig syscall.Signal) error {
+	if pgid <= 0 {
+		return nil
+	}
+	err := syscall.Kill(-pgid, sig)
+	if err == nil || errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return fmt.Errorf("send %v to process group %d: %w", sig, pgid, err)
+}
+
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+type resultFinalizer func(res *RunResult) error
+
+func startProcess(
+	ctx context.Context,
+	bin string,
+	args []string,
+	req RunRequest,
+	stdinData string,
+	hasStdin bool,
+	parser *jsonStreamParser,
+	finalizer resultFinalizer,
+) (*RunningProcess, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("context already canceled: %w", err)
+	}
+	if strings.TrimSpace(bin) == "" {
+		return nil, fmt.Errorf("runner binary is required")
+	}
+
+	cmd := exec.Command(bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if req.WorktreePath != "" {
+		cmd.Dir = req.WorktreePath
+	}
+
+	env := os.Environ()
+	if req.TaskID != "" {
+		env = append(env, "DEARDEV_TASK_ID="+req.TaskID)
+	}
+	if len(req.ExtraEnv) > 0 {
+		env = append(env, req.ExtraEnv...)
+	}
+	cmd.Env = env
+
+	if hasStdin {
+		cmd.Stdin = strings.NewReader(stdinData)
+	}
+
+	var logFile *os.File
+	if req.LogPath != "" {
+		if err := os.MkdirAll(filepath.Dir(req.LogPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create log directory for %q: %w", req.LogPath, err)
+		}
+		f, err := os.OpenFile(req.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, fmt.Errorf("open log file %q: %w", req.LogPath, err)
+		}
+		logFile = f
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("create stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("create stderr pipe: %w", err)
+	}
+
+	startTime := time.Now()
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("start %q: %w", bin, err)
+	}
+
+	rp := &RunningProcess{
+		pid:    cmd.Process.Pid,
+		cmd:    cmd,
+		doneCh: make(chan struct{}),
+	}
+
+	var (
+		logMu     sync.Mutex
+		readersWg sync.WaitGroup
+		ioErrMu   sync.Mutex
+		firstIO   error
+	)
+	recordIOErr := func(err error) {
+		if err == nil {
+			return
+		}
+		ioErrMu.Lock()
+		if firstIO == nil {
+			firstIO = err
+		}
+		ioErrMu.Unlock()
+	}
+
+	readStream := func(r io.Reader, parse bool) {
+		defer readersWg.Done()
+		br := bufio.NewReader(r)
+		for {
+			line, readErr := br.ReadBytes('\n')
+			if len(line) > 0 {
+				if logFile != nil {
+					logMu.Lock()
+					_, werr := logFile.Write(line)
+					logMu.Unlock()
+					if werr != nil {
+						recordIOErr(fmt.Errorf("write log %q: %w", req.LogPath, werr))
+					}
+				}
+				if parse && parser != nil {
+					trimmed := strings.TrimRight(string(line), "\r\n")
+					parser.parseLine(trimmed)
+				}
+			}
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					recordIOErr(fmt.Errorf("read process stream: %w", readErr))
+				}
+				return
+			}
+		}
+	}
+
+	readersWg.Add(2)
+	go readStream(stdoutPipe, true)
+	go readStream(stderrPipe, false)
+
+	go func() {
+		defer close(rp.doneCh)
+
+		readersWg.Wait()
+		waitErr := cmd.Wait()
+		duration := time.Since(startTime)
+
+		if logFile != nil {
+			if closeErr := logFile.Close(); closeErr != nil {
+				recordIOErr(fmt.Errorf("close log %q: %w", req.LogPath, closeErr))
+			}
+		}
+
+		exitCode := 0
+		var finalWaitErr error
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				finalWaitErr = fmt.Errorf("wait %q: %w", bin, waitErr)
+			}
+		}
+		if finalWaitErr == nil && firstIO != nil {
+			finalWaitErr = firstIO
+		}
+
+		var sessID, lastMsg string
+		if parser != nil {
+			sessID, lastMsg = parser.result()
+		}
+		if sessID == "" {
+			sessID = req.SessionID
+		}
+
+		res := &RunResult{
+			SessionID:   sessID,
+			LastMessage: lastMsg,
+			ExitCode:    exitCode,
+			Duration:    duration,
+			Stopped:     rp.stopped.Load(),
+		}
+
+		if finalizer != nil {
+			if err := finalizer(res); err != nil && finalWaitErr == nil {
+				finalWaitErr = err
+			}
+		}
+
+		rp.result = res
+		rp.waitErr = finalWaitErr
+	}()
+
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = rp.Stop(3 * time.Second)
+			case <-rp.doneCh:
+			}
+		}()
+	}
+
+	return rp, nil
+}
+
+func writeLastMessageFile(path, content string) error {
+	if path == "" || content == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create last message directory for %q: %w", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write last message file %q: %w", path, err)
+	}
+	return nil
+}
+
+func ensureParentDir(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create parent directory for %q: %w", path, err)
+	}
+	return nil
+}
+
+type jsonStreamParser struct {
+	mu           sync.Mutex
+	sessionID    string
+	finalText    string
+	deltaBuf     strings.Builder
+	lastWasDelta bool
+}
+
+func newJSONStreamParser() *jsonStreamParser {
+	return &jsonStreamParser{}
+}
+
+func (p *jsonStreamParser) parseLine(line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if sid := extractSessionID(obj); sid != "" {
+		p.sessionID = sid
+	}
+
+	if isDelta, text := extractAssistantText(obj); text != "" {
+		if isDelta {
+			p.deltaBuf.WriteString(text)
+			p.lastWasDelta = true
+		} else {
+			p.finalText = text
+			p.deltaBuf.Reset()
+			p.lastWasDelta = false
+		}
+	}
+}
+
+func (p *jsonStreamParser) result() (sessionID, lastMessage string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.lastWasDelta && p.deltaBuf.Len() > 0 {
+		return p.sessionID, p.deltaBuf.String()
+	}
+	if p.finalText != "" {
+		return p.sessionID, p.finalText
+	}
+	return p.sessionID, p.deltaBuf.String()
+}
+
+var sessionIDKeys = []string{
+	"session_id",
+	"sessionId",
+	"sessionID",
+	"conversation_id",
+	"conversationId",
+	"thread_id",
+	"threadId",
+}
+
+var nestedSessionContainers = []string{
+	"metadata",
+	"data",
+	"thread",
+	"session",
+	"part",
+}
+
+func extractSessionID(obj map[string]any) string {
+	for _, key := range sessionIDKeys {
+		if s, ok := obj[key].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, container := range nestedSessionContainers {
+		if sub, ok := obj[container].(map[string]any); ok {
+			for _, key := range sessionIDKeys {
+				if s, ok := sub[key].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractAssistantText(obj map[string]any) (isDelta bool, text string) {
+	typeStr := strings.ToLower(stringField(obj, "type"))
+	roleStr := strings.ToLower(stringField(obj, "role"))
+
+	if roleStr == "user" || typeStr == "user" || typeStr == "user_message" {
+		return false, ""
+	}
+
+	if strings.Contains(typeStr, "delta") {
+		if d, ok := obj["delta"]; ok {
+			if t := extractTextValue(d); t != "" {
+				return true, t
+			}
+		}
+		for _, k := range []string{"text", "content", "delta_text"} {
+			if t := extractTextValue(obj[k]); t != "" {
+				return true, t
+			}
+		}
+		if sub, ok := obj["data"].(map[string]any); ok {
+			if t := extractTextValue(sub); t != "" {
+				return true, t
+			}
+		}
+		return false, ""
+	}
+
+	if d, ok := obj["delta"]; ok && d != nil {
+		if t := extractTextValue(d); t != "" {
+			return true, t
+		}
+	}
+
+	for _, k := range []string{"result", "response", "output"} {
+		if t := extractTextValue(obj[k]); t != "" {
+			return false, t
+		}
+	}
+
+	if msg, ok := obj["message"]; ok {
+		if msgMap, ok := msg.(map[string]any); ok {
+			if strings.ToLower(stringField(msgMap, "role")) != "user" {
+				if t := extractTextFromMap(msgMap); t != "" {
+					return false, t
+				}
+			}
+		} else if t := extractTextValue(msg); t != "" {
+			return false, t
+		}
+	}
+
+	if item, ok := obj["item"].(map[string]any); ok {
+		itemType := strings.ToLower(stringField(item, "type"))
+		if itemType == "" || itemType == "agent_message" || itemType == "assistant_message" || itemType == "message" || itemType == "text" {
+			if t := extractTextFromMap(item); t != "" {
+				return false, t
+			}
+		}
+	}
+
+	if part, ok := obj["part"].(map[string]any); ok {
+		partType := strings.ToLower(stringField(part, "type"))
+		if partType == "" || partType == "text" || partType == "assistant" {
+			if t := extractTextFromMap(part); t != "" {
+				return false, t
+			}
+		}
+	}
+
+	if data, ok := obj["data"].(map[string]any); ok {
+		if subDelta, t := extractAssistantText(data); t != "" {
+			return subDelta, t
+		}
+	}
+
+	for _, k := range []string{"text", "content"} {
+		if t := extractTextValue(obj[k]); t != "" {
+			return false, t
+		}
+	}
+
+	return false, ""
+}
+
+func extractTextFromMap(m map[string]any) string {
+	for _, k := range []string{"result", "text", "content", "message"} {
+		if t := extractTextValue(m[k]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func extractTextValue(v any) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case []any:
+		var b strings.Builder
+		for _, elem := range val {
+			if m, ok := elem.(map[string]any); ok {
+				elemType := strings.ToLower(stringField(m, "type"))
+				if elemType == "" || elemType == "text" || elemType == "output_text" || elemType == "text_delta" {
+					if t := extractTextValue(m["text"]); t != "" {
+						b.WriteString(t)
+						continue
+					}
+					if t := extractTextValue(m["content"]); t != "" {
+						b.WriteString(t)
+					}
+				}
+			} else if s, ok := elem.(string); ok {
+				b.WriteString(s)
+			}
+		}
+		return b.String()
+	case map[string]any:
+		return extractTextFromMap(val)
+	default:
+		return ""
+	}
+}
+
+func stringField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

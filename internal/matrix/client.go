@@ -1,0 +1,281 @@
+// Package matrix wraps maunium.net/go/mautrix for unencrypted ops rooms
+// and parses strict command-only messages.
+package matrix
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"strings"
+	"sync"
+	"time"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+)
+
+// IncomingMessage represents a filtered command message from the configured ops room.
+type IncomingMessage struct {
+	EventID   string
+	Sender    string
+	Body      string
+	Timestamp time.Time
+}
+
+// Client wraps a mautrix.Client scoped to a single unencrypted ops room.
+type Client struct {
+	homeserverURL string
+	accessToken   string
+	roomID        id.RoomID
+	allowedUsers  map[id.UserID]struct{}
+
+	mu         sync.RWMutex
+	cli        *mautrix.Client
+	selfUserID id.UserID
+}
+
+// NewClient constructs a Matrix client bound to roomID and an optional user allowlist.
+func NewClient(homeserverURL, accessToken, roomID string, allowedUsers []string) *Client {
+	allowed := make(map[id.UserID]struct{}, len(allowedUsers))
+	for _, u := range allowedUsers {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			allowed[id.UserID(trimmed)] = struct{}{}
+		}
+	}
+	return &Client{
+		homeserverURL: strings.TrimRight(strings.TrimSpace(homeserverURL), "/"),
+		accessToken:   accessToken,
+		roomID:        id.RoomID(strings.TrimSpace(roomID)),
+		allowedUsers:  allowed,
+	}
+}
+
+func (c *Client) sdkClient() (*mautrix.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cli != nil {
+		return c.cli, nil
+	}
+	if c.homeserverURL == "" {
+		return nil, errors.New("matrix: homeserver URL is empty")
+	}
+	cli, err := mautrix.NewClient(c.homeserverURL, c.selfUserID, c.accessToken)
+	if err != nil {
+		return nil, fmt.Errorf("init mautrix client: %w", err)
+	}
+	c.cli = cli
+	return cli, nil
+}
+
+// WhoAmI verifies credentials via /account/whoami and caches the bot user ID.
+func (c *Client) WhoAmI(ctx context.Context) (string, error) {
+	cli, err := c.sdkClient()
+	if err != nil {
+		return "", err
+	}
+	resp, err := cli.Whoami(ctx)
+	if err != nil {
+		return "", fmt.Errorf("matrix whoami: %w", err)
+	}
+	if resp.UserID == "" {
+		return "", errors.New("matrix whoami: empty user_id")
+	}
+	c.mu.Lock()
+	c.selfUserID = resp.UserID
+	cli.UserID = resp.UserID
+	c.mu.Unlock()
+	return string(resp.UserID), nil
+}
+
+// SendText sends a plain m.text message to the configured ops room.
+func (c *Client) SendText(ctx context.Context, plainText string) error {
+	return c.send(ctx, &event.MessageEventContent{
+		MsgType: event.MsgText,
+		Body:    plainText,
+	})
+}
+
+// SendHTML sends an m.text message with plain-text fallback and org.matrix.custom.html body.
+func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) error {
+	return c.send(ctx, &event.MessageEventContent{
+		MsgType:       event.MsgText,
+		Body:          plainText,
+		Format:        event.FormatHTML,
+		FormattedBody: htmlBody,
+	})
+}
+
+func (c *Client) send(ctx context.Context, content *event.MessageEventContent) error {
+	if c.roomID == "" {
+		return errors.New("matrix send: room ID is empty")
+	}
+	cli, err := c.sdkClient()
+	if err != nil {
+		return err
+	}
+	if _, err := cli.SendMessageEvent(ctx, c.roomID, event.EventMessage, content); err != nil {
+		return fmt.Errorf("matrix send message: %w", err)
+	}
+	return nil
+}
+
+// RunSyncLoop runs mautrix's sync loop until ctx is cancelled or a fatal error occurs.
+// When sinceToken is empty, a single timeout=0 sync captures next_batch so old
+// room history is never replayed as commands.
+func (c *Client) RunSyncLoop(
+	ctx context.Context,
+	sinceToken string,
+	onToken func(nextBatch string),
+	onMessage func(ctx context.Context, msg IncomingMessage),
+) error {
+	if c.roomID == "" {
+		return errors.New("matrix sync: room ID is empty")
+	}
+	cli, err := c.sdkClient()
+	if err != nil {
+		return err
+	}
+
+	if c.getSelfUserID() == "" {
+		if _, err := c.WhoAmI(ctx); err != nil {
+			return err
+		}
+	}
+
+	// Cold start: advance past existing room history without dispatching old commands.
+	if sinceToken == "" {
+		resp, err := cli.SyncRequest(ctx, 0, "", "", false, event.PresenceOffline)
+		if err != nil {
+			return fmt.Errorf("matrix initial sync: %w", err)
+		}
+		sinceToken = resp.NextBatch
+		if sinceToken != "" && onToken != nil {
+			onToken(sinceToken)
+		}
+	}
+
+	syncStore := &callbackSyncStore{
+		nextBatch: sinceToken,
+		onToken:   onToken,
+	}
+	cli.Store = syncStore
+
+	syncer := mautrix.NewDefaultSyncer()
+	syncer.OnEventType(event.EventMessage, func(evCtx context.Context, evt *event.Event) {
+		if onMessage == nil || evt == nil {
+			return
+		}
+		if evt.RoomID != c.roomID {
+			return
+		}
+		if self := c.getSelfUserID(); self != "" && evt.Sender == self {
+			return
+		}
+		if len(c.allowedUsers) > 0 {
+			if _, ok := c.allowedUsers[evt.Sender]; !ok {
+				return
+			}
+		}
+		msg := evt.Content.AsMessage()
+		if msg == nil || msg.MsgType != event.MsgText {
+			return
+		}
+		trimmed := strings.TrimSpace(msg.Body)
+		if !strings.HasPrefix(trimmed, "!") {
+			return
+		}
+		var ts time.Time
+		if evt.Timestamp > 0 {
+			ts = time.UnixMilli(evt.Timestamp).UTC()
+		}
+		onMessage(evCtx, IncomingMessage{
+			EventID:   string(evt.ID),
+			Sender:    string(evt.Sender),
+			Body:      trimmed,
+			Timestamp: ts,
+		})
+	})
+	cli.Syncer = syncer
+
+	err = cli.SyncWithContext(ctx)
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c *Client) getSelfUserID() id.UserID {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.selfUserID
+}
+
+type callbackSyncStore struct {
+	mu        sync.Mutex
+	filterID  string
+	nextBatch string
+	onToken   func(string)
+}
+
+func (s *callbackSyncStore) SaveFilterID(_ context.Context, _ id.UserID, filterID string) error {
+	s.mu.Lock()
+	s.filterID = filterID
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *callbackSyncStore) LoadFilterID(_ context.Context, _ id.UserID) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.filterID, nil
+}
+
+func (s *callbackSyncStore) SaveNextBatch(_ context.Context, _ id.UserID, nextBatch string) error {
+	s.mu.Lock()
+	changed := nextBatch != "" && nextBatch != s.nextBatch
+	s.nextBatch = nextBatch
+	cb := s.onToken
+	s.mu.Unlock()
+	if changed && cb != nil {
+		cb(nextBatch)
+	}
+	return nil
+}
+
+func (s *callbackSyncStore) LoadNextBatch(_ context.Context, _ id.UserID) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextBatch, nil
+}
+
+// EscapeHTML escapes text for org.matrix.custom.html messages.
+func EscapeHTML(s string) string {
+	return html.EscapeString(s)
+}
+
+// FormatBold wraps escaped text in <strong>.
+func FormatBold(s string) string {
+	return "<strong>" + html.EscapeString(s) + "</strong>"
+}
+
+// FormatCode wraps escaped text in <code>.
+func FormatCode(s string) string {
+	return "<code>" + html.EscapeString(s) + "</code>"
+}
+
+// FormatPre wraps escaped text in <pre><code>.
+func FormatPre(s string) string {
+	return "<pre><code>" + html.EscapeString(s) + "</code></pre>"
+}
+
+// FormatLink builds a safe HTML anchor for http/https URLs.
+func FormatLink(href, label string) string {
+	trimmed := strings.TrimSpace(href)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "http://") {
+		return html.EscapeString(label)
+	}
+	return `<a href="` + html.EscapeString(trimmed) + `">` + html.EscapeString(label) + `</a>`
+}

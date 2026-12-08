@@ -1,0 +1,497 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Duration wraps time.Duration to support human-readable TOML text decoding and encoding.
+type Duration time.Duration
+
+// UnmarshalText parses a Go duration string such as "20s" or "10m".
+func (d *Duration) UnmarshalText(text []byte) error {
+	s := strings.TrimSpace(string(text))
+	if s == "" {
+		*d = 0
+		return nil
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", s, err)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// MarshalText formats the duration as a Go duration string.
+func (d Duration) MarshalText() ([]byte, error) {
+	return []byte(time.Duration(d).String()), nil
+}
+
+// Std returns the underlying time.Duration value.
+func (d Duration) Std() time.Duration {
+	return time.Duration(d)
+}
+
+// String returns the string representation of the duration.
+func (d Duration) String() string {
+	return time.Duration(d).String()
+}
+
+// Config is the top-level configuration for deardev.
+type Config struct {
+	DataDir            string        `toml:"data_dir"`
+	SocketPath         string        `toml:"socket_path"`
+	MaxConcurrentTasks int           `toml:"max_concurrent_tasks"`
+	DefaultAgent       string        `toml:"default_agent"`
+	Forgejo            ForgejoConfig `toml:"forgejo"`
+	Docs               DocsConfig    `toml:"docs"`
+	Matrix             MatrixConfig  `toml:"matrix"`
+	Runners            RunnersConfig `toml:"runners"`
+	Power              PowerConfig   `toml:"power"`
+	Repos              []RepoConfig  `toml:"repos"`
+}
+
+// ForgejoConfig configures Forgejo polling and issue/PR interactions.
+type ForgejoConfig struct {
+	URL                string   `toml:"url"`
+	Token              string   `toml:"token"`
+	TokenEnv           string   `toml:"token_env"`
+	TokenFile          string   `toml:"token_file"`
+	PollInterval       Duration `toml:"poll_interval"`
+	AllowedAuthors     []string `toml:"allowed_authors"`
+	TriggerLabel       string   `toml:"trigger_label"`
+	RemoveTriggerLabel *bool    `toml:"remove_trigger_label"`
+	SolutionReaction   string   `toml:"solution_reaction"`
+	IgnoreSections     []string `toml:"ignore_sections"`
+}
+
+// DocsConfig configures external documentation export via rclone.
+type DocsConfig struct {
+	RcloneBin    string `toml:"rclone_bin"`
+	GDriveRemote string `toml:"gdrive_remote"`
+	ExportFormat string `toml:"export_format"`
+}
+
+// MatrixConfig configures the Matrix bot integration.
+type MatrixConfig struct {
+	Enabled         bool     `toml:"enabled"`
+	HomeserverURL   string   `toml:"homeserver_url"`
+	AccessToken     string   `toml:"access_token"`
+	AccessTokenEnv  string   `toml:"access_token_env"`
+	AccessTokenFile string   `toml:"access_token_file"`
+	RoomID          string   `toml:"room_id"`
+	AllowedUsers    []string `toml:"allowed_users"`
+}
+
+// RunnersConfig groups per-agent runner settings.
+type RunnersConfig struct {
+	Agy      AgyConfig      `toml:"agy"`
+	Codex    CodexConfig    `toml:"codex"`
+	Opencode OpencodeConfig `toml:"opencode"`
+}
+
+// AgyConfig configures the agy coding agent CLI.
+type AgyConfig struct {
+	Bin       string   `toml:"bin"`
+	Mode      string   `toml:"mode"`
+	Model     string   `toml:"model"`
+	Effort    string   `toml:"effort"`
+	Agent     string   `toml:"agent"`
+	ExtraArgs []string `toml:"extra_args"`
+}
+
+// CodexConfig configures the codex coding agent CLI.
+type CodexConfig struct {
+	Bin             string   `toml:"bin"`
+	Model           string   `toml:"model"`
+	ApproveForMe    *bool    `toml:"approve_for_me"`
+	Sandbox         string   `toml:"sandbox"`
+	ReasoningEffort string   `toml:"reasoning_effort"`
+	ExtraArgs       []string `toml:"extra_args"`
+}
+
+// OpencodeConfig configures the opencode coding agent CLI.
+type OpencodeConfig struct {
+	Bin        string   `toml:"bin"`
+	Model      string   `toml:"model"`
+	Agent      string   `toml:"agent"`
+	Auto       *bool    `toml:"auto"`
+	Standalone bool     `toml:"standalone"`
+	ExtraArgs  []string `toml:"extra_args"`
+}
+
+// PowerConfig configures idle detection and automatic shutdown behavior.
+type PowerConfig struct {
+	Enabled             *bool    `toml:"enabled"`
+	GracePeriod         Duration `toml:"grace_period"`
+	IdleThreshold       Duration `toml:"idle_threshold"`
+	CheckSSH            *bool    `toml:"check_ssh"`
+	CheckDesktopIdle    *bool    `toml:"check_desktop_idle"`
+	WatchProcesses      []string `toml:"watch_processes"`
+	PreShutdownCheckCmd string   `toml:"pre_shutdown_check_cmd"`
+	PoweroffCmd         string   `toml:"poweroff_cmd"`
+	AllowAgentShutdown  bool     `toml:"allow_agent_shutdown"`
+	NotifyDesktop       *bool    `toml:"notify_desktop"`
+}
+
+// RepoConfig configures a managed repository.
+type RepoConfig struct {
+	Alias        string `toml:"alias"`
+	Name         string `toml:"name"`
+	LocalPath    string `toml:"local_path"`
+	DefaultBase  string `toml:"default_base"`
+	DefaultAgent string `toml:"default_agent"`
+	BranchPrefix string `toml:"branch_prefix"`
+	BootstrapCmd string `toml:"bootstrap_cmd"`
+	AutoShutdown bool   `toml:"auto_shutdown"`
+	AutoCreatePR *bool  `toml:"auto_create_pr"`
+}
+
+// DefaultConfigPath returns the default configuration file path using XDG_CONFIG_HOME or ~/.config.
+func DefaultConfigPath() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(expandHome(xdg), "deardev", "config.toml")
+	}
+	return expandHome("~/.config/deardev/config.toml")
+}
+
+// Load reads, parses, applies defaults, expands paths, and validates a TOML configuration file.
+func Load(path string) (*Config, error) {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultConfigPath()
+	}
+	path = expandHome(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	cfg := &Config{}
+	if err := toml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	cfg.applyDefaults()
+	cfg.expandPaths()
+
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	}
+
+	return cfg, nil
+}
+
+func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.DataDir) == "" {
+		c.DataDir = "~/.local/share/deardev"
+	}
+	if strings.TrimSpace(c.SocketPath) == "" {
+		if runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
+			c.SocketPath = filepath.Join(runtimeDir, "deardev.sock")
+		} else {
+			c.SocketPath = fmt.Sprintf("/tmp/deardev-%d.sock", os.Getuid())
+		}
+	}
+	if c.MaxConcurrentTasks == 0 {
+		c.MaxConcurrentTasks = 2
+	}
+	if strings.TrimSpace(c.DefaultAgent) == "" {
+		c.DefaultAgent = "agy"
+	}
+
+	// Forgejo defaults.
+	c.Forgejo.URL = strings.TrimRight(strings.TrimSpace(c.Forgejo.URL), "/")
+	if c.Forgejo.PollInterval == 0 {
+		c.Forgejo.PollInterval = Duration(20 * time.Second)
+	}
+	if strings.TrimSpace(c.Forgejo.TriggerLabel) == "" {
+		c.Forgejo.TriggerLabel = "ai"
+	}
+	if c.Forgejo.RemoveTriggerLabel == nil {
+		c.Forgejo.RemoveTriggerLabel = boolPtr(true)
+	}
+	if strings.TrimSpace(c.Forgejo.SolutionReaction) == "" {
+		c.Forgejo.SolutionReaction = "rocket"
+	}
+	if c.Forgejo.IgnoreSections == nil {
+		c.Forgejo.IgnoreSections = []string{}
+	}
+
+	// Docs defaults.
+	if strings.TrimSpace(c.Docs.RcloneBin) == "" {
+		c.Docs.RcloneBin = "rclone"
+	}
+	if strings.TrimSpace(c.Docs.GDriveRemote) == "" {
+		c.Docs.GDriveRemote = "gdrive"
+	}
+	if strings.TrimSpace(c.Docs.ExportFormat) == "" {
+		c.Docs.ExportFormat = "md"
+	}
+
+	// Matrix normalization.
+	c.Matrix.HomeserverURL = strings.TrimRight(strings.TrimSpace(c.Matrix.HomeserverURL), "/")
+
+	// Runners defaults.
+	if strings.TrimSpace(c.Runners.Agy.Bin) == "" {
+		c.Runners.Agy.Bin = "agy"
+	}
+	if strings.TrimSpace(c.Runners.Agy.Mode) == "" {
+		c.Runners.Agy.Mode = "auto"
+	}
+	if strings.TrimSpace(c.Runners.Codex.Bin) == "" {
+		c.Runners.Codex.Bin = "codex"
+	}
+	if c.Runners.Codex.ApproveForMe == nil {
+		c.Runners.Codex.ApproveForMe = boolPtr(true)
+	}
+	if strings.TrimSpace(c.Runners.Codex.Sandbox) == "" {
+		c.Runners.Codex.Sandbox = "workspace-write"
+	}
+	if strings.TrimSpace(c.Runners.Opencode.Bin) == "" {
+		c.Runners.Opencode.Bin = "opencode"
+	}
+	if c.Runners.Opencode.Auto == nil {
+		c.Runners.Opencode.Auto = boolPtr(true)
+	}
+
+	// Power defaults.
+	if c.Power.Enabled == nil {
+		c.Power.Enabled = boolPtr(true)
+	}
+	if c.Power.GracePeriod == 0 {
+		c.Power.GracePeriod = Duration(60 * time.Second)
+	}
+	if c.Power.IdleThreshold == 0 {
+		c.Power.IdleThreshold = Duration(10 * time.Minute)
+	}
+	if c.Power.CheckSSH == nil {
+		c.Power.CheckSSH = boolPtr(true)
+	}
+	if c.Power.CheckDesktopIdle == nil {
+		c.Power.CheckDesktopIdle = boolPtr(true)
+	}
+	if c.Power.WatchProcesses == nil {
+		c.Power.WatchProcesses = []string{"agy", "codex", "opencode", "nvim", "git", "rclone", "nix"}
+	}
+	if strings.TrimSpace(c.Power.PoweroffCmd) == "" {
+		c.Power.PoweroffCmd = "systemctl poweroff"
+	}
+	if c.Power.NotifyDesktop == nil {
+		c.Power.NotifyDesktop = boolPtr(true)
+	}
+
+	// Repo defaults.
+	for i := range c.Repos {
+		if strings.TrimSpace(c.Repos[i].DefaultBase) == "" {
+			c.Repos[i].DefaultBase = "main"
+		}
+		if strings.TrimSpace(c.Repos[i].BranchPrefix) == "" {
+			c.Repos[i].BranchPrefix = "deardev"
+		}
+		if c.Repos[i].AutoCreatePR == nil {
+			c.Repos[i].AutoCreatePR = boolPtr(true)
+		}
+	}
+}
+
+func (c *Config) expandPaths() {
+	c.DataDir = expandHome(c.DataDir)
+	c.SocketPath = expandHome(c.SocketPath)
+	c.Forgejo.TokenFile = expandHome(c.Forgejo.TokenFile)
+	c.Matrix.AccessTokenFile = expandHome(c.Matrix.AccessTokenFile)
+	for i := range c.Repos {
+		c.Repos[i].LocalPath = expandHome(c.Repos[i].LocalPath)
+	}
+}
+
+func (c *Config) validate() error {
+	if c.MaxConcurrentTasks < 1 {
+		return fmt.Errorf("max_concurrent_tasks must be >= 1, got %d", c.MaxConcurrentTasks)
+	}
+	if c.Forgejo.PollInterval < 0 {
+		return fmt.Errorf("forgejo.poll_interval must be >= 0, got %s", c.Forgejo.PollInterval)
+	}
+	if c.Forgejo.URL != "" {
+		if err := validateHTTPURL(c.Forgejo.URL); err != nil {
+			return fmt.Errorf("forgejo.url: %w", err)
+		}
+	}
+	if c.Matrix.Enabled {
+		if c.Matrix.HomeserverURL == "" {
+			return errors.New("matrix.homeserver_url is required when matrix.enabled is true")
+		}
+		if err := validateHTTPURL(c.Matrix.HomeserverURL); err != nil {
+			return fmt.Errorf("matrix.homeserver_url: %w", err)
+		}
+		if strings.TrimSpace(c.Matrix.RoomID) == "" {
+			return errors.New("matrix.room_id is required when matrix.enabled is true")
+		}
+	} else if c.Matrix.HomeserverURL != "" {
+		if err := validateHTTPURL(c.Matrix.HomeserverURL); err != nil {
+			return fmt.Errorf("matrix.homeserver_url: %w", err)
+		}
+	}
+	if c.Power.GracePeriod < 0 {
+		return fmt.Errorf("power.grace_period must be >= 0, got %s", c.Power.GracePeriod)
+	}
+	if c.Power.IdleThreshold < 0 {
+		return fmt.Errorf("power.idle_threshold must be >= 0, got %s", c.Power.IdleThreshold)
+	}
+	for i, r := range c.Repos {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			return fmt.Errorf("repos[%d].name is required", i)
+		}
+		parts := strings.Split(name, "/")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("repos[%d].name %q must be in owner/repo format", i, r.Name)
+		}
+	}
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("parse url %q: %w", raw, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid http(s) url %q", raw)
+	}
+	return nil
+}
+
+// ResolveSecret resolves a secret from a direct value, an environment variable, or a file.
+// Whitespace is trimmed from file contents.
+func ResolveSecret(direct, envVar, filePath string) (string, error) {
+	if s := strings.TrimSpace(direct); s != "" {
+		return s, nil
+	}
+	if envVar = strings.TrimSpace(envVar); envVar != "" {
+		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+			return v, nil
+		}
+	}
+	if filePath = strings.TrimSpace(filePath); filePath != "" {
+		expanded := expandHome(filePath)
+		data, err := os.ReadFile(expanded)
+		if err != nil {
+			return "", fmt.Errorf("read secret file %s: %w", expanded, err)
+		}
+		if v := strings.TrimSpace(string(data)); v != "" {
+			return v, nil
+		}
+		return "", fmt.Errorf("secret file %s is empty", expanded)
+	}
+	if envVar != "" {
+		return "", fmt.Errorf("secret not configured (env var %s is empty)", envVar)
+	}
+	return "", errors.New("secret not configured")
+}
+
+// ForgejoToken resolves the configured Forgejo API token.
+func (c *Config) ForgejoToken() (string, error) {
+	return ResolveSecret(c.Forgejo.Token, c.Forgejo.TokenEnv, c.Forgejo.TokenFile)
+}
+
+// MatrixToken resolves the configured Matrix access token.
+func (c *Config) MatrixToken() (string, error) {
+	return ResolveSecret(c.Matrix.AccessToken, c.Matrix.AccessTokenEnv, c.Matrix.AccessTokenFile)
+}
+
+// ResolveRepo finds a configured repository by exact owner/repo name, alias, or short repo name
+// (case-insensitive).
+func (c *Config) ResolveRepo(query string) (*RepoConfig, bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, false
+	}
+
+	// 1. Exact Name match.
+	for i := range c.Repos {
+		if strings.EqualFold(strings.TrimSpace(c.Repos[i].Name), q) {
+			return &c.Repos[i], true
+		}
+	}
+	// 2. Exact Alias match.
+	for i := range c.Repos {
+		if alias := strings.TrimSpace(c.Repos[i].Alias); alias != "" && strings.EqualFold(alias, q) {
+			return &c.Repos[i], true
+		}
+	}
+	// 3. Short repo name match (after "/").
+	for i := range c.Repos {
+		name := strings.TrimSpace(c.Repos[i].Name)
+		if _, short, ok := strings.Cut(name, "/"); ok && strings.EqualFold(short, q) {
+			return &c.Repos[i], true
+		}
+	}
+
+	return nil, false
+}
+
+// WorktreeDir returns <DataDir>/worktrees/<owner>_<repo>/issue-<num>.
+func (c *Config) WorktreeDir(repo string, issueNum int) string {
+	safeRepo := strings.ReplaceAll(strings.TrimSpace(repo), "/", "_")
+	return filepath.Join(c.DataDir, "worktrees", safeRepo, fmt.Sprintf("issue-%d", issueNum))
+}
+
+// TaskDir returns <DataDir>/tasks/<taskID>.
+func (c *Config) TaskDir(taskID string) string {
+	return filepath.Join(c.DataDir, "tasks", taskID)
+}
+
+// EffectiveAgent returns the repository's default agent, falling back to globalDefault or "agy".
+func (r *RepoConfig) EffectiveAgent(globalDefault string) string {
+	if r != nil {
+		if a := strings.TrimSpace(r.DefaultAgent); a != "" {
+			return a
+		}
+	}
+	if a := strings.TrimSpace(globalDefault); a != "" {
+		return a
+	}
+	return "agy"
+}
+
+// BoolVal dereferences ptr if non-nil, otherwise returns fallback.
+func BoolVal(ptr *bool, fallback bool) bool {
+	if ptr == nil {
+		return fallback
+	}
+	return *ptr
+}
+
+func boolPtr(b bool) *bool {
+	return &b
+}
+
+func expandHome(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return p
+		}
+		return home
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return p
+		}
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}

@@ -1,0 +1,1973 @@
+package orchestrator
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/config"
+	"forge.lomia.uk/CarbonC/deardev/internal/docs"
+	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
+	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
+	"forge.lomia.uk/CarbonC/deardev/internal/power"
+	"forge.lomia.uk/CarbonC/deardev/internal/runner"
+	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"forge.lomia.uk/CarbonC/deardev/internal/worktree"
+)
+
+const (
+	kvMatrixNextBatch = "matrix:next_batch"
+	kvLastReviewPref  = "forgejo:last_review:"
+)
+
+type activeExecution struct {
+	mu            sync.Mutex
+	proc          *runner.RunningProcess
+	stopRequested bool
+	steerPending  bool
+	agentShutdown bool
+}
+
+// Orchestrator coordinates Forgejo polling, Matrix commands, git worktrees,
+// document fetching, agent runners, and activity-aware power management.
+type Orchestrator struct {
+	cfg      *config.Config
+	store    *store.Store
+	forgejo  *forgejo.Client
+	docs     *docs.Fetcher
+	worktree *worktree.Manager
+	runners  *runner.Registry
+	matrix   *matrix.Client
+	power    *power.Guard
+	logger   *log.Logger
+
+	sem       chan struct{}
+	mu        sync.Mutex
+	active    map[string]*activeExecution
+	inFlight  map[string]struct{}
+	taskLocks map[string]*sync.Mutex
+	wg        sync.WaitGroup
+}
+
+// Options configures optional dependencies for constructing an Orchestrator.
+type Options struct {
+	Config   *config.Config
+	Store    *store.Store
+	Forgejo  *forgejo.Client
+	Docs     *docs.Fetcher
+	Worktree *worktree.Manager
+	Runners  *runner.Registry
+	Matrix   *matrix.Client
+	Power    *power.Guard
+	Logger   *log.Logger
+}
+
+// New constructs an Orchestrator with sensible defaults for any nil optional components.
+func New(opts Options) (*Orchestrator, error) {
+	if opts.Config == nil {
+		return nil, errors.New("orchestrator: config is required")
+	}
+	if opts.Store == nil {
+		return nil, errors.New("orchestrator: store is required")
+	}
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.New(os.Stderr, "[deardev] ", log.LstdFlags)
+	}
+
+	maxConc := opts.Config.MaxConcurrentTasks
+	if maxConc <= 0 {
+		maxConc = 2
+	}
+
+	docsFetcher := opts.Docs
+	if docsFetcher == nil {
+		docsFetcher = docs.NewFetcher(opts.Config.Docs.RcloneBin, opts.Config.Docs.GDriveRemote, opts.Config.Docs.ExportFormat)
+	}
+
+	wtMgr := opts.Worktree
+	if wtMgr == nil {
+		wtMgr = worktree.NewManager()
+	}
+
+	reg := opts.Runners
+	if reg == nil {
+		reg = buildDefaultRegistry(opts.Config)
+	}
+
+	o := &Orchestrator{
+		cfg:       opts.Config,
+		store:     opts.Store,
+		forgejo:   opts.Forgejo,
+		docs:      docsFetcher,
+		worktree:  wtMgr,
+		runners:   reg,
+		matrix:    opts.Matrix,
+		logger:    logger,
+		sem:       make(chan struct{}, maxConc),
+		active:    make(map[string]*activeExecution),
+		inFlight:  make(map[string]struct{}),
+		taskLocks: make(map[string]*sync.Mutex),
+	}
+
+	if opts.Power != nil {
+		o.power = opts.Power
+	} else {
+		o.power = power.NewGuard(power.Options{
+			Enabled:             config.BoolVal(opts.Config.Power.Enabled, true),
+			GracePeriod:         opts.Config.Power.GracePeriod.Std(),
+			IdleThreshold:       opts.Config.Power.IdleThreshold.Std(),
+			CheckSSH:            config.BoolVal(opts.Config.Power.CheckSSH, true),
+			CheckDesktopIdle:    config.BoolVal(opts.Config.Power.CheckDesktopIdle, true),
+			WatchProcesses:      opts.Config.Power.WatchProcesses,
+			PreShutdownCheckCmd: opts.Config.Power.PreShutdownCheckCmd,
+			PoweroffCmd:         opts.Config.Power.PoweroffCmd,
+			AllowAgentShutdown:  opts.Config.Power.AllowAgentShutdown,
+			NotifyDesktop:       config.BoolVal(opts.Config.Power.NotifyDesktop, true),
+		}, o.activeTaskDescriptions, o.notifyMatrix)
+	}
+
+	return o, nil
+}
+
+func buildDefaultRegistry(cfg *config.Config) *runner.Registry {
+	agyOpts := runner.AgyOptions{
+		Bin:       cfg.Runners.Agy.Bin,
+		Mode:      cfg.Runners.Agy.Mode,
+		Model:     cfg.Runners.Agy.Model,
+		Effort:    cfg.Runners.Agy.Effort,
+		Agent:     cfg.Runners.Agy.Agent,
+		ExtraArgs: cfg.Runners.Agy.ExtraArgs,
+	}
+	codexOpts := runner.CodexOptions{
+		Bin:             cfg.Runners.Codex.Bin,
+		Model:           cfg.Runners.Codex.Model,
+		ApproveForMe:    config.BoolVal(cfg.Runners.Codex.ApproveForMe, true),
+		Sandbox:         cfg.Runners.Codex.Sandbox,
+		ReasoningEffort: cfg.Runners.Codex.ReasoningEffort,
+		ExtraArgs:       cfg.Runners.Codex.ExtraArgs,
+	}
+	ocOpts := runner.OpencodeOptions{
+		Bin:        cfg.Runners.Opencode.Bin,
+		Model:      cfg.Runners.Opencode.Model,
+		Agent:      cfg.Runners.Opencode.Agent,
+		Auto:       config.BoolVal(cfg.Runners.Opencode.Auto, true),
+		Standalone: cfg.Runners.Opencode.Standalone,
+		ExtraArgs:  cfg.Runners.Opencode.ExtraArgs,
+	}
+	return runner.NewRegistry(
+		runner.NewAgyRunner(agyOpts),
+		runner.NewCodexRunner(codexOpts),
+		runner.NewOpencodeRunner(ocOpts),
+	)
+}
+
+// Run starts all daemon loops (crash recovery, Forgejo polling, Matrix sync,
+// periodic power-when-idle ticks, and IPC Unix socket server) until ctx is cancelled.
+func (o *Orchestrator) Run(ctx context.Context) error {
+	if err := o.recoverInterruptedTasks(ctx); err != nil {
+		o.logger.Printf("warning: recover interrupted tasks: %v", err)
+	}
+
+	ipcSrv := ipc.NewServer(o.cfg.SocketPath, o)
+	if err := ipcSrv.Start(ctx); err != nil {
+		return fmt.Errorf("start ipc server: %w", err)
+	}
+	defer ipcSrv.Close()
+	o.logger.Printf("IPC listening on %s", o.cfg.SocketPath)
+
+	// Forgejo polling loop.
+	if o.forgejo != nil && len(o.cfg.Repos) > 0 {
+		o.wg.Add(1)
+		go func() {
+			defer o.wg.Done()
+			o.runForgejoLoop(ctx)
+		}()
+	}
+
+	// Matrix sync loop.
+	if o.matrix != nil && o.cfg.Matrix.Enabled {
+		o.wg.Add(1)
+		go func() {
+			defer o.wg.Done()
+			o.runMatrixLoop(ctx)
+		}()
+	}
+
+	// Power when-idle periodic ticker.
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				o.power.TickWhenIdle(ctx)
+			}
+		}
+	}()
+
+	<-ctx.Done()
+	o.logger.Printf("shutting down daemon, waiting for active routines...")
+	o.stopAllActive(5 * time.Second)
+	o.wg.Wait()
+	return nil
+}
+
+func (o *Orchestrator) recoverInterruptedTasks(ctx context.Context) error {
+	tasks, err := o.store.ListActiveTasks(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, t := range tasks {
+		if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
+			t.Status = store.StatusStopped
+			t.LastError = "interrupted by daemon restart"
+			t.FinishedAt = &now
+			if err := o.store.UpsertTask(ctx, t); err != nil {
+				return err
+			}
+			o.logger.Printf("marked stale task %s as stopped after restart", t.ID)
+		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) stopAllActive(grace time.Duration) {
+	o.mu.Lock()
+	execs := make([]*activeExecution, 0, len(o.active))
+	for _, ex := range o.active {
+		execs = append(execs, ex)
+	}
+	o.mu.Unlock()
+
+	for _, ex := range execs {
+		ex.mu.Lock()
+		ex.stopRequested = true
+		p := ex.proc
+		ex.mu.Unlock()
+		if p != nil {
+			_ = p.Stop(grace)
+		}
+	}
+}
+
+func (o *Orchestrator) getTaskLock(taskID string) *sync.Mutex {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	lk, ok := o.taskLocks[taskID]
+	if !ok {
+		lk = &sync.Mutex{}
+		o.taskLocks[taskID] = lk
+	}
+	return lk
+}
+
+func (o *Orchestrator) activeTaskDescriptions(ctx context.Context, excludeTaskID string) ([]string, error) {
+	tasks, err := o.store.ListActiveTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, t := range tasks {
+		if excludeTaskID != "" && t.ID == excludeTaskID {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", t.ID, t.Status))
+	}
+	return out, nil
+}
+
+func (o *Orchestrator) notifyMatrix(ctx context.Context, plain, htmlBody string) {
+	if o.matrix == nil {
+		return
+	}
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	var err error
+	if strings.TrimSpace(htmlBody) != "" {
+		err = o.matrix.SendHTML(sendCtx, plain, htmlBody)
+	} else {
+		err = o.matrix.SendText(sendCtx, plain)
+	}
+	if err != nil {
+		o.logger.Printf("matrix notify failed: %v", err)
+	}
+}
+
+// =============================================================================
+// Forgejo Polling Loop (Trigger Label + Native PR Request Changes)
+// =============================================================================
+
+func (o *Orchestrator) runForgejoLoop(ctx context.Context) {
+	interval := o.cfg.Forgejo.PollInterval.Std()
+	if interval <= 0 {
+		interval = 20 * time.Second
+	}
+
+	// Run one poll immediately on startup.
+	o.PollForgejoOnce(ctx)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			o.PollForgejoOnce(ctx)
+		}
+	}
+}
+
+// PollForgejoOnce runs a single polling pass over configured repositories for
+// trigger labels and native PR Request Changes reviews. Exported for testing.
+func (o *Orchestrator) PollForgejoOnce(ctx context.Context) {
+	if o.forgejo == nil {
+		return
+	}
+	triggerLabel := strings.TrimSpace(o.cfg.Forgejo.TriggerLabel)
+	for _, repoCfg := range o.cfg.Repos {
+		owner, repo, ok := splitOwnerRepo(repoCfg.Name)
+		if !ok {
+			continue
+		}
+
+		if triggerLabel != "" {
+			issues, err := o.forgejo.ListOpenIssuesByLabel(ctx, owner, repo, triggerLabel)
+			if err != nil {
+				o.logger.Printf("forgejo poll issues (%s): %v", repoCfg.Name, err)
+			} else {
+				for _, iss := range issues {
+					if iss.PullRequest != nil {
+						continue
+					}
+					taskID := store.MakeTaskID(repoCfg.Name, iss.Number)
+					if o.isTaskBusy(ctx, taskID) {
+						continue
+					}
+					if !o.isAuthorizedForIssue(ctx, owner, repo, iss) {
+						continue
+					}
+					// Remove trigger label immediately if configured so it won't re-trigger on next poll.
+					if config.BoolVal(o.cfg.Forgejo.RemoveTriggerLabel, true) {
+						if err := o.forgejo.RemoveIssueLabelByName(ctx, owner, repo, iss.Number, triggerLabel); err != nil {
+							o.logger.Printf("remove trigger label %q on %s#%d: %v", triggerLabel, repoCfg.Name, iss.Number, err)
+						}
+					}
+					if _, err := o.RunTask(ctx, ipc.RunTaskRequest{
+						Repo:         repoCfg.Name,
+						IssueNumber:  iss.Number,
+						AutoShutdown: repoCfg.AutoShutdown,
+					}); err != nil {
+						o.logger.Printf("auto-dispatch %s#%d failed: %v", repoCfg.Name, iss.Number, err)
+						o.notifyMatrix(ctx,
+							fmt.Sprintf("⚠️ Could not dispatch %s#%d: %v", repoCfg.Name, iss.Number, err),
+							fmt.Sprintf("⚠️ Could not dispatch %s: %s", matrix.FormatBold(fmt.Sprintf("%s#%d", repoCfg.Name, iss.Number)), matrix.EscapeHTML(err.Error())),
+						)
+					}
+				}
+			}
+		}
+
+		o.pollPRReviewsForRepo(ctx, repoCfg, owner, repo)
+	}
+}
+
+func (o *Orchestrator) isAuthorizedForIssue(ctx context.Context, owner, repo string, iss forgejo.Issue) bool {
+	if len(o.cfg.Forgejo.AllowedAuthors) == 0 {
+		return true
+	}
+	if isAllowedUser(iss.User.Username, o.cfg.Forgejo.AllowedAuthors) {
+		return true
+	}
+	// Also allow if an authorized user pinned a solution comment on someone else's issue.
+	comments, err := o.forgejo.ListIssueComments(ctx, owner, repo, iss.Number)
+	if err != nil {
+		return false
+	}
+	for _, c := range comments {
+		reactions, err := o.forgejo.ListCommentReactions(ctx, owner, repo, c.ID)
+		if err != nil {
+			continue
+		}
+		if o.forgejo.HasReactionByAllowedUser(reactions, o.cfg.Forgejo.SolutionReaction, o.cfg.Forgejo.AllowedAuthors) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) pollPRReviewsForRepo(ctx context.Context, repoCfg config.RepoConfig, owner, repo string) {
+	tasks, err := o.store.ListTasks(ctx, 100)
+	if err != nil {
+		return
+	}
+	for _, t := range tasks {
+		if !strings.EqualFold(t.Repo, repoCfg.Name) || t.PRNumber <= 0 {
+			continue
+		}
+		if t.Status != store.StatusReview && t.Status != store.StatusStopped && t.Status != store.StatusFailed {
+			continue
+		}
+		if o.isTaskBusy(ctx, t.ID) {
+			continue
+		}
+
+		reviews, err := o.forgejo.ListPRReviews(ctx, owner, repo, t.PRNumber)
+		if err != nil {
+			continue
+		}
+		lastID := o.getLastReviewID(ctx, t.ID)
+		var maxSeenID int64 = lastID
+		var triggered bool
+
+		for _, rev := range reviews {
+			if rev.ID <= lastID {
+				continue
+			}
+			if rev.ID > maxSeenID {
+				maxSeenID = rev.ID
+			}
+			if strings.EqualFold(rev.State, "REQUEST_CHANGES") &&
+				(len(o.cfg.Forgejo.AllowedAuthors) == 0 || isAllowedUser(rev.User.Username, o.cfg.Forgejo.AllowedAuthors)) {
+				triggered = true
+			}
+		}
+
+		if triggered {
+			o.logger.Printf("detected PR #%d REQUEST_CHANGES for task %s, triggering rework", t.PRNumber, t.ID)
+			if _, err := o.ReworkTask(ctx, t.ID, ipc.ReworkRequest{}); err != nil {
+				o.logger.Printf("auto-rework for %s failed: %v", t.ID, err)
+			}
+		} else if maxSeenID > lastID {
+			_ = o.setLastReviewID(ctx, t.ID, maxSeenID)
+		}
+	}
+}
+
+func (o *Orchestrator) getLastReviewID(ctx context.Context, taskID string) int64 {
+	v, ok, err := o.store.GetKV(ctx, kvLastReviewPref+taskID)
+	if err != nil || !ok {
+		return 0
+	}
+	id, _ := strconv.ParseInt(v, 10, 64)
+	return id
+}
+
+func (o *Orchestrator) setLastReviewID(ctx context.Context, taskID string, id int64) error {
+	return o.store.SetKV(ctx, kvLastReviewPref+taskID, strconv.FormatInt(id, 10))
+}
+
+func (o *Orchestrator) isTaskBusy(ctx context.Context, taskID string) bool {
+	o.mu.Lock()
+	_, active := o.active[taskID]
+	_, queued := o.inFlight[taskID]
+	o.mu.Unlock()
+	if active || queued {
+		return true
+	}
+	t, err := o.store.GetTask(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	return t.Status == store.StatusRunning || t.Status == store.StatusQueued
+}
+
+// =============================================================================
+// Matrix Command Loop
+// =============================================================================
+
+func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
+	if userID, err := o.matrix.WhoAmI(ctx); err != nil {
+		o.logger.Printf("matrix whoami warning: %v", err)
+	} else {
+		o.logger.Printf("matrix connected as %s", userID)
+	}
+
+	since, _, _ := o.store.GetKV(ctx, kvMatrixNextBatch)
+	err := o.matrix.RunSyncLoop(ctx, since, func(nextBatch string) {
+		_ = o.store.SetKV(context.Background(), kvMatrixNextBatch, nextBatch)
+	}, func(msgCtx context.Context, msg matrix.IncomingMessage) {
+		o.HandleMatrixMessage(msgCtx, msg)
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		o.logger.Printf("matrix sync loop stopped: %v", err)
+	}
+}
+
+// HandleMatrixMessage parses and executes a single Matrix ops command.
+func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
+	cmd, ok := matrix.ParseCommand(msg.Body)
+	if !ok {
+		return
+	}
+
+	switch cmd.Kind {
+	case matrix.CmdHelp:
+		plain, html := matrix.HelpText()
+		o.notifyMatrix(ctx, plain, html)
+
+	case matrix.CmdUnknown:
+		errText := cmd.Error
+		if errText == "" {
+			errText = "Unknown command. Send !help to see available commands."
+		}
+		o.notifyMatrix(ctx, "⚠️ "+errText, "⚠️ "+matrix.EscapeHTML(errText))
+
+	case matrix.CmdStatus:
+		st, err := o.Status(ctx)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Status failed: "+err.Error(), "")
+			return
+		}
+		plain, html := formatStatusMessage(st)
+		o.notifyMatrix(ctx, plain, html)
+
+	case matrix.CmdTask:
+		det, err := o.TaskDetail(ctx, cmd.Target)
+		if err != nil {
+			o.notifyMatrix(ctx, fmt.Sprintf("❌ Task %s: %v", cmd.Target, err), "")
+			return
+		}
+		plain, html := formatTaskDetailMessage(det)
+		o.notifyMatrix(ctx, plain, html)
+
+	case matrix.CmdLogs:
+		logsResp, err := o.TaskLogs(ctx, cmd.Target, cmd.Lines)
+		if err != nil {
+			o.notifyMatrix(ctx, fmt.Sprintf("❌ Logs for %s: %v", cmd.Target, err), "")
+			return
+		}
+		body := strings.Join(logsResp.Lines, "\n")
+		if strings.TrimSpace(body) == "" {
+			body = "(log is empty)"
+		}
+		plain := fmt.Sprintf("Logs for %s (last %d lines):\n%s", logsResp.TaskID, len(logsResp.Lines), body)
+		html := fmt.Sprintf("%s (last %d lines):%s", matrix.FormatBold("Logs for "+logsResp.TaskID), len(logsResp.Lines), matrix.FormatPre(body))
+		o.notifyMatrix(ctx, plain, html)
+
+	case matrix.CmdRun:
+		parsed, err := forgejo.ParseIssueTarget(cmd.Target)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Invalid target: "+err.Error(), "")
+			return
+		}
+		resp, err := o.RunTask(ctx, ipc.RunTaskRequest{
+			Repo:         parsed.Repo,
+			IssueNumber:  parsed.IssueNumber,
+			CommentID:    parsed.CommentID,
+			Agent:        cmd.Agent,
+			Model:        cmd.Model,
+			AllComments:  cmd.AllComments,
+			AutoShutdown: cmd.AutoShutdown,
+		})
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Run failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "📥 "+resp.Message, "📥 "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdRework:
+		resp, err := o.ReworkTask(ctx, cmd.Target, ipc.ReworkRequest{
+			Fresh: cmd.Fresh,
+			Agent: cmd.Agent,
+			Model: cmd.Model,
+			Note:  cmd.Note,
+		})
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Rework failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "🔁 "+resp.Message, "🔁 "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdAppend:
+		resp, err := o.AppendTask(ctx, cmd.Target, cmd.Note)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Append failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "➕ "+resp.Message, "➕ "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdSteer:
+		resp, err := o.SteerTask(ctx, cmd.Target, cmd.Note)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Steer failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "🧭 "+resp.Message, "🧭 "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdStop:
+		resp, err := o.StopTask(ctx, cmd.Target)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Stop failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "🛑 "+resp.Message, "🛑 "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdCleanup:
+		resp, err := o.CleanupTask(ctx, cmd.Target)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Cleanup failed: "+err.Error(), "")
+			return
+		}
+		o.notifyMatrix(ctx, "🧹 "+resp.Message, "🧹 "+matrix.EscapeHTML(resp.Message))
+
+	case matrix.CmdShutdown:
+		req := ipc.ShutdownRequest{
+			Cancel: cmd.ShutdownCancel,
+			Force:  cmd.ShutdownForce,
+			Source: "matrix:" + msg.Sender,
+		}
+		// Default Matrix `!shutdown` (without `now` or `cancel`): if tasks are running,
+		// automatically arm shutdown-when-idle for ergonomic bedtime usage.
+		if !cmd.ShutdownCancel && !cmd.ShutdownNow && !cmd.ShutdownForce {
+			active, _ := o.store.ListActiveTasks(ctx)
+			if len(active) > 0 {
+				req.WhenIdle = true
+			}
+		}
+		resp, err := o.Shutdown(ctx, req)
+		if err != nil {
+			o.notifyMatrix(ctx, "❌ Shutdown error: "+err.Error(), "")
+			return
+		}
+		icon := "⏻ "
+		if resp.Busy {
+			icon = "⏸️ "
+		}
+		o.notifyMatrix(ctx, icon+resp.Message, icon+matrix.EscapeHTML(resp.Message))
+	}
+}
+
+// =============================================================================
+// ipc.Handler Implementation (Shared by Local CLI and Matrix Bot)
+// =============================================================================
+
+func (o *Orchestrator) Status(ctx context.Context) (*ipc.StatusResponse, error) {
+	active, err := o.store.ListActiveTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := o.store.ListTasks(ctx, 10)
+	if err != nil {
+		return nil, err
+	}
+	pState := o.power.State()
+	report := o.power.CheckActivity(ctx, "", 0)
+	actSummary := "idle"
+	if !report.Idle {
+		actSummary = "busy: " + strings.Join(report.Reasons, "; ")
+	}
+	return &ipc.StatusResponse{
+		ActiveTasks:          active,
+		RecentTasks:          recent,
+		ShutdownWhenIdle:     pState.WhenIdleArmed,
+		ShutdownPending:      pState.CountdownActive,
+		ShutdownRemainingSec: int(pState.CountdownRemaining.Seconds()),
+		ActivitySummary:      actSummary,
+	}, nil
+}
+
+func (o *Orchestrator) TaskDetail(ctx context.Context, taskID string) (*ipc.TaskDetailResponse, error) {
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	latestRun, err := o.store.LatestRun(ctx, t.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return &ipc.TaskDetailResponse{Task: t, LatestRun: latestRun}, nil
+}
+
+func (o *Orchestrator) TaskLogs(ctx context.Context, taskID string, lines int) (*ipc.LogsResponse, error) {
+	if lines <= 0 {
+		lines = 50
+	}
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	run, err := o.store.LatestRun(ctx, t.ID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &ipc.LogsResponse{TaskID: t.ID}, nil
+		}
+		return nil, err
+	}
+	tail, err := readLastLines(run.LogPath, lines)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return &ipc.LogsResponse{
+		TaskID:  t.ID,
+		LogPath: run.LogPath,
+		Lines:   tail,
+	}, nil
+}
+
+func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ipc.ActionResponse, error) {
+	if o.forgejo == nil {
+		return nil, errors.New("forgejo client is not configured")
+	}
+	repoCfg, ok := o.cfg.ResolveRepo(req.Repo)
+	if !ok {
+		return nil, fmt.Errorf("%w: repository %q not found in config", ipc.ErrBadRequest, req.Repo)
+	}
+	owner, repo, ok := splitOwnerRepo(repoCfg.Name)
+	if !ok {
+		return nil, fmt.Errorf("%w: invalid repository name %q", ipc.ErrBadRequest, repoCfg.Name)
+	}
+	if req.IssueNumber <= 0 {
+		return nil, fmt.Errorf("%w: issue number must be > 0", ipc.ErrBadRequest)
+	}
+
+	agentName := strings.TrimSpace(req.Agent)
+	if agentName == "" {
+		agentName = repoCfg.EffectiveAgent(o.cfg.DefaultAgent)
+	}
+	if _, err := o.runners.Get(agentName); err != nil {
+		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+	}
+
+	taskID := store.MakeTaskID(repoCfg.Name, req.IssueNumber)
+	if o.isTaskBusy(ctx, taskID) {
+		return nil, fmt.Errorf("%w: task %s is already queued or running", ipc.ErrBadRequest, taskID)
+	}
+
+	// Fetch issue & build snapshot now so empty-context errors fail fast and cleanly.
+	issue, err := o.forgejo.GetIssue(ctx, owner, repo, req.IssueNumber)
+	if err != nil {
+		return nil, fmt.Errorf("fetch forgejo issue %s#%d: %w", repoCfg.Name, req.IssueNumber, err)
+	}
+
+	baseBranch := repoCfg.DefaultBase
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	branch := worktree.BranchName(repoCfg.BranchPrefix, req.IssueNumber, issue.Title)
+	wtPath := o.cfg.WorktreeDir(repoCfg.Name, req.IssueNumber)
+
+	// Preserve existing PR/branch if re-running an existing task record.
+	existing, _ := o.store.GetTask(ctx, taskID)
+	if existing != nil {
+		if existing.Branch != "" {
+			branch = existing.Branch
+		}
+		if existing.WorktreePath != "" {
+			wtPath = existing.WorktreePath
+		}
+	}
+
+	autoShutdown := req.AutoShutdown || repoCfg.AutoShutdown
+	taskDir := o.cfg.TaskDir(taskID)
+	docsDir := filepath.Join(taskDir, "docs")
+	snap, err := o.prepareIssueSnapshot(ctx, owner, repo, issue, req.CommentID, req.AllComments, docsDir, branch, baseBranch, autoShutdown || o.cfg.Power.AllowAgentShutdown)
+	if err != nil {
+		return nil, err
+	}
+
+	task := &store.Task{
+		ID:              taskID,
+		Repo:            repoCfg.Name,
+		IssueNumber:     req.IssueNumber,
+		IssueTitle:      issue.Title,
+		IssueURL:        issue.HTMLURL,
+		Branch:          branch,
+		BaseBranch:      baseBranch,
+		WorktreePath:    wtPath,
+		Agent:           agentName,
+		Model:           req.Model,
+		Status:          store.StatusQueued,
+		AutoShutdown:    req.AutoShutdown || repoCfg.AutoShutdown,
+		SourceCommentID: req.CommentID,
+		AllComments:     req.AllComments,
+	}
+	if existing != nil {
+		task.PRNumber = existing.PRNumber
+		task.PRURL = existing.PRURL
+		task.CreatedAt = existing.CreatedAt
+	}
+
+	if err := o.store.UpsertTask(ctx, task); err != nil {
+		return nil, fmt.Errorf("persist queued task %s: %w", taskID, err)
+	}
+
+	o.markInFlight(taskID, true)
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		defer o.markInFlight(taskID, false)
+		o.executeTask(context.Background(), repoCfg, task, "initial", snap.prompt, false, snap.docCount)
+	}()
+
+	return &ipc.ActionResponse{
+		OK:      true,
+		TaskID:  taskID,
+		Message: fmt.Sprintf("Queued %s (%s#%d) with %s (%d docs)", taskID, repoCfg.Name, req.IssueNumber, agentName, snap.docCount),
+	}, nil
+}
+
+func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.ReworkRequest) (*ipc.ActionResponse, error) {
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if o.isTaskBusy(ctx, t.ID) {
+		return nil, fmt.Errorf("%w: task %s is currently active; use append, steer, or stop first", ipc.ErrBadRequest, t.ID)
+	}
+	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
+	if !ok {
+		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	}
+
+	agentName := strings.TrimSpace(req.Agent)
+	if agentName == "" {
+		agentName = t.Agent
+	}
+	if agentName == "" {
+		agentName = repoCfg.EffectiveAgent(o.cfg.DefaultAgent)
+	}
+	if _, err := o.runners.Get(agentName); err != nil {
+		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+	}
+
+	// Switching agent forces a fresh session in the existing worktree.
+	useFresh := req.Fresh || (agentName != t.Agent) || t.SessionID == ""
+	if req.Model != "" {
+		t.Model = req.Model
+	}
+	t.Agent = agentName
+	t.Status = store.StatusQueued
+	t.LastError = ""
+
+	docsDir := filepath.Join(o.cfg.TaskDir(t.ID), "docs")
+	var reviewContexts []runner.ReviewCommentContext
+	var newDocFiles []string
+
+	owner, repo, hasSplit := splitOwnerRepo(t.Repo)
+	if o.forgejo != nil && hasSplit && t.PRNumber > 0 {
+		revs, maxID, extraDocs := o.collectNewPRReviews(ctx, owner, repo, t, docsDir)
+		reviewContexts = revs
+		newDocFiles = append(newDocFiles, extraDocs...)
+		if maxID > 0 {
+			_ = o.setLastReviewID(ctx, t.ID, maxID)
+		}
+	}
+
+	// Fetch any Google Docs referenced directly in the rework note.
+	if strings.TrimSpace(req.Note) != "" {
+		refs := docs.ExtractRefs(req.Note, o.cfg.Docs.GDriveRemote)
+		if len(refs) > 0 {
+			if fetched, err := o.docs.FetchAll(ctx, refs, docsDir); err == nil {
+				for _, d := range fetched {
+					newDocFiles = append(newDocFiles, ".deardev-docs/"+d.RelName)
+				}
+			}
+		}
+	}
+
+	if len(reviewContexts) == 0 && strings.TrimSpace(req.Note) == "" && len(newDocFiles) == 0 {
+		return nil, fmt.Errorf("%w: no new PR review comments or rework note provided for %s", ipc.ErrBadRequest, t.ID)
+	}
+
+	prompt := runner.BuildReworkPrompt(t.Branch, t.BaseBranch, reviewContexts, req.Note, newDocFiles)
+	if err := o.store.UpsertTask(ctx, t); err != nil {
+		return nil, err
+	}
+
+	o.markInFlight(t.ID, true)
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		defer o.markInFlight(t.ID, false)
+		o.executeTask(context.Background(), repoCfg, t, "rework", prompt, !useFresh, len(newDocFiles))
+	}()
+
+	modeLabel := "resuming session"
+	if useFresh {
+		modeLabel = "fresh session in existing worktree"
+	}
+	return &ipc.ActionResponse{
+		OK:      true,
+		TaskID:  t.ID,
+		Message: fmt.Sprintf("Queued rework for %s with %s (%s, %d review items)", t.ID, agentName, modeLabel, len(reviewContexts)),
+	}, nil
+}
+
+func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, content string) (*ipc.ActionResponse, error) {
+	if strings.TrimSpace(content) == "" {
+		return nil, fmt.Errorf("%w: supplement content cannot be empty", ipc.ErrBadRequest)
+	}
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	// If currently running or queued, enqueue so the worker consumes it cleanly right after the current turn.
+	if o.isTaskBusy(ctx, t.ID) {
+		if _, err := o.store.EnqueueSupplement(ctx, t.ID, "append", content); err != nil {
+			return nil, err
+		}
+		return &ipc.ActionResponse{
+			OK:      true,
+			TaskID:  t.ID,
+			Message: fmt.Sprintf("Queued supplement for %s; it will be fed automatically when the current turn finishes", t.ID),
+		}, nil
+	}
+
+	// Otherwise immediately resume with this supplement.
+	return o.resumeWithSupplement(ctx, t, "append", content)
+}
+
+func (o *Orchestrator) SteerTask(ctx context.Context, taskID string, content string) (*ipc.ActionResponse, error) {
+	if strings.TrimSpace(content) == "" {
+		return nil, fmt.Errorf("%w: steer content cannot be empty", ipc.ErrBadRequest)
+	}
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	o.mu.Lock()
+	ex, isRunning := o.active[t.ID]
+	o.mu.Unlock()
+
+	if isRunning {
+		if _, err := o.store.EnqueueSupplement(ctx, t.ID, "steer", content); err != nil {
+			return nil, err
+		}
+		ex.mu.Lock()
+		ex.steerPending = true
+		p := ex.proc
+		ex.mu.Unlock()
+		if p != nil {
+			go func() { _ = p.Stop(10 * time.Second) }()
+		}
+		return &ipc.ActionResponse{
+			OK:      true,
+			TaskID:  t.ID,
+			Message: fmt.Sprintf("Interrupting current turn of %s and resuming immediately with your steering instruction", t.ID),
+		}, nil
+	}
+
+	if o.isTaskBusy(ctx, t.ID) {
+		if _, err := o.store.EnqueueSupplement(ctx, t.ID, "steer", content); err != nil {
+			return nil, err
+		}
+		return &ipc.ActionResponse{
+			OK:      true,
+			TaskID:  t.ID,
+			Message: fmt.Sprintf("Task %s is queued; steering instruction attached", t.ID),
+		}, nil
+	}
+
+	return o.resumeWithSupplement(ctx, t, "steer", content)
+}
+
+func (o *Orchestrator) resumeWithSupplement(ctx context.Context, t *store.Task, kind, content string) (*ipc.ActionResponse, error) {
+	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
+	if !ok {
+		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	}
+	docsDir := filepath.Join(o.cfg.TaskDir(t.ID), "docs")
+	var newDocFiles []string
+	refs := docs.ExtractRefs(content, o.cfg.Docs.GDriveRemote)
+	if len(refs) > 0 {
+		if fetched, err := o.docs.FetchAll(ctx, refs, docsDir); err == nil {
+			for _, d := range fetched {
+				newDocFiles = append(newDocFiles, ".deardev-docs/"+d.RelName)
+			}
+		}
+	}
+
+	prompt := runner.BuildSupplementPrompt(kind, []string{content}, newDocFiles)
+	t.Status = store.StatusQueued
+	t.LastError = ""
+	if err := o.store.UpsertTask(ctx, t); err != nil {
+		return nil, err
+	}
+
+	useResume := t.SessionID != ""
+	o.markInFlight(t.ID, true)
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		defer o.markInFlight(t.ID, false)
+		o.executeTask(context.Background(), repoCfg, t, kind, prompt, useResume, len(newDocFiles))
+	}()
+
+	return &ipc.ActionResponse{
+		OK:      true,
+		TaskID:  t.ID,
+		Message: fmt.Sprintf("Resuming %s with %s instruction", t.ID, kind),
+	}, nil
+}
+
+func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.ActionResponse, error) {
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	o.mu.Lock()
+	ex, ok := o.active[t.ID]
+	o.mu.Unlock()
+	if !ok {
+		return &ipc.ActionResponse{
+			OK:      true,
+			TaskID:  t.ID,
+			Message: fmt.Sprintf("Task %s is not currently running (status: %s)", t.ID, t.Status),
+		}, nil
+	}
+
+	ex.mu.Lock()
+	ex.stopRequested = true
+	p := ex.proc
+	ex.mu.Unlock()
+	if p != nil {
+		if err := p.Stop(10 * time.Second); err != nil {
+			return nil, fmt.Errorf("stop task %s: %w", t.ID, err)
+		}
+	}
+
+	return &ipc.ActionResponse{
+		OK:      true,
+		TaskID:  t.ID,
+		Message: fmt.Sprintf("Stop signal sent to %s (worktree and session preserved)", t.ID),
+	}, nil
+}
+
+func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.ActionResponse, error) {
+	t, err := o.resolveTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if o.isTaskBusy(ctx, t.ID) {
+		return nil, fmt.Errorf("%w: cannot cleanup active task %s; stop it first", ipc.ErrBadRequest, t.ID)
+	}
+	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
+	if !ok {
+		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	}
+	if t.WorktreePath != "" {
+		if err := o.worktree.RemoveWorktree(ctx, repoCfg.LocalPath, t.WorktreePath); err != nil {
+			return nil, fmt.Errorf("remove worktree for %s: %w", t.ID, err)
+		}
+	}
+	t.Status = store.StatusCleaned
+	if err := o.store.UpsertTask(ctx, t); err != nil {
+		return nil, err
+	}
+	return &ipc.ActionResponse{
+		OK:      true,
+		TaskID:  t.ID,
+		Message: fmt.Sprintf("Cleaned local worktree for %s", t.ID),
+	}, nil
+}
+
+func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*ipc.ShutdownResponse, error) {
+	// If called by an active agent via --from-task, validate permission and defer until that task finishes cleanly.
+	if req.FromTask != "" && !req.Cancel && !req.DryRun {
+		t, err := o.resolveTask(ctx, req.FromTask)
+		if err != nil {
+			return nil, err
+		}
+		if !t.AutoShutdown && !o.cfg.Power.AllowAgentShutdown {
+			return &ipc.ShutdownResponse{
+				Accepted: false,
+				Busy:     true,
+				Reasons:  []string{"agent-initiated shutdown is not enabled for this task or globally"},
+				Message:  fmt.Sprintf("Shutdown denied for task %s (auto_shutdown is disabled)", t.ID),
+			}, nil
+		}
+
+		o.mu.Lock()
+		ex, running := o.active[t.ID]
+		o.mu.Unlock()
+		if running {
+			ex.mu.Lock()
+			ex.agentShutdown = true
+			ex.mu.Unlock()
+			return &ipc.ShutdownResponse{
+				Accepted:      true,
+				ArmedWhenIdle: true,
+				Message:       fmt.Sprintf("Shutdown armed for after task %s completes and system is idle", t.ID),
+			}, nil
+		}
+	}
+
+	res := o.power.Handle(ctx, power.Request{
+		WhenIdle:  req.WhenIdle,
+		Cancel:    req.Cancel,
+		DryRun:    req.DryRun,
+		Force:     req.Force,
+		FromTask:  req.FromTask,
+		CallerPID: req.CallerPID,
+		Source:    req.Source,
+	})
+	return &ipc.ShutdownResponse{
+		Accepted:      res.Accepted,
+		ArmedWhenIdle: res.ArmedWhenIdle,
+		Busy:          res.Busy,
+		Reasons:       res.Reasons,
+		Message:       res.Message,
+	}, nil
+}
+
+// =============================================================================
+// Task Execution Engine
+// =============================================================================
+
+type issueSnapshot struct {
+	prompt   string
+	docCount int
+}
+
+func (o *Orchestrator) prepareIssueSnapshot(
+	ctx context.Context,
+	owner, repo string,
+	issue *forgejo.Issue,
+	explicitCommentID int64,
+	allComments bool,
+	docsDir string,
+	branch string,
+	baseBranch string,
+	autoShutdownHint bool,
+) (*issueSnapshot, error) {
+	strippedBody := forgejo.StripIgnoredSections(issue.Body, o.cfg.Forgejo.IgnoreSections)
+
+	var solutionComments []runner.CommentContext
+	var discussionComments []runner.CommentContext
+	var textSources []string
+	if strings.TrimSpace(strippedBody) != "" {
+		textSources = append(textSources, strippedBody)
+	}
+
+	var attachmentList []forgejo.Attachment
+	if issueAtts, err := o.forgejo.ListIssueAttachments(ctx, owner, repo, issue.Number); err == nil {
+		attachmentList = append(attachmentList, issueAtts...)
+	}
+
+	switch {
+	case explicitCommentID > 0:
+		c, err := o.forgejo.GetIssueComment(ctx, owner, repo, explicitCommentID)
+		if err != nil {
+			return nil, fmt.Errorf("fetch comment #%d: %w", explicitCommentID, err)
+		}
+		solutionComments = append(solutionComments, runner.CommentContext{
+			ID:        c.ID,
+			Author:    c.User.Username,
+			CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339),
+			Body:      c.Body,
+		})
+		textSources = append(textSources, c.Body)
+		attachmentList = append(attachmentList, c.Assets...)
+		if cAtts, err := o.forgejo.ListCommentAttachments(ctx, owner, repo, c.ID); err == nil {
+			attachmentList = append(attachmentList, cAtts...)
+		}
+
+	case allComments:
+		comments, err := o.forgejo.ListIssueComments(ctx, owner, repo, issue.Number)
+		if err != nil {
+			return nil, fmt.Errorf("list issue comments: %w", err)
+		}
+		for _, c := range comments {
+			discussionComments = append(discussionComments, runner.CommentContext{
+				ID:        c.ID,
+				Author:    c.User.Username,
+				CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339),
+				Body:      c.Body,
+			})
+			textSources = append(textSources, c.Body)
+			attachmentList = append(attachmentList, c.Assets...)
+			if cAtts, err := o.forgejo.ListCommentAttachments(ctx, owner, repo, c.ID); err == nil {
+				attachmentList = append(attachmentList, cAtts...)
+			}
+		}
+
+	default:
+		// Check native Forgejo reaction (e.g. rocket) by allowed authors to pick approved solution comment(s).
+		comments, err := o.forgejo.ListIssueComments(ctx, owner, repo, issue.Number)
+		if err == nil {
+			for _, c := range comments {
+				reactions, err := o.forgejo.ListCommentReactions(ctx, owner, repo, c.ID)
+				if err != nil {
+					continue
+				}
+				if o.forgejo.HasReactionByAllowedUser(reactions, o.cfg.Forgejo.SolutionReaction, o.cfg.Forgejo.AllowedAuthors) {
+					solutionComments = append(solutionComments, runner.CommentContext{
+						ID:        c.ID,
+						Author:    c.User.Username,
+						CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339),
+						Body:      c.Body,
+					})
+					textSources = append(textSources, c.Body)
+					attachmentList = append(attachmentList, c.Assets...)
+					if cAtts, err := o.forgejo.ListCommentAttachments(ctx, owner, repo, c.ID); err == nil {
+						attachmentList = append(attachmentList, cAtts...)
+					}
+				}
+			}
+		}
+	}
+
+	combinedText := strings.Join(textSources, "\n\n")
+	var downloaded []docs.DownloadedDoc
+
+	// 1. Fetch Google Docs / Drive / rclone references.
+	refs := docs.ExtractRefs(combinedText, o.cfg.Docs.GDriveRemote)
+	if len(refs) > 0 {
+		fetched, err := o.docs.FetchAll(ctx, refs, docsDir)
+		if err != nil {
+			return nil, fmt.Errorf("fetch linked documents: %w", err)
+		}
+		downloaded = append(downloaded, fetched...)
+	}
+
+	// 2. Download Forgejo attachments (both API assets and inline /attachments/<uuid> links).
+	attDocs, err := o.downloadForgejoAttachments(ctx, attachmentList, combinedText, docsDir)
+	if err != nil {
+		return nil, fmt.Errorf("download forgejo attachments: %w", err)
+	}
+	downloaded = append(downloaded, attDocs...)
+
+	// 3. Empty-context safety guard (prevents wasting tokens on blank issues with no solution comment or docs).
+	if strings.TrimSpace(strippedBody) == "" && len(solutionComments) == 0 && len(discussionComments) == 0 && len(downloaded) == 0 {
+		return nil, fmt.Errorf("%w: issue #%d has empty body (after stripping memo sections), no selected/pinned solution comment, and no attachments; pass a comment link or react with :%s: on a solution comment",
+			ipc.ErrBadRequest, issue.Number, o.cfg.Forgejo.SolutionReaction)
+	}
+
+	var manifestRel string
+	var docFiles []string
+	if len(downloaded) > 0 {
+		if _, err := docs.WriteManifest(docsDir, downloaded); err != nil {
+			return nil, fmt.Errorf("write docs manifest: %w", err)
+		}
+		manifestRel = ".deardev-docs/CONTEXT_MANIFEST.md"
+		for _, d := range downloaded {
+			docFiles = append(docFiles, ".deardev-docs/"+d.RelName)
+		}
+	}
+
+	prompt := runner.BuildInitialPrompt(runner.InitialPromptInput{
+		Repo:             owner + "/" + repo,
+		IssueNumber:      issue.Number,
+		IssueTitle:       issue.Title,
+		IssueURL:         issue.HTMLURL,
+		IssueBody:        strippedBody,
+		SolutionComments: solutionComments,
+		AllComments:      discussionComments,
+		Branch:           branch,
+		BaseBranch:       baseBranch,
+		DocsManifestPath: manifestRel,
+		DocFiles:         docFiles,
+		AutoShutdownHint: autoShutdownHint,
+	})
+
+	return &issueSnapshot{
+		prompt:   prompt,
+		docCount: len(downloaded),
+	}, nil
+}
+
+func (o *Orchestrator) downloadForgejoAttachments(
+	ctx context.Context,
+	atts []forgejo.Attachment,
+	markdown string,
+	docsDir string,
+) ([]docs.DownloadedDoc, error) {
+	seenURL := make(map[string]struct{})
+	var targets []struct {
+		url  string
+		name string
+	}
+	for _, a := range atts {
+		if a.DownloadURL == "" {
+			continue
+		}
+		if _, dup := seenURL[a.DownloadURL]; dup {
+			continue
+		}
+		seenURL[a.DownloadURL] = struct{}{}
+		name := a.Name
+		if name == "" {
+			name = filepath.Base(a.DownloadURL)
+		}
+		targets = append(targets, struct{ url, name string }{url: a.DownloadURL, name: name})
+	}
+	for _, u := range forgejo.ExtractAttachmentURLs(markdown, o.cfg.Forgejo.URL) {
+		if _, dup := seenURL[u]; dup {
+			continue
+		}
+		seenURL[u] = struct{}{}
+		targets = append(targets, struct{ url, name string }{url: u, name: filepath.Base(u)})
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	var out []docs.DownloadedDoc
+	for i, tgt := range targets {
+		safeName := sanitizeFileName(tgt.name)
+		if safeName == "" {
+			safeName = fmt.Sprintf("attachment-%d", i+1)
+		}
+		dest := filepath.Join(docsDir, safeName)
+		if _, err := os.Stat(dest); err == nil {
+			dest = filepath.Join(docsDir, fmt.Sprintf("att%d-%s", i+1, safeName))
+		}
+		n, err := o.forgejo.DownloadAttachment(ctx, tgt.url, dest)
+		if err != nil {
+			return nil, fmt.Errorf("download attachment %s: %w", tgt.name, err)
+		}
+		out = append(out, docs.DownloadedDoc{
+			Source:    tgt.url,
+			Kind:      "forgejo_attachment",
+			LocalPath: dest,
+			RelName:   filepath.Base(dest),
+			SizeBytes: n,
+		})
+	}
+	return out, nil
+}
+
+func (o *Orchestrator) collectNewPRReviews(
+	ctx context.Context,
+	owner, repo string,
+	t *store.Task,
+	docsDir string,
+) ([]runner.ReviewCommentContext, int64, []string) {
+	reviews, err := o.forgejo.ListPRReviews(ctx, owner, repo, t.PRNumber)
+	if err != nil {
+		return nil, 0, nil
+	}
+	lastID := o.getLastReviewID(ctx, t.ID)
+	var maxID int64 = lastID
+	var out []runner.ReviewCommentContext
+	var rawTexts []string
+
+	for _, rev := range reviews {
+		if rev.ID <= lastID {
+			continue
+		}
+		if rev.ID > maxID {
+			maxID = rev.ID
+		}
+		if len(o.cfg.Forgejo.AllowedAuthors) > 0 && !isAllowedUser(rev.User.Username, o.cfg.Forgejo.AllowedAuthors) {
+			continue
+		}
+		if strings.TrimSpace(rev.Body) != "" {
+			out = append(out, runner.ReviewCommentContext{
+				Author: rev.User.Username,
+				Body:   rev.Body,
+				State:  rev.State,
+			})
+			rawTexts = append(rawTexts, rev.Body)
+		}
+		comments, err := o.forgejo.ListPRReviewComments(ctx, owner, repo, t.PRNumber, rev.ID)
+		if err == nil {
+			for _, rc := range comments {
+				if strings.TrimSpace(rc.Body) == "" {
+					continue
+				}
+				out = append(out, runner.ReviewCommentContext{
+					Author: rc.User.Username,
+					Path:   rc.Path,
+					Line:   rc.Line,
+					Body:   rc.Body,
+					State:  rev.State,
+				})
+				rawTexts = append(rawTexts, rc.Body)
+			}
+		}
+	}
+
+	var newDocFiles []string
+	if len(rawTexts) > 0 {
+		refs := docs.ExtractRefs(strings.Join(rawTexts, "\n"), o.cfg.Docs.GDriveRemote)
+		if len(refs) > 0 {
+			if fetched, err := o.docs.FetchAll(ctx, refs, docsDir); err == nil {
+				for _, d := range fetched {
+					newDocFiles = append(newDocFiles, ".deardev-docs/"+d.RelName)
+				}
+			}
+		}
+	}
+	return out, maxID, newDocFiles
+}
+
+func (o *Orchestrator) executeTask(
+	ctx context.Context,
+	repoCfg *config.RepoConfig,
+	t *store.Task,
+	kind string,
+	initialPrompt string,
+	resume bool,
+	docCount int,
+) {
+	// Acquire global concurrency slot, then per-task lock.
+	select {
+	case o.sem <- struct{}{}:
+		defer func() { <-o.sem }()
+	case <-ctx.Done():
+		return
+	}
+
+	taskLock := o.getTaskLock(t.ID)
+	taskLock.Lock()
+	defer taskLock.Unlock()
+
+	ex := &activeExecution{}
+	o.mu.Lock()
+	o.active[t.ID] = ex
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		delete(o.active, t.ID)
+		o.mu.Unlock()
+	}()
+
+	startTime := time.Now().UTC()
+	t.Status = store.StatusRunning
+	t.StartedAt = &startTime
+	t.FinishedAt = nil
+	t.LastError = ""
+	_ = o.store.UpsertTask(ctx, t)
+
+	taskDir := o.cfg.TaskDir(t.ID)
+	docsDir := filepath.Join(taskDir, "docs")
+	logsDir := filepath.Join(taskDir, "logs")
+	_ = os.MkdirAll(logsDir, 0o755)
+
+	// Ensure worktree & link docs directory (excluded via git info/exclude).
+	if _, err := o.worktree.EnsureWorktree(ctx, repoCfg.LocalPath, t.WorktreePath, t.Branch, t.BaseBranch, repoCfg.BootstrapCmd); err != nil {
+		o.failTask(ctx, t, fmt.Errorf("prepare worktree: %w", err))
+		return
+	}
+	if _, err := os.Stat(docsDir); err == nil {
+		if _, err := o.worktree.LinkDocsDir(ctx, t.WorktreePath, docsDir); err != nil {
+			o.failTask(ctx, t, fmt.Errorf("link docs dir: %w", err))
+			return
+		}
+	}
+
+	currentPrompt := initialPrompt
+
+	o.notifyTaskStarted(ctx, t, kind, docCount)
+
+	r, err := o.runners.Get(t.Agent)
+	if err != nil {
+		o.failTask(ctx, t, err)
+		return
+	}
+
+	currentKind := kind
+	useResume := resume
+
+	for {
+		turnTS := time.Now().UTC().Format("20060102-150405")
+		promptPath := filepath.Join(taskDir, fmt.Sprintf("prompt-%s-%s.md", currentKind, turnTS))
+		logPath := filepath.Join(logsDir, fmt.Sprintf("run-%s-%s.log", currentKind, turnTS))
+		lastMsgPath := filepath.Join(taskDir, "last_message.md")
+		_ = os.WriteFile(promptPath, []byte(currentPrompt), 0o644)
+
+		runRec := &store.Run{
+			TaskID:     t.ID,
+			Kind:       currentKind,
+			Agent:      t.Agent,
+			Model:      t.Model,
+			PromptPath: promptPath,
+			LogPath:    logPath,
+			Status:     "running",
+			StartedAt:  time.Now().UTC(),
+		}
+		runID, _ := o.store.CreateRun(ctx, runRec)
+
+		req := runner.RunRequest{
+			TaskID:          t.ID,
+			WorktreePath:    t.WorktreePath,
+			Prompt:          currentPrompt,
+			SessionID:       t.SessionID,
+			Model:           t.Model,
+			LogPath:         logPath,
+			LastMessagePath: lastMsgPath,
+			ExtraEnv: []string{
+				"DEARDEV_TASK_ID=" + t.ID,
+				"DEARDEV_REPO=" + t.Repo,
+				"DEARDEV_ISSUE_URL=" + t.IssueURL,
+			},
+		}
+
+		var proc *runner.RunningProcess
+		if useResume && t.SessionID != "" {
+			proc, err = r.Resume(ctx, t.SessionID, req)
+		} else {
+			proc, err = r.Start(ctx, req)
+		}
+		if err != nil {
+			_ = o.store.FinishRun(ctx, runID, "failed", 1, err.Error())
+			o.failTask(ctx, t, fmt.Errorf("launch %s: %w", t.Agent, err))
+			return
+		}
+
+		ex.mu.Lock()
+		ex.proc = proc
+		ex.mu.Unlock()
+
+		res, waitErr := proc.Wait()
+
+		ex.mu.Lock()
+		ex.proc = nil
+		stopReq := ex.stopRequested
+		steerPending := ex.steerPending
+		ex.steerPending = false
+		ex.mu.Unlock()
+
+		if res != nil && res.SessionID != "" {
+			t.SessionID = res.SessionID
+		}
+		if res != nil && strings.TrimSpace(res.LastMessage) != "" {
+			t.LastSummary = truncateString(strings.TrimSpace(res.LastMessage), 1500)
+		}
+
+		// Handle user-requested stop.
+		if stopReq {
+			_ = o.store.FinishRun(ctx, runID, "stopped", exitCodeOf(res), "stopped by user")
+			now := time.Now().UTC()
+			t.Status = store.StatusStopped
+			t.FinishedAt = &now
+			_ = o.store.UpsertTask(ctx, t)
+			o.notifyMatrix(ctx,
+				fmt.Sprintf("🛑 [%s] Stopped by user (worktree & session preserved)", t.ID),
+				fmt.Sprintf("🛑 %s Stopped by user (worktree & session preserved)", matrix.FormatBold("["+t.ID+"]")),
+			)
+			o.power.TickWhenIdle(ctx)
+			return
+		}
+
+		// If steering interrupted this turn, pop queued steering supplements and continue immediately.
+		if steerPending {
+			_ = o.store.FinishRun(ctx, runID, "stopped", exitCodeOf(res), "steered to next turn")
+			sups, _ := o.store.PopPendingSupplements(ctx, t.ID)
+			if len(sups) > 0 {
+				currentPrompt = o.buildSupplementTurnPrompt(ctx, "steer", sups, docsDir)
+				currentKind = "steer"
+				useResume = t.SessionID != ""
+				_ = o.store.UpsertTask(ctx, t)
+				continue
+			}
+		}
+
+		if waitErr != nil || (res != nil && res.ExitCode != 0) {
+			errMsg := fmt.Sprintf("exit code %d", exitCodeOf(res))
+			if waitErr != nil {
+				errMsg = waitErr.Error()
+			}
+			_ = o.store.FinishRun(ctx, runID, "failed", exitCodeOf(res), errMsg)
+			o.failTask(ctx, t, errors.New(errMsg))
+			return
+		}
+
+		_ = o.store.FinishRun(ctx, runID, "succeeded", 0, "")
+		_ = o.store.UpsertTask(ctx, t)
+
+		// Drain any gentle `/append` supplements queued while this turn was running.
+		sups, err := o.store.PopPendingSupplements(ctx, t.ID)
+		if err == nil && len(sups) > 0 {
+			o.logger.Printf("task %s consuming %d queued supplement(s)", t.ID, len(sups))
+			currentPrompt = o.buildSupplementTurnPrompt(ctx, "append", sups, docsDir)
+			currentKind = "append"
+			useResume = t.SessionID != ""
+			continue
+		}
+
+		// All turns complete!
+		break
+	}
+
+	// Finalize PR (push & create PR fallback if agent didn't), collect diff stat, update status.
+	o.finalizeSuccess(ctx, repoCfg, t, time.Since(startTime), ex)
+}
+
+func (o *Orchestrator) buildSupplementTurnPrompt(ctx context.Context, kind string, sups []*store.Supplement, docsDir string) string {
+	var contents []string
+	var newDocFiles []string
+	for _, s := range sups {
+		contents = append(contents, s.Content)
+		refs := docs.ExtractRefs(s.Content, o.cfg.Docs.GDriveRemote)
+		if len(refs) > 0 {
+			if fetched, err := o.docs.FetchAll(ctx, refs, docsDir); err == nil {
+				for _, d := range fetched {
+					newDocFiles = append(newDocFiles, ".deardev-docs/"+d.RelName)
+				}
+			}
+		}
+	}
+	return runner.BuildSupplementPrompt(kind, contents, newDocFiles)
+}
+
+func (o *Orchestrator) finalizeSuccess(ctx context.Context, repoCfg *config.RepoConfig, t *store.Task, elapsed time.Duration, ex *activeExecution) {
+	if diff, err := o.worktree.DiffStat(ctx, t.WorktreePath, t.BaseBranch); err == nil {
+		t.DiffStat = diff
+	}
+
+	if o.forgejo != nil && config.BoolVal(repoCfg.AutoCreatePR, true) {
+		if owner, repo, ok := splitOwnerRepo(t.Repo); ok {
+			o.ensurePR(ctx, owner, repo, t)
+		}
+	}
+
+	now := time.Now().UTC()
+	t.Status = store.StatusReview
+	t.FinishedAt = &now
+	_ = o.store.UpsertTask(ctx, t)
+
+	o.notifyTaskCompleted(ctx, t, elapsed)
+
+	// If agent requested shutdown via --from-task, trigger it now after notifications are out.
+	ex.mu.Lock()
+	wantShutdown := ex.agentShutdown
+	ex.mu.Unlock()
+	if wantShutdown {
+		o.power.Handle(ctx, power.Request{
+			WhenIdle: true,
+			FromTask: t.ID,
+			Source:   "agent:" + t.ID,
+		})
+	} else {
+		o.power.TickWhenIdle(ctx)
+	}
+}
+
+func (o *Orchestrator) ensurePR(ctx context.Context, owner, repo string, t *store.Task) {
+	// Check if agent already created a PR for this branch.
+	if pr, err := o.forgejo.FindPRByHeadBranch(ctx, owner, repo, t.Branch); err == nil && pr != nil {
+		t.PRNumber = pr.Number
+		t.PRURL = pr.HTMLURL
+		return
+	}
+
+	ahead, err := o.worktree.CommitCountAhead(ctx, t.WorktreePath, t.BaseBranch)
+	if err != nil || ahead <= 0 {
+		return
+	}
+
+	if err := o.worktree.PushBranch(ctx, t.WorktreePath, t.Branch); err != nil {
+		o.logger.Printf("fallback push branch %s for %s failed: %v", t.Branch, t.ID, err)
+		return
+	}
+
+	// Re-check in case branch was pushed earlier or PR appeared.
+	if pr, err := o.forgejo.FindPRByHeadBranch(ctx, owner, repo, t.Branch); err == nil && pr != nil {
+		t.PRNumber = pr.Number
+		t.PRURL = pr.HTMLURL
+		return
+	}
+
+	prTitle := t.IssueTitle
+	if strings.TrimSpace(prTitle) == "" {
+		prTitle = fmt.Sprintf("Resolve #%d", t.IssueNumber)
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "Closes #%d\n", t.IssueNumber)
+	if strings.TrimSpace(t.LastSummary) != "" {
+		body.WriteString("\n## Summary\n\n")
+		body.WriteString(t.LastSummary)
+		body.WriteByte('\n')
+	}
+
+	pr, err := o.forgejo.CreatePR(ctx, owner, repo, prTitle, body.String(), t.Branch, t.BaseBranch)
+	if err != nil {
+		o.logger.Printf("fallback create PR for %s failed: %v", t.ID, err)
+		return
+	}
+	t.PRNumber = pr.Number
+	t.PRURL = pr.HTMLURL
+}
+
+func (o *Orchestrator) failTask(ctx context.Context, t *store.Task, err error) {
+	now := time.Now().UTC()
+	t.Status = store.StatusFailed
+	t.LastError = err.Error()
+	t.FinishedAt = &now
+	_ = o.store.UpsertTask(ctx, t)
+
+	o.logger.Printf("task %s failed: %v", t.ID, err)
+	o.notifyMatrix(ctx,
+		fmt.Sprintf("❌ [%s] Failed: %s", t.ID, err.Error()),
+		fmt.Sprintf("❌ %s Failed: %s", matrix.FormatBold("["+t.ID+"]"), matrix.EscapeHTML(err.Error())),
+	)
+	o.power.TickWhenIdle(ctx)
+}
+
+func (o *Orchestrator) markInFlight(taskID string, active bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if active {
+		o.inFlight[taskID] = struct{}{}
+	} else {
+		delete(o.inFlight, taskID)
+	}
+}
+
+func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Task, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, fmt.Errorf("%w: task ID is required", ipc.ErrBadRequest)
+	}
+	if t, err := o.store.GetTask(ctx, q); err == nil {
+		return t, nil
+	}
+	// Also allow passing `repo#42` or Forgejo URL as task identifier!
+	if parsed, err := forgejo.ParseIssueTarget(q); err == nil {
+		if repoCfg, ok := o.cfg.ResolveRepo(parsed.Repo); ok {
+			if t, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, parsed.IssueNumber); err == nil {
+				return t, nil
+			}
+		}
+	}
+	// Fallback: match unique suffix (e.g. `deardev-42` -> `CarbonC-deardev-42`).
+	tasks, err := o.store.ListTasks(ctx, 100)
+	if err == nil {
+		var matches []*store.Task
+		for _, t := range tasks {
+			if strings.EqualFold(t.ID, q) || strings.HasSuffix(strings.ToLower(t.ID), "-"+strings.ToLower(q)) {
+				matches = append(matches, t)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], nil
+		}
+	}
+	return nil, fmt.Errorf("%w: task %q", ipc.ErrNotFound, query)
+}
+
+// =============================================================================
+// Formatting & Utilities (Human-readable Matrix & CLI notifications)
+// =============================================================================
+
+func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kind string, docCount int) {
+	runnerInfo := t.Agent
+	if t.Model != "" {
+		runnerInfo += " / " + t.Model
+	}
+	plain := fmt.Sprintf("🚀 [%s] Started (%s, %s)", t.ID, kind, runnerInfo)
+	if docCount > 0 {
+		plain += fmt.Sprintf(" — %d docs attached", docCount)
+	}
+	if t.IssueURL != "" {
+		plain += "\n" + t.IssueURL
+	}
+
+	label := fmt.Sprintf("[%s]", t.ID)
+	if t.IssueURL != "" {
+		label = matrix.FormatLink(t.IssueURL, label)
+	} else {
+		label = matrix.FormatBold(label)
+	}
+	html := fmt.Sprintf("🚀 %s Started (%s, %s)", label, matrix.EscapeHTML(kind), matrix.FormatCode(runnerInfo))
+	if docCount > 0 {
+		html += fmt.Sprintf(" — %d docs attached", docCount)
+	}
+	o.notifyMatrix(ctx, plain, html)
+}
+
+func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, elapsed time.Duration) {
+	remaining, _ := o.activeTaskDescriptions(ctx, t.ID)
+	dur := elapsed.Round(time.Second).String()
+
+	var plainParts []string
+	plainParts = append(plainParts, fmt.Sprintf("✅ [%s] Ready (%s)", t.ID, dur))
+	if t.DiffStat != "" {
+		plainParts = append(plainParts, t.DiffStat)
+	}
+	if t.PRNumber > 0 && t.PRURL != "" {
+		plainParts = append(plainParts, fmt.Sprintf("PR #%d: %s", t.PRNumber, t.PRURL))
+	} else if t.IssueURL != "" {
+		plainParts = append(plainParts, t.IssueURL)
+	}
+	plainParts = append(plainParts, fmt.Sprintf("Remaining active: %d", len(remaining)))
+
+	var htmlParts []string
+	title := matrix.FormatBold("[" + t.ID + "]")
+	if t.IssueURL != "" {
+		title = matrix.FormatLink(t.IssueURL, "["+t.ID+"]")
+	}
+	htmlParts = append(htmlParts, fmt.Sprintf("✅ %s Ready (%s)", title, matrix.EscapeHTML(dur)))
+	if t.DiffStat != "" {
+		htmlParts = append(htmlParts, matrix.FormatCode(t.DiffStat))
+	}
+	if t.PRNumber > 0 && t.PRURL != "" {
+		htmlParts = append(htmlParts, matrix.FormatLink(t.PRURL, fmt.Sprintf("PR #%d", t.PRNumber)))
+	}
+	htmlParts = append(htmlParts, fmt.Sprintf("Remaining active: %d", len(remaining)))
+
+	o.notifyMatrix(ctx, strings.Join(plainParts, " | "), strings.Join(htmlParts, " | "))
+}
+
+func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
+	var plain, html strings.Builder
+	plain.WriteString("deardev Status\n")
+	html.WriteString("<b>deardev Status</b><br>")
+
+	if len(st.ActiveTasks) == 0 {
+		plain.WriteString("Active: none\n")
+		html.WriteString("Active: <i>none</i><br>")
+	} else {
+		fmt.Fprintf(&plain, "Active (%d):\n", len(st.ActiveTasks))
+		fmt.Fprintf(&html, "Active (%d):<ul>", len(st.ActiveTasks))
+		for _, t := range st.ActiveTasks {
+			line := fmt.Sprintf("- %s [%s] (%s)", t.ID, t.Status, t.Agent)
+			plain.WriteString(line + "\n")
+			fmt.Fprintf(&html, "<li>%s [%s] (%s)</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+		}
+		html.WriteString("</ul>")
+	}
+
+	if len(st.RecentTasks) > 0 {
+		plain.WriteString("Recent:\n")
+		html.WriteString("Recent:<ul>")
+		count := 0
+		for _, t := range st.RecentTasks {
+			if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
+				continue
+			}
+			if count >= 5 {
+				break
+			}
+			count++
+			prPart := ""
+			htmlPR := ""
+			if t.PRNumber > 0 && t.PRURL != "" {
+				prPart = fmt.Sprintf(" PR #%d", t.PRNumber)
+				htmlPR = " " + matrix.FormatLink(t.PRURL, fmt.Sprintf("PR #%d", t.PRNumber))
+			}
+			fmt.Fprintf(&plain, "- %s [%s]%s\n", t.ID, t.Status, prPart)
+			fmt.Fprintf(&html, "<li>%s [%s]%s</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
+		}
+		html.WriteString("</ul>")
+	}
+
+	fmt.Fprintf(&plain, "System: %s\n", st.ActivitySummary)
+	fmt.Fprintf(&html, "System: %s<br>", matrix.EscapeHTML(st.ActivitySummary))
+	if st.ShutdownPending {
+		fmt.Fprintf(&plain, "Power: shutdown in %ds (!shutdown cancel to abort)\n", st.ShutdownRemainingSec)
+		fmt.Fprintf(&html, "Power: <b>shutdown in %ds</b> (send %s to abort)", st.ShutdownRemainingSec, matrix.FormatCode("!shutdown cancel"))
+	} else if st.ShutdownWhenIdle {
+		plain.WriteString("Power: auto-shutdown armed when idle\n")
+		html.WriteString("Power: <b>auto-shutdown armed when idle</b>")
+	}
+	return strings.TrimSpace(plain.String()), html.String()
+}
+
+func formatTaskDetailMessage(det *ipc.TaskDetailResponse) (string, string) {
+	t := det.Task
+	var plain, html strings.Builder
+	fmt.Fprintf(&plain, "Task %s (%s)\nRepo: %s #%d — %s\nAgent: %s\nBranch: %s -> %s\n",
+		t.ID, t.Status, t.Repo, t.IssueNumber, t.IssueTitle, t.Agent, t.Branch, t.BaseBranch)
+	fmt.Fprintf(&html, "<b>Task %s</b> [%s]<br>Repo: %s #%d — %s<br>Agent: %s<br>Branch: %s → %s<br>",
+		matrix.EscapeHTML(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Repo), t.IssueNumber,
+		matrix.EscapeHTML(t.IssueTitle), matrix.FormatCode(t.Agent), matrix.FormatCode(t.Branch), matrix.FormatCode(t.BaseBranch))
+	if t.PRURL != "" {
+		fmt.Fprintf(&plain, "PR: %s\n", t.PRURL)
+		fmt.Fprintf(&html, "PR: %s<br>", matrix.FormatLink(t.PRURL, fmt.Sprintf("#%d", t.PRNumber)))
+	}
+	if t.DiffStat != "" {
+		fmt.Fprintf(&plain, "Diff: %s\n", t.DiffStat)
+		fmt.Fprintf(&html, "Diff: %s<br>", matrix.FormatCode(t.DiffStat))
+	}
+	if t.LastError != "" {
+		fmt.Fprintf(&plain, "Error: %s\n", t.LastError)
+		fmt.Fprintf(&html, "Error: %s<br>", matrix.EscapeHTML(t.LastError))
+	}
+	return strings.TrimSpace(plain.String()), html.String()
+}
+
+func splitOwnerRepo(full string) (string, string, bool) {
+	parts := strings.Split(strings.Trim(strings.TrimSpace(full), "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func isAllowedUser(username string, allowed []string) bool {
+	for _, a := range allowed {
+		if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(username)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeFileName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "." || base == "/" || base == ".." {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == 0 {
+			return '_'
+		}
+		return r
+	}, base)
+}
+
+func exitCodeOf(res *runner.RunResult) int {
+	if res == nil {
+		return 1
+	}
+	return res.ExitCode
+}
+
+func truncateString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func readLastLines(path string, n int) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines, nil
+}

@@ -1,0 +1,631 @@
+package ipc
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/store"
+)
+
+// ErrNotFound is returned when a requested task or run does not exist.
+var ErrNotFound = errors.New("not found")
+
+// ErrBadRequest is returned when an IPC request is invalid.
+var ErrBadRequest = errors.New("bad request")
+
+// StatusResponse summarizes daemon state, active tasks, recent tasks, and power status.
+type StatusResponse struct {
+	ActiveTasks          []*store.Task `json:"active_tasks"`
+	RecentTasks          []*store.Task `json:"recent_tasks"`
+	ShutdownWhenIdle     bool          `json:"shutdown_when_idle"`
+	ShutdownPending      bool          `json:"shutdown_pending"`
+	ShutdownRemainingSec int           `json:"shutdown_remaining_sec"`
+	ActivitySummary      string        `json:"activity_summary"`
+}
+
+// TaskDetailResponse returns a task and its latest run.
+type TaskDetailResponse struct {
+	Task      *store.Task `json:"task"`
+	LatestRun *store.Run  `json:"latest_run,omitempty"`
+}
+
+// LogsResponse returns recent log lines for a task.
+type LogsResponse struct {
+	TaskID  string   `json:"task_id"`
+	LogPath string   `json:"log_path"`
+	Lines   []string `json:"lines"`
+}
+
+// RunTaskRequest requests starting or queuing a task for an issue.
+type RunTaskRequest struct {
+	Repo         string `json:"repo"`
+	IssueNumber  int    `json:"issue_number"`
+	CommentID    int64  `json:"comment_id,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	Model        string `json:"model,omitempty"`
+	AllComments  bool   `json:"all_comments,omitempty"`
+	AutoShutdown bool   `json:"auto_shutdown,omitempty"`
+}
+
+// ReworkRequest requests re-running an existing task.
+type ReworkRequest struct {
+	Fresh bool   `json:"fresh,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	Model string `json:"model,omitempty"`
+	Note  string `json:"note,omitempty"`
+}
+
+// SupplementRequest supplies append or steer instructions for a task.
+type SupplementRequest struct {
+	Content string `json:"content"`
+}
+
+// ShutdownRequest requests immediate, delayed-idle, or cancelled shutdown.
+type ShutdownRequest struct {
+	WhenIdle  bool   `json:"when_idle,omitempty"`
+	Cancel    bool   `json:"cancel,omitempty"`
+	DryRun    bool   `json:"dry_run,omitempty"`
+	Force     bool   `json:"force,omitempty"`
+	FromTask  string `json:"from_task,omitempty"`
+	CallerPID int    `json:"caller_pid,omitempty"`
+	Source    string `json:"source,omitempty"`
+}
+
+// ShutdownResponse describes how the daemon handled a shutdown request.
+type ShutdownResponse struct {
+	Accepted      bool     `json:"accepted"`
+	ArmedWhenIdle bool     `json:"armed_when_idle"`
+	Busy          bool     `json:"busy"`
+	Reasons       []string `json:"reasons,omitempty"`
+	Message       string   `json:"message"`
+}
+
+// ActionResponse is the common response for mutating task operations.
+type ActionResponse struct {
+	OK      bool   `json:"ok"`
+	TaskID  string `json:"task_id,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// Handler defines the daemon control operations exposed over the IPC socket.
+type Handler interface {
+	Status(ctx context.Context) (*StatusResponse, error)
+	TaskDetail(ctx context.Context, taskID string) (*TaskDetailResponse, error)
+	TaskLogs(ctx context.Context, taskID string, lines int) (*LogsResponse, error)
+	RunTask(ctx context.Context, req RunTaskRequest) (*ActionResponse, error)
+	ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error)
+	AppendTask(ctx context.Context, taskID string, content string) (*ActionResponse, error)
+	SteerTask(ctx context.Context, taskID string, content string) (*ActionResponse, error)
+	StopTask(ctx context.Context, taskID string) (*ActionResponse, error)
+	CleanupTask(ctx context.Context, taskID string) (*ActionResponse, error)
+	Shutdown(ctx context.Context, req ShutdownRequest) (*ShutdownResponse, error)
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+// Server serves the Handler API over a Unix domain socket using HTTP+JSON.
+type Server struct {
+	socketPath string
+	handler    Handler
+
+	mu         sync.Mutex
+	ln         net.Listener
+	httpServer *http.Server
+	started    bool
+	closed     bool
+	stopCh     chan struct{}
+	serveDone  chan struct{}
+}
+
+// NewServer constructs a new IPC Server bound to socketPath.
+func NewServer(socketPath string, h Handler) *Server {
+	return &Server{
+		socketPath: socketPath,
+		handler:    h,
+	}
+}
+
+// Start prepares the Unix domain socket (removing a stale socket if safe),
+// enforces 0600 permissions, and starts serving requests asynchronously.
+// Serving stops when ctx is cancelled or Close is called.
+func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return errors.New("ipc server already started")
+	}
+	if s.handler == nil {
+		s.mu.Unlock()
+		return errors.New("ipc handler must not be nil")
+	}
+	if strings.TrimSpace(s.socketPath) == "" {
+		s.mu.Unlock()
+		return errors.New("ipc socket path must not be empty")
+	}
+
+	if err := prepareSocketPath(s.socketPath); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+
+	ln, err := net.Listen("unix", s.socketPath)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("listen unix %s: %w", s.socketPath, err)
+	}
+	if err := os.Chmod(s.socketPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+		s.mu.Unlock()
+		return fmt.Errorf("chmod unix socket %s: %w", s.socketPath, err)
+	}
+
+	s.ln = ln
+	s.started = true
+	s.closed = false
+	s.stopCh = make(chan struct{})
+	s.serveDone = make(chan struct{})
+	s.httpServer = &http.Server{
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+	}
+
+	srv := s.httpServer
+	stopCh := s.stopCh
+	serveDone := s.serveDone
+	s.mu.Unlock()
+
+	go func() {
+		defer close(serveDone)
+		err := srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Best-effort cleanup if Serve exits unexpectedly.
+			_ = s.Close()
+		}
+	}()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-stopCh:
+		}
+	}()
+
+	return nil
+}
+
+// Close gracefully shuts down the IPC server and removes the Unix socket file.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if !s.started || s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	close(s.stopCh)
+	srv := s.httpServer
+	ln := s.ln
+	serveDone := s.serveDone
+	sock := s.socketPath
+	s.mu.Unlock()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err := srv.Shutdown(shutdownCtx)
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if serveDone != nil {
+		<-serveDone
+	}
+	if removeErr := os.Remove(sock); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && err == nil {
+		err = fmt.Errorf("remove socket %s: %w", sock, removeErr)
+	}
+	return err
+}
+
+func prepareSocketPath(socketPath string) error {
+	dir := filepath.Dir(socketPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create socket dir %s: %w", dir, err)
+	}
+
+	fi, err := os.Lstat(socketPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat socket %s: %w", socketPath, err)
+	}
+
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("socket path %s already exists and is not a unix socket", socketPath)
+	}
+
+	conn, dialErr := net.DialTimeout("unix", socketPath, 200*time.Millisecond)
+	if dialErr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("socket %s is already in use", socketPath)
+	}
+
+	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale socket %s: %w", socketPath, err)
+	}
+	return nil
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /tasks/{id}", s.handleTaskDetail)
+	mux.HandleFunc("GET /tasks/{id}/logs", s.handleTaskLogs)
+	mux.HandleFunc("POST /tasks/run", s.handleRunTask)
+	mux.HandleFunc("POST /tasks/{id}/rework", s.handleReworkTask)
+	mux.HandleFunc("POST /tasks/{id}/append", s.handleAppendTask)
+	mux.HandleFunc("POST /tasks/{id}/steer", s.handleSteerTask)
+	mux.HandleFunc("POST /tasks/{id}/stop", s.handleStopTask)
+	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
+	mux.HandleFunc("POST /shutdown", s.handleShutdown)
+	return mux
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.handler.Status(r.Context())
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	resp, err := s.handler.TaskDetail(r.Context(), id)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleTaskLogs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	lines := 0
+	if q := strings.TrimSpace(r.URL.Query().Get("lines")); q != "" {
+		n, err := strconv.Atoi(q)
+		if err != nil || n < 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("invalid lines parameter %q", q)})
+			return
+		}
+		lines = n
+	}
+	resp, err := s.handler.TaskLogs(r.Context(), id, lines)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
+	var req RunTaskRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.RunTask(r.Context(), req)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleReworkTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req ReworkRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.ReworkTask(r.Context(), id, req)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAppendTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req SupplementRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.AppendTask(r.Context(), id, req.Content)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSteerTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req SupplementRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.SteerTask(r.Context(), id, req.Content)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleStopTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	resp, err := s.handler.StopTask(r.Context(), id)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCleanupTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	resp, err := s.handler.CleanupTask(r.Context(), id)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	var req ShutdownRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.Shutdown(r.Context(), req)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid json body: %w", err)
+	}
+	return nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read request body: %w", err)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("invalid json body: %w", err)
+	}
+	return nil
+}
+
+func writeHandlerError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, sql.ErrNoRows):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrBadRequest):
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, errorResponse{Error: err.Error()})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Client implements Handler by calling a running deardev IPC Server over a Unix socket.
+type Client struct {
+	socketPath string
+	httpClient *http.Client
+}
+
+var _ Handler = (*Client)(nil)
+
+// NewClient creates an IPC Client targeting socketPath.
+func NewClient(socketPath string) *Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	return &Client{
+		socketPath: socketPath,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+		},
+	}
+}
+
+func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
+	var out StatusResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/status", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) TaskDetail(ctx context.Context, taskID string) (*TaskDetailResponse, error) {
+	var out TaskDetailResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/tasks/"+url.PathEscape(taskID), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) TaskLogs(ctx context.Context, taskID string, lines int) (*LogsResponse, error) {
+	path := fmt.Sprintf("/tasks/%s/logs?lines=%d", url.PathEscape(taskID), lines)
+	var out LogsResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) RunTask(ctx context.Context, req RunTaskRequest) (*ActionResponse, error) {
+	var out ActionResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/tasks/run", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/rework", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, path, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) AppendTask(ctx context.Context, taskID string, content string) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/append", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, path, SupplementRequest{Content: content}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) SteerTask(ctx context.Context, taskID string, content string) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/steer", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, path, SupplementRequest{Content: content}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) StopTask(ctx context.Context, taskID string) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/stop", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CleanupTask(ctx context.Context, taskID string) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/cleanup", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) Shutdown(ctx context.Context, req ShutdownRequest) (*ShutdownResponse, error) {
+	var out ShutdownResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/shutdown", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		data, err := json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+		bodyReader = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, "http://deardev"+path, bodyReader)
+	if err != nil {
+		return fmt.Errorf("build request %s %s: %w", method, path, err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("ipc %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return fmt.Errorf("read response %s %s: %w", method, path, err)
+	}
+
+	if resp.StatusCode >= 400 {
+		var errResp errorResponse
+		msg := strings.TrimSpace(string(raw))
+		if json.Unmarshal(raw, &errResp) == nil && errResp.Error != "" {
+			msg = errResp.Error
+		}
+		if msg == "" {
+			msg = resp.Status
+		}
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %s", ErrNotFound, msg)
+		case http.StatusBadRequest:
+			return fmt.Errorf("%w: %s", ErrBadRequest, msg)
+		default:
+			return fmt.Errorf("ipc %s %s failed (%d): %s", method, path, resp.StatusCode, msg)
+		}
+	}
+
+	if respBody != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, respBody); err != nil {
+			return fmt.Errorf("decode response %s %s: %w", method, path, err)
+		}
+	}
+	return nil
+}

@@ -1,0 +1,667 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func writeFakeScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	content := "#!/usr/bin/env bash\nset -euo pipefail\n" + body
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake script %s: %v", p, err)
+	}
+	return p
+}
+
+func assertNoDangerousFlags(t *testing.T, args []string) {
+	t.Helper()
+	for _, a := range args {
+		if strings.HasPrefix(a, "--dangerously-") {
+			t.Fatalf("unexpected dangerous flag %q in args: %v", a, args)
+		}
+	}
+}
+
+func TestRegistry(t *testing.T) {
+	agy := NewAgyRunner(DefaultAgyOptions())
+	codex := NewCodexRunner(DefaultCodexOptions())
+	opencode := NewOpencodeRunner(DefaultOpencodeOptions())
+
+	reg := NewRegistry(opencode, nil, agy, codex)
+	names := reg.Names()
+	wantNames := []string{"agy", "codex", "opencode"}
+	if len(names) != len(wantNames) {
+		t.Fatalf("Names() = %v, want %v", names, wantNames)
+	}
+	for i := range wantNames {
+		if names[i] != wantNames[i] {
+			t.Fatalf("Names()[%d] = %q, want %q", i, names[i], wantNames[i])
+		}
+	}
+
+	got, err := reg.Get("Agy")
+	if err != nil {
+		t.Fatalf("Get(Agy) failed: %v", err)
+	}
+	if got.Name() != "agy" {
+		t.Fatalf("Get(Agy).Name() = %q, want agy", got.Name())
+	}
+
+	if _, err := reg.Get("unknown"); err == nil {
+		t.Fatal("expected error for unknown runner")
+	}
+}
+
+func TestAgyRunnerStartAndResume(t *testing.T) {
+	tmp := t.TempDir()
+	worktree := filepath.Join(tmp, "wt")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(tmp, "args.txt")
+	envFile := filepath.Join(tmp, "env.txt")
+
+	fakeBin := writeFakeScript(t, tmp, "agy", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+printf 'PWD=%%s\nTASK=%%s\nCUSTOM=%%s\n' "$PWD" "${DEARDEV_TASK_ID:-}" "${CUSTOM_VAR:-}" > %q
+echo '{"type":"system","metadata":{"conversationId":"conv-abc-123"}}'
+echo '{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial "}}'
+echo '{"type":"result","subtype":"success","result":"Final agy answer","session_id":"conv-abc-123"}'
+echo "stderr diagnostic line" >&2
+`, argsFile, envFile))
+
+	r := NewAgyRunner(AgyOptions{
+		Bin:       fakeBin,
+		Model:     "default-model",
+		Effort:    "medium",
+		Agent:     "coder",
+		ExtraArgs: []string{"--disable-slash-commands"},
+	})
+
+	logPath := filepath.Join(tmp, "logs", "agy.log")
+	lastMsgPath := filepath.Join(tmp, "last", "agy.msg")
+
+	proc, err := r.Start(context.Background(), RunRequest{
+		TaskID:          "task-42",
+		WorktreePath:    worktree,
+		Prompt:          "Implement feature X",
+		Model:           "override-model",
+		Effort:          "high",
+		LogPath:         logPath,
+		LastMessagePath: lastMsgPath,
+		ExtraEnv:        []string{"CUSTOM_VAR=hello"},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if proc.PID() <= 0 {
+		t.Fatalf("expected positive PID, got %d", proc.PID())
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+	if res.ExitCode != 0 || res.Stopped {
+		t.Fatalf("unexpected result status: %+v", res)
+	}
+	if res.SessionID != "conv-abc-123" {
+		t.Fatalf("SessionID = %q, want conv-abc-123", res.SessionID)
+	}
+	if res.LastMessage != "Final agy answer" {
+		t.Fatalf("LastMessage = %q, want %q", res.LastMessage, "Final agy answer")
+	}
+
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	assertNoDangerousFlags(t, gotArgs)
+	wantArgs := []string{
+		"-p", "--output-format", "stream-json", "--mode", "auto",
+		"--model", "override-model", "--effort", "high", "--agent", "coder",
+		"--disable-slash-commands", "Implement feature X",
+	}
+	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+	}
+
+	rawEnv, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envStr := string(rawEnv)
+	if !strings.Contains(envStr, "PWD="+worktree) ||
+		!strings.Contains(envStr, "TASK=task-42") ||
+		!strings.Contains(envStr, "CUSTOM=hello") {
+		t.Fatalf("unexpected env capture:\n%s", envStr)
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logData), "stderr diagnostic line") ||
+		!strings.Contains(string(logData), `"Final agy answer"`) {
+		t.Fatalf("log missing stdout or stderr:\n%s", string(logData))
+	}
+
+	lastMsgData, err := os.ReadFile(lastMsgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(lastMsgData) != "Final agy answer" {
+		t.Fatalf("last message file = %q, want %q", string(lastMsgData), "Final agy answer")
+	}
+
+	// Test Resume
+	resumeProc, err := r.Resume(context.Background(), "conv-abc-123", RunRequest{
+		WorktreePath: worktree,
+		Prompt:       "Continue work",
+	})
+	if err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	resumeRes, err := resumeProc.Wait()
+	if err != nil {
+		t.Fatalf("Resume Wait failed: %v", err)
+	}
+	if resumeRes.SessionID != "conv-abc-123" {
+		t.Fatalf("Resume SessionID = %q, want conv-abc-123", resumeRes.SessionID)
+	}
+	rawArgs, _ = os.ReadFile(argsFile)
+	gotResumeArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if !strings.Contains(strings.Join(gotResumeArgs, " "), "-r conv-abc-123 Continue work") {
+		t.Fatalf("resume args missing -r sessionID: %v", gotResumeArgs)
+	}
+
+	if _, err := r.Resume(context.Background(), "", RunRequest{}); err == nil {
+		t.Fatal("expected error on empty sessionID in Resume")
+	}
+}
+
+func TestCodexRunnerStartResumeAndFallback(t *testing.T) {
+	tmp := t.TempDir()
+	worktree := filepath.Join(tmp, "wt")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(tmp, "codex-args.txt")
+	stdinFile := filepath.Join(tmp, "codex-stdin.txt")
+
+	fakeBin := writeFakeScript(t, tmp, "codex", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+cat > %q
+out_path=""
+prev=""
+for a in "$@"; do
+  if [[ "$prev" == "-o" ]]; then
+    out_path="$a"
+  fi
+  prev="$a"
+done
+echo '{"type":"thread.started","thread_id":"th-999"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"JSONL fallback message"}}'
+if [[ -n "$out_path" && "${SKIP_OUT_FILE:-}" != "1" ]]; then
+  printf 'Codex file final message\n' > "$out_path"
+fi
+`, argsFile, stdinFile))
+
+	r := NewCodexRunner(CodexOptions{
+		Bin:             fakeBin,
+		ReasoningEffort: "high",
+		ExtraArgs:       []string{"--ephemeral"},
+	})
+
+	lastMsgPath := filepath.Join(tmp, "codex-last.txt")
+	logPath := filepath.Join(tmp, "codex.log")
+
+	proc, err := r.Start(context.Background(), RunRequest{
+		WorktreePath:    worktree,
+		Prompt:          "Fix the bug\nWith multi-line prompt",
+		Model:           "o3",
+		LogPath:         logPath,
+		LastMessagePath: lastMsgPath,
+	})
+	if err != nil {
+		t.Fatalf("Codex Start failed: %v", err)
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Codex Wait failed: %v", err)
+	}
+	if res.SessionID != "th-999" {
+		t.Fatalf("SessionID = %q, want th-999", res.SessionID)
+	}
+	if res.LastMessage != "Codex file final message" {
+		t.Fatalf("LastMessage = %q, want %q", res.LastMessage, "Codex file final message")
+	}
+
+	rawArgs, _ := os.ReadFile(argsFile)
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	assertNoDangerousFlags(t, gotArgs)
+	wantArgs := []string{
+		"exec", "--json", "-C", worktree, "-o", lastMsgPath,
+		"--approve-for-me", "-m", "o3", "-c", `model_reasoning_effort="high"`,
+		"--ephemeral", "-",
+	}
+	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("codex args = %v, want %v", gotArgs, wantArgs)
+	}
+
+	stdinBytes, _ := os.ReadFile(stdinFile)
+	if string(stdinBytes) != "Fix the bug\nWith multi-line prompt" {
+		t.Fatalf("codex stdin = %q", string(stdinBytes))
+	}
+
+	// Test fallback to JSONL when -o file wasn't written, plus Resume args.
+	lastMsgFallback := filepath.Join(tmp, "codex-fallback.txt")
+	proc2, err := r.Resume(context.Background(), "th-999", RunRequest{
+		WorktreePath:    worktree,
+		Prompt:          "Follow up",
+		LastMessagePath: lastMsgFallback,
+		ExtraEnv:        []string{"SKIP_OUT_FILE=1"},
+	})
+	if err != nil {
+		t.Fatalf("Codex Resume failed: %v", err)
+	}
+	res2, err := proc2.Wait()
+	if err != nil {
+		t.Fatalf("Codex Resume Wait failed: %v", err)
+	}
+	if res2.LastMessage != "JSONL fallback message" {
+		t.Fatalf("fallback LastMessage = %q, want %q", res2.LastMessage, "JSONL fallback message")
+	}
+	rawFallbackFile, err := os.ReadFile(lastMsgFallback)
+	if err != nil || string(rawFallbackFile) != "JSONL fallback message" {
+		t.Fatalf("fallback file = %q, err=%v", string(rawFallbackFile), err)
+	}
+	rawArgs2, _ := os.ReadFile(argsFile)
+	gotResumeArgs := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
+	if gotResumeArgs[0] != "exec" || gotResumeArgs[1] != "resume" || gotResumeArgs[2] != "th-999" {
+		t.Fatalf("unexpected codex resume args: %v", gotResumeArgs)
+	}
+
+	// Test explicit sandbox without ApproveForMe.
+	sandboxRunner := NewCodexRunner(CodexOptions{
+		Bin:     fakeBin,
+		Sandbox: "read-only",
+	})
+	proc3, err := sandboxRunner.Start(context.Background(), RunRequest{
+		WorktreePath: worktree,
+		Prompt:       "Inspect only",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proc3.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	rawArgs3, _ := os.ReadFile(argsFile)
+	gotSandboxArgs := strings.Split(strings.TrimSpace(string(rawArgs3)), "\n")
+	assertNoDangerousFlags(t, gotSandboxArgs)
+	if !strings.Contains(strings.Join(gotSandboxArgs, " "), "-s read-only") ||
+		strings.Contains(strings.Join(gotSandboxArgs, " "), "--approve-for-me") {
+		t.Fatalf("expected -s read-only without --approve-for-me, got %v", gotSandboxArgs)
+	}
+}
+
+func TestOpencodeRunnerStartAndResume(t *testing.T) {
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "opencode-args.txt")
+
+	fakeBin := writeFakeScript(t, tmp, "opencode", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+echo '{"type":"step_start","sessionID":"ses_op_777"}'
+echo '{"type":"text","sessionID":"ses_op_777","part":{"type":"text","text":"Opencode completed"}}'
+`, argsFile))
+
+	r := NewOpencodeRunner(OpencodeOptions{
+		Bin:        fakeBin,
+		Model:      "openai/gpt-5",
+		Agent:      "build",
+		Auto:       true,
+		Standalone: true,
+		ExtraArgs:  []string{"--thinking"},
+	})
+
+	lastMsgPath := filepath.Join(tmp, "opencode-last.txt")
+	proc, err := r.Start(context.Background(), RunRequest{
+		WorktreePath:    tmp,
+		Prompt:          "Refactor module",
+		LastMessagePath: lastMsgPath,
+	})
+	if err != nil {
+		t.Fatalf("Opencode Start failed: %v", err)
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Opencode Wait failed: %v", err)
+	}
+	if res.SessionID != "ses_op_777" {
+		t.Fatalf("SessionID = %q, want ses_op_777", res.SessionID)
+	}
+	if res.LastMessage != "Opencode completed" {
+		t.Fatalf("LastMessage = %q, want Opencode completed", res.LastMessage)
+	}
+
+	rawArgs, _ := os.ReadFile(argsFile)
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	assertNoDangerousFlags(t, gotArgs)
+	wantArgs := []string{
+		"run", "--format", "json", "--auto", "--standalone",
+		"-m", "openai/gpt-5", "--agent", "build", "--thinking", "Refactor module",
+	}
+	if strings.Join(gotArgs, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("opencode args = %v, want %v", gotArgs, wantArgs)
+	}
+
+	// Resume
+	proc2, err := r.Resume(context.Background(), "ses_op_777", RunRequest{
+		WorktreePath: tmp,
+		Prompt:       "Continue",
+	})
+	if err != nil {
+		t.Fatalf("Opencode Resume failed: %v", err)
+	}
+	if _, err := proc2.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	rawArgs2, _ := os.ReadFile(argsFile)
+	gotArgs2 := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
+	if !strings.Contains(strings.Join(gotArgs2, " "), "-s ses_op_777 Continue") {
+		t.Fatalf("opencode resume args missing -s sessionID: %v", gotArgs2)
+	}
+
+	// Auto: false should omit --auto
+	noAuto := NewOpencodeRunner(OpencodeOptions{Bin: fakeBin, Auto: false})
+	proc3, err := noAuto.Start(context.Background(), RunRequest{WorktreePath: tmp, Prompt: "Hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proc3.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	rawArgs3, _ := os.ReadFile(argsFile)
+	if strings.Contains(string(rawArgs3), "--auto") {
+		t.Fatalf("did not expect --auto when Auto=false: %s", string(rawArgs3))
+	}
+}
+
+func TestStopSignalEscalationAndProcessGroup(t *testing.T) {
+	tmp := t.TempDir()
+	readyFile := filepath.Join(tmp, "ready")
+	childPIDFile := filepath.Join(tmp, "child.pid")
+	sigLog := filepath.Join(tmp, "signals.log")
+
+	// Script spawns a child process in the same PGID, traps SIGINT (ignoring it so Stop escalates to SIGTERM),
+	// and logs received signals.
+	fakeBin := writeFakeScript(t, tmp, "stubborn", fmt.Sprintf(`
+set +e
+trap 'echo SIGINT >> %q' INT
+trap 'echo SIGTERM >> %q; exit 0' TERM
+bash -c 'trap "" INT; sleep 60' &
+echo $! > %q
+touch %q
+while true; do
+  wait || true
+done
+`, sigLog, sigLog, childPIDFile, readyFile))
+
+	r := NewAgyRunner(AgyOptions{Bin: fakeBin})
+	proc, err := r.Start(context.Background(), RunRequest{
+		WorktreePath: tmp,
+		Prompt:       "wait",
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatal("process did not become ready in time")
+	}
+
+	if err := proc.Stop(50 * time.Millisecond); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+	if !res.Stopped {
+		t.Fatalf("expected Stopped=true, got %+v", res)
+	}
+
+	sigs, _ := os.ReadFile(sigLog)
+	if !strings.Contains(string(sigs), "SIGINT") || !strings.Contains(string(sigs), "SIGTERM") {
+		t.Fatalf("expected SIGINT then SIGTERM escalation, got:\n%s", string(sigs))
+	}
+
+	// Verify child process in PGID was also terminated.
+	childPIDBytes, err := os.ReadFile(childPIDFile)
+	if err == nil {
+		var childPID int
+		_, _ = fmt.Sscanf(strings.TrimSpace(string(childPIDBytes)), "%d", &childPID)
+		if childPID > 0 {
+			// Give OS a brief moment to reap the child process.
+			for i := 0; i < 20; i++ {
+				if err := syscall.Kill(childPID, 0); err != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := syscall.Kill(childPID, 0); err == nil {
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("child PID %d still alive after process-group Stop", childPID)
+			}
+		}
+	}
+}
+
+func TestStopAfterExitAndNonZeroExitCode(t *testing.T) {
+	tmp := t.TempDir()
+	fakeBin := writeFakeScript(t, tmp, "failer", `
+echo '{"type":"result","result":"Failed halfway","session_id":"s-fail"}'
+exit 42
+`)
+
+	r := NewAgyRunner(AgyOptions{Bin: fakeBin})
+	proc, err := r.Start(context.Background(), RunRequest{
+		WorktreePath: tmp,
+		Prompt:       "run",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Wait returned unexpected error: %v", err)
+	}
+	if res.ExitCode != 42 {
+		t.Fatalf("ExitCode = %d, want 42", res.ExitCode)
+	}
+	if res.Stopped {
+		t.Fatal("expected Stopped=false on natural exit")
+	}
+	if res.LastMessage != "Failed halfway" {
+		t.Fatalf("LastMessage = %q, want Failed halfway", res.LastMessage)
+	}
+
+	// Calling Stop after natural exit must be a no-op and keep Stopped=false.
+	if err := proc.Stop(time.Second); err != nil {
+		t.Fatalf("Stop after exit failed: %v", err)
+	}
+	if res.Stopped {
+		t.Fatal("Stopped flipped to true after natural exit")
+	}
+}
+
+func TestLargeJSONLLineAndContextCancel(t *testing.T) {
+	tmp := t.TempDir()
+	longText := strings.Repeat("x", 150*1024) // > 64KB bufio.Scanner default limit
+	payload, err := json.Marshal(map[string]any{
+		"type":       "result",
+		"session_id": "s-large",
+		"result":     longText,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonFile := filepath.Join(tmp, "large.jsonl")
+	if err := os.WriteFile(jsonFile, append(payload, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := writeFakeScript(t, tmp, "large", fmt.Sprintf(`cat %q`, jsonFile))
+	r := NewAgyRunner(AgyOptions{Bin: fakeBin})
+	proc, err := r.Start(context.Background(), RunRequest{WorktreePath: tmp, Prompt: "big"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := proc.Wait()
+	if err != nil {
+		t.Fatalf("Wait failed on large line: %v", err)
+	}
+	if res.SessionID != "s-large" || len(res.LastMessage) != len(longText) {
+		t.Fatalf("unexpected large line result: session=%q len=%d want=%d", res.SessionID, len(res.LastMessage), len(longText))
+	}
+
+	// Context cancellation stops process cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	readyFile := filepath.Join(tmp, "ctx-ready")
+	sleepBin := writeFakeScript(t, tmp, "sleeper", fmt.Sprintf(`
+touch %q
+sleep 30
+`, readyFile))
+	sr := NewAgyRunner(AgyOptions{Bin: sleepBin})
+	sproc, err := sr.Start(ctx, RunRequest{WorktreePath: tmp, Prompt: "sleep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	sres, err := sproc.Wait()
+	if err != nil {
+		t.Fatalf("Wait after cancel failed: %v", err)
+	}
+	if !sres.Stopped {
+		t.Fatalf("expected Stopped=true after ctx cancel, got %+v", sres)
+	}
+}
+
+func TestPromptBuildersEnglish(t *testing.T) {
+	full := BuildInitialPrompt(InitialPromptInput{
+		Repo:        "CarbonC/deardev",
+		IssueNumber: 12,
+		IssueTitle:  "Add runner package",
+		IssueURL:    "https://github.com/CarbonC/deardev/issues/12",
+		IssueBody:   "Please implement internal/runner cleanly.",
+		SolutionComments: []CommentContext{
+			{ID: 101, Author: "alice", CreatedAt: "2026-12-01T00:00:00Z", Body: "Use Process Group SIGINT->SIGTERM->SIGKILL."},
+		},
+		AllComments: []CommentContext{
+			{ID: 100, Author: "bob", CreatedAt: "2026-11-30T23:00:00Z", Body: "Any constraints?"},
+		},
+		Branch:           "deardev/issue-12",
+		BaseBranch:       "main",
+		DocsManifestPath: ".deardev-docs/CONTEXT_MANIFEST.md",
+		DocFiles:         []string{".deardev-docs/spec.md"},
+		AutoShutdownHint: true,
+	})
+
+	for _, want := range []string{
+		"CarbonC/deardev",
+		"#12 Add runner package",
+		"## Issue",
+		"## Approved Plan",
+		"## Comments",
+		"## Reference Docs",
+		".deardev-docs/CONTEXT_MANIFEST.md",
+		".deardev-docs/spec.md",
+		"Do not commit `.deardev-docs`.",
+		"## Instructions",
+		"Closes #12",
+		"`deardev/issue-12`",
+		"`main`",
+		`deardev shutdown --from-task "$DEARDEV_TASK_ID"`,
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, full)
+		}
+	}
+
+	minimal := BuildInitialPrompt(InitialPromptInput{
+		Repo:       "CarbonC/deardev",
+		Branch:     "feat/x",
+		BaseBranch: "main",
+	})
+	for _, unwanted := range []string{
+		"## Issue",
+		"## Approved Plan",
+		"## Comments",
+		"## Reference Docs",
+		"deardev shutdown",
+	} {
+		if strings.Contains(minimal, unwanted) {
+			t.Errorf("minimal BuildInitialPrompt should omit %q:\n%s", unwanted, minimal)
+		}
+	}
+
+	rework := BuildReworkPrompt(
+		"deardev/issue-12",
+		"main",
+		[]ReviewCommentContext{
+			{Author: "reviewer", Path: "internal/runner/runner.go", Line: 88, State: "CHANGES_REQUESTED", Body: "Handle ESRCH cleanly."},
+		},
+		"Please also add a test for resume.",
+		[]string{".deardev-docs/review-notes.md"},
+	)
+	for _, want := range []string{
+		"deardev/issue-12",
+		"main",
+		"## Review Feedback",
+		"`internal/runner/runner.go:88` @reviewer: Handle ESRCH cleanly.",
+		"## Additional Notes",
+		"Please also add a test for resume.",
+		"## New Reference Docs",
+		".deardev-docs/review-notes.md",
+	} {
+		if !strings.Contains(rework, want) {
+			t.Errorf("BuildReworkPrompt missing %q in:\n%s", want, rework)
+		}
+	}
+
+	sup := BuildSupplementPrompt("steer", []string{"Focus on unit tests first.", "Avoid extra deps."}, []string{".deardev-docs/extra.txt"})
+	for _, want := range []string{
+		"## Steering Update",
+		"Focus on unit tests first.",
+		"Avoid extra deps.",
+		"## New Reference Docs",
+		".deardev-docs/extra.txt",
+	} {
+		if !strings.Contains(sup, want) {
+			t.Errorf("BuildSupplementPrompt missing %q in:\n%s", want, sup)
+		}
+	}
+}

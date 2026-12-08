@@ -1,0 +1,799 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/config"
+	"forge.lomia.uk/CarbonC/deardev/internal/docs"
+	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
+	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
+	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
+	"forge.lomia.uk/CarbonC/deardev/internal/power"
+	"forge.lomia.uk/CarbonC/deardev/internal/store"
+)
+
+var (
+	version = "0.1.0"
+	cfgPath string
+)
+
+func main() {
+	rootCmd := &cobra.Command{
+		Use:          "deardev",
+		Short:        "Clean Forgejo-driven AI coding workflow CLI and daemon",
+		Long:         "deardev connects Forgejo issues/PRs, Google Docs (via rclone), isolated git worktrees, agy/codex/opencode runners, Matrix ops notifications/commands, and activity-aware safe shutdown.",
+		Version:      version,
+		SilenceUsage: true,
+	}
+
+	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", config.DefaultConfigPath(), "path to deardev config.toml")
+
+	rootCmd.AddCommand(
+		newDaemonCmd(),
+		newStatusCmd(),
+		newLogsCmd(),
+		newRunCmd(),
+		newReworkCmd(),
+		newAppendCmd(),
+		newSteerCmd(),
+		newStopCmd(),
+		newCleanupCmd(),
+		newDocCmd(),
+		newIssueCmd(),
+		newShutdownCmd(),
+		newDoctorCmd(),
+	)
+
+	if err := rootCmd.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func loadConfig() (*config.Config, error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("load config %s: %w", cfgPath, err)
+	}
+	return cfg, nil
+}
+
+func newIPCClient(cfg *config.Config) *ipc.Client {
+	return ipc.NewClient(cfg.SocketPath)
+}
+
+func newDaemonCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "daemon",
+		Short: "Start the background deardev daemon",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+
+			dbPath := filepath.Join(cfg.DataDir, "state.db")
+			st, err := store.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("open state db: %w", err)
+			}
+			defer st.Close()
+
+			var fjClient *forgejo.Client
+			if strings.TrimSpace(cfg.Forgejo.URL) != "" {
+				tok, err := cfg.ForgejoToken()
+				if err != nil {
+					return fmt.Errorf("resolve forgejo token: %w", err)
+				}
+				fjClient = forgejo.NewClient(cfg.Forgejo.URL, tok)
+			}
+
+			var mxClient *matrix.Client
+			if cfg.Matrix.Enabled {
+				tok, err := cfg.MatrixToken()
+				if err != nil {
+					return fmt.Errorf("resolve matrix token: %w", err)
+				}
+				mxClient = matrix.NewClient(cfg.Matrix.HomeserverURL, tok, cfg.Matrix.RoomID, cfg.Matrix.AllowedUsers)
+			}
+
+			logger := log.New(os.Stderr, "[deardev] ", log.LstdFlags)
+			orch, err := orchestrator.New(orchestrator.Options{
+				Config:  cfg,
+				Store:   st,
+				Forgejo: fjClient,
+				Matrix:  mxClient,
+				Logger:  logger,
+			})
+			if err != nil {
+				return err
+			}
+
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+
+			logger.Printf("deardev daemon v%s starting (repos=%d, max_concurrent=%d)", version, len(cfg.Repos), cfg.MaxConcurrentTasks)
+			return orch.Run(ctx)
+		},
+	}
+}
+
+func newStatusCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show active tasks, recent runs, and power guard status",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			st, err := newIPCClient(cfg).Status(ctx)
+			if err != nil {
+				return fmt.Errorf("query daemon status (is `deardev daemon` running?): %w", err)
+			}
+			if asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+
+			fmt.Printf("Active tasks (%d):\n", len(st.ActiveTasks))
+			if len(st.ActiveTasks) == 0 {
+				fmt.Println("  (none)")
+			}
+			for _, t := range st.ActiveTasks {
+				fmt.Printf("  %-24s %-8s %-10s %s#%d  %s\n", t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, t.IssueTitle)
+			}
+
+			fmt.Printf("\nRecent tasks:\n")
+			shown := 0
+			for _, t := range st.RecentTasks {
+				if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
+					continue
+				}
+				shown++
+				pr := ""
+				if t.PRNumber > 0 {
+					pr = fmt.Sprintf(" PR #%d", t.PRNumber)
+				}
+				fmt.Printf("  %-24s %-8s %-10s %s#%d%s\n", t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, pr)
+				if shown >= 8 {
+					break
+				}
+			}
+			if shown == 0 {
+				fmt.Println("  (none)")
+			}
+
+			fmt.Printf("\nSystem: %s\n", st.ActivitySummary)
+			if st.ShutdownPending {
+				fmt.Printf("Power:  SHUTDOWN IN %ds (run `deardev shutdown --cancel` to abort)\n", st.ShutdownRemainingSec)
+			} else if st.ShutdownWhenIdle {
+				fmt.Println("Power:  auto-shutdown armed when idle")
+			} else {
+				fmt.Println("Power:  normal")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output status as JSON")
+	return cmd
+}
+
+func newLogsCmd() *cobra.Command {
+	var lines int
+	var follow bool
+	cmd := &cobra.Command{
+		Use:   "logs <task-id>",
+		Short: "Show or follow logs for a task",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			resp, err := newIPCClient(cfg).TaskLogs(ctx, args[0], lines)
+			if err != nil {
+				return err
+			}
+			for _, line := range resp.Lines {
+				fmt.Println(line)
+			}
+			if !follow || resp.LogPath == "" {
+				return nil
+			}
+			return followFile(resp.LogPath)
+		},
+	}
+	cmd.Flags().IntVarP(&lines, "lines", "n", 50, "number of trailing lines to show")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "follow log file output")
+	return cmd
+}
+
+func followFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	buf := make([]byte, 4096)
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			for {
+				n, err := f.Read(buf)
+				if n > 0 {
+					_, _ = os.Stdout.Write(buf[:n])
+				}
+				if errors.Is(err, io.EOF) || n == 0 {
+					break
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func newRunCmd() *cobra.Command {
+	var agent, model string
+	var allComments, autoShutdown bool
+	cmd := &cobra.Command{
+		Use:   "run <repo#issue | forgejo-issue-or-comment-url>",
+		Short: "Dispatch a Forgejo issue (or specific solution comment URL) to an agent",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			parsed, err := forgejo.ParseIssueTarget(args[0])
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			resp, err := newIPCClient(cfg).RunTask(ctx, ipc.RunTaskRequest{
+				Repo:         parsed.Repo,
+				IssueNumber:  parsed.IssueNumber,
+				CommentID:    parsed.CommentID,
+				Agent:        agent,
+				Model:        model,
+				AllComments:  allComments,
+				AutoShutdown: autoShutdown,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner (agy|codex|opencode)")
+	cmd.Flags().StringVar(&model, "model", "", "override model name")
+	cmd.Flags().BoolVar(&allComments, "all-comments", false, "include the full issue comment thread")
+	cmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "allow agent-initiated shutdown for this task")
+	return cmd
+}
+
+func newReworkCmd() *cobra.Command {
+	var fresh bool
+	var agent, model string
+	cmd := &cobra.Command{
+		Use:   "rework <task-id> [note...]",
+		Short: "Trigger rework on an existing task worktree (fetches new PR review comments)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			note := strings.Join(args[1:], " ")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			resp, err := newIPCClient(cfg).ReworkTask(ctx, args[0], ipc.ReworkRequest{
+				Fresh: fresh,
+				Agent: agent,
+				Model: model,
+				Note:  note,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&fresh, "fresh", false, "start a fresh agent session in the existing worktree")
+	cmd.Flags().StringVar(&agent, "agent", "", "switch agent runner for rework (agy|codex|opencode)")
+	cmd.Flags().StringVar(&model, "model", "", "override model name")
+	return cmd
+}
+
+func newAppendCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "append <task-id> <message...>",
+		Short: "Queue a gentle follow-up instruction for a task",
+		Args:  cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			resp, err := newIPCClient(cfg).AppendTask(ctx, args[0], strings.Join(args[1:], " "))
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+}
+
+func newSteerCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "steer <task-id> <message...>",
+		Short: "Gracefully interrupt the current turn and resume immediately with a new instruction",
+		Args:  cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			resp, err := newIPCClient(cfg).SteerTask(ctx, args[0], strings.Join(args[1:], " "))
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+}
+
+func newStopCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "stop <task-id>",
+		Short: "Stop a running task while preserving its worktree and session",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			resp, err := newIPCClient(cfg).StopTask(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+}
+
+func newCleanupCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "cleanup <task-id>",
+		Short: "Remove the local git worktree for a finished task",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			resp, err := newIPCClient(cfg).CleanupTask(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Println(resp.Message)
+			return nil
+		},
+	}
+}
+
+func newDocCmd() *cobra.Command {
+	docCmd := &cobra.Command{
+		Use:   "doc",
+		Short: "Google Drive / rclone document helpers",
+	}
+
+	var outPath string
+	var remote string
+	pullCmd := &cobra.Command{
+		Use:   "pull <google-doc-url | gdrive:path>",
+		Short: "Export a Google Doc or Drive file as Markdown via rclone",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rcloneBin := "rclone"
+			gdriveRemote := "gdrive"
+			exportFmt := "md"
+			if cfg, err := config.Load(cfgPath); err == nil {
+				rcloneBin = cfg.Docs.RcloneBin
+				gdriveRemote = cfg.Docs.GDriveRemote
+				exportFmt = cfg.Docs.ExportFormat
+			}
+			if remote != "" {
+				gdriveRemote = remote
+			}
+
+			fetcher := docs.NewFetcher(rcloneBin, gdriveRemote, exportFmt)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			finalPath, err := fetcher.PullSingle(ctx, args[0], outPath)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Exported: %s\n", finalPath)
+			return nil
+		},
+	}
+	pullCmd.Flags().StringVarP(&outPath, "out", "o", "", "output file or directory path")
+	pullCmd.Flags().StringVar(&remote, "remote", "", "override rclone Google Drive remote name")
+	docCmd.AddCommand(pullCmd)
+	return docCmd
+}
+
+func newIssueCmd() *cobra.Command {
+	issueCmd := &cobra.Command{
+		Use:   "issue",
+		Short: "Create clean Forgejo issues from your editor",
+	}
+
+	var repoQuery, title string
+	var withAI bool
+	newCmd := &cobra.Command{
+		Use:   "new",
+		Short: "Draft a clean Forgejo issue in $EDITOR (nvim) and submit it",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			if repoQuery == "" {
+				if len(cfg.Repos) == 1 {
+					repoQuery = cfg.Repos[0].Name
+				} else {
+					return errors.New("--repo is required when multiple repositories are configured")
+				}
+			}
+			repoCfg, ok := cfg.ResolveRepo(repoQuery)
+			if !ok {
+				return fmt.Errorf("repository %q not found in config", repoQuery)
+			}
+			parts := strings.Split(repoCfg.Name, "/")
+			if len(parts) != 2 {
+				return fmt.Errorf("invalid repository name %q", repoCfg.Name)
+			}
+			tok, err := cfg.ForgejoToken()
+			if err != nil {
+				return fmt.Errorf("resolve forgejo token: %w", err)
+			}
+
+			draftTitle, draftBody, err := editIssueInEditor(title)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(draftTitle) == "" {
+				return errors.New("aborted: issue title is empty")
+			}
+
+			var labels []string
+			if withAI && cfg.Forgejo.TriggerLabel != "" {
+				labels = append(labels, cfg.Forgejo.TriggerLabel)
+			}
+
+			fj := forgejo.NewClient(cfg.Forgejo.URL, tok)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			created, err := fj.CreateIssue(ctx, parts[0], parts[1], draftTitle, draftBody, labels)
+			if err != nil {
+				return fmt.Errorf("create forgejo issue: %w", err)
+			}
+			fmt.Printf("Created %s#%d: %s\n", repoCfg.Name, created.Number, created.HTMLURL)
+			return nil
+		},
+	}
+	newCmd.Flags().StringVarP(&repoQuery, "repo", "r", "", "target repository alias or owner/repo")
+	newCmd.Flags().StringVarP(&title, "title", "t", "", "initial issue title")
+	newCmd.Flags().BoolVar(&withAI, "ai", false, "attach trigger label to dispatch immediately")
+	issueCmd.AddCommand(newCmd)
+	return issueCmd
+}
+
+func editIssueInEditor(initialTitle string) (string, string, error) {
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	if editor == "" {
+		editor = "nvim"
+	}
+
+	tmp, err := os.CreateTemp("", "deardev-issue-*.md")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	template := fmt.Sprintf("# %s\n\n<!-- First line (# Title) becomes the Forgejo issue title. Lines starting with <!-- are stripped. -->\n\n", initialTitle)
+	if _, err := tmp.WriteString(template); err != nil {
+		tmp.Close()
+		return "", "", err
+	}
+	tmp.Close()
+
+	editorCmd := exec.Command("sh", "-c", fmt.Sprintf("%s %q", editor, tmpPath))
+	editorCmd.Stdin = os.Stdin
+	editorCmd.Stdout = os.Stdout
+	editorCmd.Stderr = os.Stderr
+	if err := editorCmd.Run(); err != nil {
+		return "", "", fmt.Errorf("editor %q exited with error: %w", editor, err)
+	}
+
+	raw, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", "", err
+	}
+	var title string
+	var bodyLines []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "<!--") && strings.HasSuffix(trimmed, "-->") {
+			continue
+		}
+		if title == "" && strings.HasPrefix(trimmed, "# ") {
+			title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+			continue
+		}
+		bodyLines = append(bodyLines, line)
+	}
+	return title, strings.TrimSpace(strings.Join(bodyLines, "\n")), nil
+}
+
+func newShutdownCmd() *cobra.Command {
+	var whenIdle, cancelFlag, dryRun, force bool
+	var fromTask string
+	cmd := &cobra.Command{
+		Use:   "shutdown",
+		Short: "Check machine activity and safely power off (or arm shutdown-when-idle)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			if fromTask == "" {
+				fromTask = os.Getenv("DEARDEV_TASK_ID")
+			}
+
+			req := ipc.ShutdownRequest{
+				WhenIdle:  whenIdle,
+				Cancel:    cancelFlag,
+				DryRun:    dryRun,
+				Force:     force,
+				FromTask:  fromTask,
+				CallerPID: os.Getpid(),
+				Source:    "cli",
+			}
+			if fromTask != "" {
+				req.Source = "agent:" + fromTask
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			// Try talking to running daemon first.
+			resp, err := newIPCClient(cfg).Shutdown(ctx, req)
+			if err == nil {
+				fmt.Println(resp.Message)
+				for _, r := range resp.Reasons {
+					fmt.Printf("  - %s\n", r)
+				}
+				if resp.Busy && !resp.ArmedWhenIdle && !dryRun {
+					return errors.New("shutdown blocked by active work")
+				}
+				return nil
+			}
+
+			// Fallback: if daemon is not running and this is not an agent/when-idle/cancel request, run standalone check.
+			if whenIdle || cancelFlag || fromTask != "" {
+				return fmt.Errorf("cannot reach deardev daemon at %s: %w", cfg.SocketPath, err)
+			}
+
+			guard := power.NewGuard(power.Options{
+				Enabled:             config.BoolVal(cfg.Power.Enabled, true),
+				GracePeriod:         cfg.Power.GracePeriod.Std(),
+				IdleThreshold:       cfg.Power.IdleThreshold.Std(),
+				CheckSSH:            config.BoolVal(cfg.Power.CheckSSH, true),
+				CheckDesktopIdle:    config.BoolVal(cfg.Power.CheckDesktopIdle, true),
+				WatchProcesses:      cfg.Power.WatchProcesses,
+				PreShutdownCheckCmd: cfg.Power.PreShutdownCheckCmd,
+				PoweroffCmd:         cfg.Power.PoweroffCmd,
+				AllowAgentShutdown:  cfg.Power.AllowAgentShutdown,
+				NotifyDesktop:       config.BoolVal(cfg.Power.NotifyDesktop, true),
+			}, nil, nil)
+
+			if dryRun {
+				report := guard.CheckActivity(ctx, "", os.Getpid())
+				if report.Idle {
+					fmt.Println("Idle: machine is safe to shut down.")
+				} else {
+					fmt.Println("Busy: shutdown would be blocked:")
+					for _, r := range report.Reasons {
+						fmt.Printf("  - %s\n", r)
+					}
+				}
+				return nil
+			}
+
+			report := guard.CheckActivity(ctx, "", os.Getpid())
+			if !force && !report.Idle {
+				fmt.Println("Shutdown blocked:")
+				for _, r := range report.Reasons {
+					fmt.Printf("  - %s\n", r)
+				}
+				return errors.New("machine is busy")
+			}
+
+			grace := cfg.Power.GracePeriod.Std()
+			fmt.Printf("Machine is idle. Powering off in %s (Ctrl-C to cancel)...\n", grace)
+			sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+			select {
+			case <-sigCtx.Done():
+				fmt.Println("Shutdown cancelled.")
+				return nil
+			case <-time.After(grace):
+			}
+
+			if !force {
+				recheck := guard.CheckActivity(context.Background(), "", os.Getpid())
+				if !recheck.Idle {
+					fmt.Println("Shutdown aborted after grace period; activity detected:")
+					for _, r := range recheck.Reasons {
+						fmt.Printf("  - %s\n", r)
+					}
+					return errors.New("machine became busy during grace period")
+				}
+			}
+
+			powerCmd := cfg.Power.PoweroffCmd
+			if powerCmd == "" {
+				powerCmd = "systemctl poweroff"
+			}
+			return exec.Command("sh", "-c", powerCmd).Run()
+		},
+	}
+	cmd.Flags().BoolVar(&whenIdle, "when-idle", false, "arm daemon to power off once all tasks finish and machine is idle")
+	cmd.Flags().BoolVar(&cancelFlag, "cancel", false, "cancel a pending shutdown countdown or when-idle latch")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "check activity without shutting down")
+	cmd.Flags().BoolVar(&force, "force", false, "bypass activity checks")
+	cmd.Flags().StringVar(&fromTask, "from-task", "", "task ID when invoked by an AI agent")
+	return cmd
+}
+
+func newDoctorCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Verify local tools, configuration, Forgejo, Matrix, rclone, and power readiness",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			check := func(name string, ok bool, detail string) {
+				badge := "OK  "
+				if !ok {
+					badge = "WARN"
+				}
+				fmt.Printf("[%s] %-16s %s\n", badge, name, detail)
+			}
+
+			cfg, cfgErr := config.Load(cfgPath)
+			if cfgErr != nil {
+				check("config", false, fmt.Sprintf("%s (%v)", cfgPath, cfgErr))
+			} else {
+				check("config", true, fmt.Sprintf("%s (%d repos)", cfgPath, len(cfg.Repos)))
+			}
+
+			for _, bin := range []string{"git", "rclone", "agy", "codex", "opencode"} {
+				if p, err := exec.LookPath(bin); err == nil {
+					check(bin, true, p)
+				} else {
+					check(bin, false, "not found in PATH")
+				}
+			}
+
+			if info, err := power.CheckPoweroffPermission(ctx); err == nil {
+				check("power", true, info)
+			} else {
+				check("power", false, err.Error())
+			}
+
+			if cfgErr != nil {
+				return nil
+			}
+
+			// Check rclone remote if configured.
+			if cfg.Docs.GDriveRemote != "" {
+				out, err := exec.CommandContext(ctx, cfg.Docs.RcloneBin, "listremotes").Output()
+				if err != nil {
+					check("rclone remote", false, err.Error())
+				} else if strings.Contains(string(out), cfg.Docs.GDriveRemote+":") {
+					check("rclone remote", true, cfg.Docs.GDriveRemote+": configured")
+				} else {
+					check("rclone remote", false, fmt.Sprintf("%s: not listed in `rclone listremotes`", cfg.Docs.GDriveRemote))
+				}
+			}
+
+			// Check Forgejo connectivity.
+			if cfg.Forgejo.URL != "" {
+				tok, err := cfg.ForgejoToken()
+				if err != nil {
+					check("forgejo", false, err.Error())
+				} else if user, err := forgejo.NewClient(cfg.Forgejo.URL, tok).Ping(ctx); err != nil {
+					check("forgejo", false, err.Error())
+				} else {
+					check("forgejo", true, fmt.Sprintf("authenticated as %s (%s)", user, cfg.Forgejo.URL))
+				}
+			}
+
+			// Check Matrix connectivity.
+			if cfg.Matrix.Enabled {
+				tok, err := cfg.MatrixToken()
+				if err != nil {
+					check("matrix", false, err.Error())
+				} else if user, err := matrix.NewClient(cfg.Matrix.HomeserverURL, tok, cfg.Matrix.RoomID, cfg.Matrix.AllowedUsers).WhoAmI(ctx); err != nil {
+					check("matrix", false, err.Error())
+				} else {
+					check("matrix", true, fmt.Sprintf("authenticated as %s (room %s)", user, cfg.Matrix.RoomID))
+				}
+			}
+
+			return nil
+		},
+	}
+}

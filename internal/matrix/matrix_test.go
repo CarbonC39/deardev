@@ -1,0 +1,283 @@
+package matrix
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestWhoAmIAndSend(t *testing.T) {
+	var mu sync.Mutex
+	var sentBodies []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN_TOKEN","error":"bad token"}`))
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@bot:example.com"}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.room.message/"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sentBodies = append(sentBodies, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"event_id":"$ev1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "test-token", "!ops:example.com", []string{"@cc:example.com"})
+	uid, err := c.WhoAmI(context.Background())
+	if err != nil {
+		t.Fatalf("WhoAmI failed: %v", err)
+	}
+	if uid != "@bot:example.com" {
+		t.Fatalf("WhoAmI = %q, want @bot:example.com", uid)
+	}
+
+	if err := c.SendText(context.Background(), "hello"); err != nil {
+		t.Fatalf("SendText failed: %v", err)
+	}
+	if err := c.SendHTML(context.Background(), "hello", "<strong>hello</strong>"); err != nil {
+		t.Fatalf("SendHTML failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sentBodies) != 2 {
+		t.Fatalf("expected 2 sent messages, got %d", len(sentBodies))
+	}
+	if sentBodies[0]["body"] != "hello" || sentBodies[0]["msgtype"] != "m.text" {
+		t.Fatalf("unexpected plain payload: %+v", sentBodies[0])
+	}
+	if sentBodies[1]["format"] != "org.matrix.custom.html" || sentBodies[1]["formatted_body"] != "<strong>hello</strong>" {
+		t.Fatalf("unexpected html payload: %+v", sentBodies[1])
+	}
+}
+
+func TestRunSyncLoopColdStartAndFiltering(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	syncCalls := 0
+	var tokens []string
+	var received []IncomingMessage
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@bot:example.com"}`))
+		case strings.HasSuffix(r.URL.Path, "/filter"):
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case r.URL.Path == "/_matrix/client/v3/sync":
+			mu.Lock()
+			syncCalls++
+			call := syncCalls
+			mu.Unlock()
+
+			switch call {
+			case 1:
+				// Cold start (timeout=0): historical command MUST NOT be replayed.
+				_, _ = w.Write([]byte(`{
+					"next_batch": "batch_1",
+					"rooms": {"join": {"!ops:example.com": {"timeline": {"events": [
+						{"event_id":"$old","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":1700000000000,"content":{"msgtype":"m.text","body":"!shutdown"}}
+					]}}}}
+				}`))
+			case 2:
+				// Live sync: mix of normal chat, self message, other room, unauthorized user, and valid command.
+				_, _ = w.Write([]byte(`{
+					"next_batch": "batch_2",
+					"rooms": {"join": {
+						"!other:example.com": {"timeline": {"events": [
+							{"event_id":"$wrongroom","type":"m.room.message","sender":"@cc:example.com","content":{"msgtype":"m.text","body":"!status"}}
+						]}},
+						"!ops:example.com": {"timeline": {"events": [
+							{"event_id":"$chat","type":"m.room.message","sender":"@cc:example.com","content":{"msgtype":"m.text","body":"just chatting"}},
+							{"event_id":"$self","type":"m.room.message","sender":"@bot:example.com","content":{"msgtype":"m.text","body":"!status"}},
+							{"event_id":"$stranger","type":"m.room.message","sender":"@evil:example.com","content":{"msgtype":"m.text","body":"!shutdown"}},
+							{"event_id":"$ok","type":"m.room.message","sender":"@cc:example.com","origin_server_ts":1700000005000,"content":{"msgtype":"m.text","body":"  !status  "}}
+						]}}
+					}}
+				}`))
+			default:
+				cancel()
+				_, _ = w.Write([]byte(`{"next_batch":"batch_2"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "!ops:example.com", []string{"@cc:example.com"})
+	err := c.RunSyncLoop(ctx, "", func(next string) {
+		mu.Lock()
+		tokens = append(tokens, next)
+		mu.Unlock()
+	}, func(_ context.Context, msg IncomingMessage) {
+		mu.Lock()
+		received = append(received, msg)
+		mu.Unlock()
+		cancel()
+	})
+	if err != nil && err != context.Canceled {
+		t.Fatalf("RunSyncLoop error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || received[0].EventID != "$ok" || received[0].Body != "!status" {
+		t.Fatalf("unexpected received messages: %+v", received)
+	}
+	if received[0].Timestamp.IsZero() {
+		t.Fatalf("expected non-zero timestamp")
+	}
+	if len(tokens) == 0 || tokens[0] != "batch_1" {
+		t.Fatalf("expected batch_1 saved on cold start, got %v", tokens)
+	}
+}
+
+func TestParseCommand(t *testing.T) {
+	if _, ok := ParseCommand("hello world"); ok {
+		t.Fatal("non-command should return ok=false")
+	}
+
+	tests := []struct {
+		name  string
+		input string
+		check func(t *testing.T, cmd Command)
+	}{
+		{
+			name:  "run shorthand with agent and model",
+			input: "!run demo#42 codex gpt-5 --all-comments --auto-shutdown",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdRun || c.Target != "demo#42" || c.Agent != "codex" || c.Model != "gpt-5" || !c.AllComments || !c.AutoShutdown {
+					t.Fatalf("unexpected run cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "run comment url with flags",
+			input: "!run https://forge.example/cc/demo/issues/42#issuecomment-88 --agent=agy --model gemini-pro",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdRun || c.Agent != "agy" || c.Model != "gemini-pro" || !strings.HasSuffix(c.Target, "#issuecomment-88") {
+					t.Fatalf("unexpected run cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "status alias",
+			input: "!ps",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdStatus {
+					t.Fatalf("got %s, want status", c.Kind)
+				}
+			},
+		},
+		{
+			name:  "logs default and explicit",
+			input: "!logs cc-demo-42 50",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdLogs || c.Target != "cc-demo-42" || c.Lines != 50 {
+					t.Fatalf("unexpected logs cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "rework with fresh, agent, multiline note",
+			input: "!rework cc-demo-42 --fresh opencode --model=m1 line one\nline two",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdRework || c.Target != "cc-demo-42" || !c.Fresh || c.Agent != "opencode" || c.Model != "m1" || c.Note != "line one\nline two" {
+					t.Fatalf("unexpected rework cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "append and steer preserve note",
+			input: "!append cc-demo-42 don't touch migrations\nadd test",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdAppend || c.Target != "cc-demo-42" || c.Note != "don't touch migrations\nadd test" {
+					t.Fatalf("unexpected append cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "stop and cleanup",
+			input: "!stop cc-demo-42",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdStop || c.Target != "cc-demo-42" {
+					t.Fatalf("unexpected stop cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "shutdown modes",
+			input: "!shutdown now --force",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdShutdown || !c.ShutdownNow || !c.ShutdownForce || c.ShutdownCancel {
+					t.Fatalf("unexpected shutdown cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "shutdown cancel",
+			input: "!shutdown cancel",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdShutdown || !c.ShutdownCancel {
+					t.Fatalf("unexpected shutdown cancel cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "unknown command",
+			input: "!nope",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdUnknown || c.Error == "" {
+					t.Fatalf("expected CmdUnknown with error, got %+v", c)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, ok := ParseCommand(tc.input)
+			if !ok {
+				t.Fatalf("expected ok=true for %q", tc.input)
+			}
+			tc.check(t, cmd)
+		})
+	}
+}
+
+func TestHelpTextAndFormatters(t *testing.T) {
+	plain, htmlBody := HelpText()
+	if !strings.Contains(plain, "!stop") || !strings.Contains(plain, "new session") {
+		t.Fatalf("unexpected help text: %s", plain)
+	}
+	if !strings.Contains(htmlBody, "<strong>") || !strings.Contains(htmlBody, "<code>") {
+		t.Fatalf("unexpected html help: %s", htmlBody)
+	}
+	if got := FormatLink("javascript:alert(1)", "x"); strings.Contains(got, "href=") {
+		t.Fatalf("FormatLink must reject non-http schemes, got %q", got)
+	}
+	if got := FormatLink("https://example.com", "ok"); !strings.Contains(got, `href="https://example.com"`) {
+		t.Fatalf("unexpected FormatLink output: %q", got)
+	}
+	_ = time.Second
+}
