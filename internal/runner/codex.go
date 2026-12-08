@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 )
 
@@ -76,6 +77,34 @@ func (r *CodexRunner) Resume(ctx context.Context, sessionID string, req RunReque
 	req.SessionID = sid
 	args := r.buildResumeArgs(sid, req)
 	return r.exec(ctx, args, req)
+}
+
+// Inject queues a message directly into an active Codex session via `codex queue`.
+func (r *CodexRunner) Inject(ctx context.Context, sessionID, worktreePath, message string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || strings.HasPrefix(sid, "-") {
+		return fmt.Errorf("codex inject: invalid sessionID %q", sid)
+	}
+	if strings.TrimSpace(message) == "" {
+		return fmt.Errorf("codex inject: message is required")
+	}
+	args := []string{"queue", "--thread", sid, "--message", message}
+	if worktreePath != "" {
+		args = append(args, "-C", worktreePath)
+	}
+	cmd := exec.CommandContext(ctx, r.opts.Bin, args...)
+	if worktreePath != "" {
+		cmd.Dir = worktreePath
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("codex queue failed: %w: %s", err, msg)
+		}
+		return fmt.Errorf("codex queue failed: %w", err)
+	}
+	return nil
 }
 
 func (r *CodexRunner) buildStartArgs(req RunRequest) []string {

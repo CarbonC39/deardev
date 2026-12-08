@@ -55,9 +55,9 @@ func (m *mockHandler) ReworkTask(ctx context.Context, taskID string, req ReworkR
 	return m.actionResp, m.err
 }
 
-func (m *mockHandler) AppendTask(ctx context.Context, taskID string, content string) (*ActionResponse, error) {
+func (m *mockHandler) AppendTask(ctx context.Context, taskID string, req SupplementRequest) (*ActionResponse, error) {
 	m.lastTaskID = taskID
-	m.lastContent = content
+	m.lastContent = req.Content
 	return m.actionResp, m.err
 }
 
@@ -192,7 +192,7 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 
 	// AppendTask
-	if _, err := cli.AppendTask(ctx, "CarbonC-deardev-1", "also update docs"); err != nil {
+	if _, err := cli.AppendTask(ctx, "CarbonC-deardev-1", SupplementRequest{Content: "also update docs"}); err != nil {
 		t.Fatalf("AppendTask: %v", err)
 	}
 	if h.lastContent != "also update docs" {

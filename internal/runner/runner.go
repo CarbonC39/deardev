@@ -29,6 +29,14 @@ type RunRequest struct {
 	LogPath         string
 	LastMessagePath string
 	ExtraEnv        []string
+	// OnSessionID is invoked as soon as the runner emits its root session ID.
+	OnSessionID func(sessionID string)
+}
+
+// LiveInjector is an optional interface implemented by runners that can queue a
+// message directly into an active session without interrupting it.
+type LiveInjector interface {
+	Inject(ctx context.Context, sessionID, worktreePath, message string) error
 }
 
 // RunResult summarizes the outcome of a completed runner invocation.
@@ -113,8 +121,57 @@ type RunningProcess struct {
 	stopMu  sync.Mutex
 	stopped atomic.Bool
 
+	sessionMu sync.RWMutex
+	sessionID string
+	sessionCh chan struct{}
+	sessOnce  sync.Once
+
 	result  *RunResult
 	waitErr error
+}
+
+// SessionID returns the currently known session ID for this running process.
+func (p *RunningProcess) SessionID() string {
+	if p == nil {
+		return ""
+	}
+	p.sessionMu.RLock()
+	defer p.sessionMu.RUnlock()
+	return p.sessionID
+}
+
+// WaitSessionID waits up to timeout for a non-empty session ID to be captured (or process exit).
+func (p *RunningProcess) WaitSessionID(timeout time.Duration) string {
+	if p == nil {
+		return ""
+	}
+	if sid := p.SessionID(); sid != "" {
+		return sid
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.sessionCh:
+		return p.SessionID()
+	case <-p.doneCh:
+		return p.SessionID()
+	case <-timer.C:
+		return p.SessionID()
+	}
+}
+
+func (p *RunningProcess) setSessionID(sid string) {
+	if p == nil || sid == "" {
+		return
+	}
+	p.sessionMu.Lock()
+	if p.sessionID == "" {
+		p.sessionID = sid
+	}
+	p.sessionMu.Unlock()
+	p.sessOnce.Do(func() {
+		close(p.sessionCh)
+	})
 }
 
 // PID returns the OS process ID (also the process group ID) of the running process.
@@ -299,9 +356,21 @@ func startProcess(
 	_ = stderrW.Close()
 
 	rp := &RunningProcess{
-		pid:    cmd.Process.Pid,
-		cmd:    cmd,
-		doneCh: make(chan struct{}),
+		pid:       cmd.Process.Pid,
+		cmd:       cmd,
+		doneCh:    make(chan struct{}),
+		sessionCh: make(chan struct{}),
+	}
+	if req.SessionID != "" {
+		rp.setSessionID(req.SessionID)
+	}
+	if parser != nil {
+		parser.onSessionID = func(sid string) {
+			rp.setSessionID(sid)
+			if req.OnSessionID != nil {
+				req.OnSessionID(sid)
+			}
+		}
 	}
 
 	var (
@@ -461,6 +530,7 @@ func ensureParentDir(path string) error {
 type jsonStreamParser struct {
 	mu           sync.Mutex
 	sessionID    string
+	onSessionID  func(string)
 	finalText    string
 	deltaBuf     strings.Builder
 	lastWasDelta bool
@@ -482,12 +552,14 @@ func (p *jsonStreamParser) parseLine(line string) {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	var notifySID string
+	var notifyFn func(string)
 	// Lock in the first root-level session ID so subagent/tool metadata cannot hijack it.
 	if p.sessionID == "" {
 		if sid := extractSessionID(obj); sid != "" {
 			p.sessionID = sid
+			notifySID = sid
+			notifyFn = p.onSessionID
 		}
 	}
 
@@ -500,6 +572,11 @@ func (p *jsonStreamParser) parseLine(line string) {
 			p.deltaBuf.Reset()
 			p.lastWasDelta = false
 		}
+	}
+	p.mu.Unlock()
+
+	if notifySID != "" && notifyFn != nil {
+		notifyFn(notifySID)
 	}
 }
 

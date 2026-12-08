@@ -540,3 +540,193 @@ git commit -m "ok" >/dev/null
 		t.Fatalf("expected trigger label removed once after #12 succeeded, got %d", removedLabels[12])
 	}
 }
+
+func TestLabelTemplates_ImmediateAppend_And_ShutdownAfterTask(t *testing.T) {
+	_, localRepo := initTestGitRepo(t)
+	tmpData := t.TempDir()
+	tmplPath := filepath.Join(tmpData, "foreman.tmpl")
+	if err := os.WriteFile(tmplPath, []byte("FOREMAN_CUSTOM|{{.IssueTitle}}|{{.Goal}}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake agy: turn 1 sleeps after emitting conversation_id (so AppendTask can interrupt it immediately);
+	// turn 2 (-r conv-fast) commits and exits cleanly.
+	callsFile := filepath.Join(tmpData, "calls.txt")
+	fakeAgy := filepath.Join(tmpData, "fake-agy-append.sh")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf "CALL: %%s\n" "$*" >> %q
+if [[ "$*" != *"-r conv-fast"* ]]; then
+  echo '{"conversation_id":"conv-fast"}'
+  trap 'exit 0' INT
+  sleep 30 &
+  wait $! || true
+  exit 0
+fi
+echo '{"conversation_id":"conv-fast","text":"Applied supplement and finished."}'
+echo "done" >> work.txt
+git config user.name "Agent"
+git config user.email "agent@example.com"
+git add work.txt
+git commit -m "done" >/dev/null
+`, callsFile)
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	hasForemanLabel := false
+	removedForeman := 0
+
+	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues":
+			lbl := r.URL.Query().Get("labels")
+			if lbl == "ai:foreman" && hasForemanLabel {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id": 50, "number": 50, "title": "Build widget", "body": "Ship widget cleanly.",
+					"state": "open", "html_url": "https://forge.test/cc/demo/issues/50",
+					"user":   map[string]any{"username": "cc"},
+					"labels": []map[string]any{{"id": 77, "name": "ai:foreman"}},
+				}})
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/50":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 50, "number": 50, "title": "Build widget", "body": "Ship widget cleanly.",
+				"state": "open", "html_url": "https://forge.test/cc/demo/issues/50",
+				"user":   map[string]any{"username": "cc"},
+				"labels": []map[string]any{{"id": 77, "name": "ai:foreman"}},
+			})
+		case r.Method == "DELETE" && r.URL.Path == "/api/v1/repos/cc/demo/issues/50/labels/77":
+			removedForeman++
+			hasForemanLabel = false
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == "POST" && r.URL.Path == "/api/v1/repos/cc/demo/pulls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 51, "html_url": "https://forge.test/cc/demo/pulls/51"})
+		case r.Method == "GET" && (strings.HasSuffix(r.URL.Path, "/assets") || strings.HasSuffix(r.URL.Path, "/comments") || strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/reviews")):
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fjSrv.Close()
+
+	boolTrue := true
+	cfg := &config.Config{
+		DataDir:            tmpData,
+		SocketPath:         filepath.Join(tmpData, "deardev.sock"),
+		MaxConcurrentTasks: 2,
+		DefaultAgent:       "agy",
+		Forgejo: config.ForgejoConfig{
+			URL:                fjSrv.URL,
+			AllowedAuthors:     []string{"cc"},
+			TriggerLabel:       "ai",
+			LabelTemplates:     map[string]string{"ai:foreman": "foreman"},
+			RemoveTriggerLabel: &boolTrue,
+			SolutionReaction:   "rocket",
+		},
+		Prompts: config.PromptsConfig{
+			Presets: map[string]string{"foreman": tmplPath},
+		},
+		Repos: []config.RepoConfig{{
+			Alias:        "demo",
+			Name:         "cc/demo",
+			LocalPath:    localRepo,
+			DefaultBase:  "main",
+			DefaultAgent: "agy",
+			BranchPrefix: "deardev",
+			AutoCreatePR: &boolTrue,
+		}},
+	}
+
+	st, err := store.Open(filepath.Join(tmpData, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pwr := power.NewGuard(power.Options{Enabled: true, GracePeriod: 5 * time.Second}, nil, nil)
+	defer pwr.Close()
+
+	orch, err := New(Options{
+		Config:  cfg,
+		Store:   st,
+		Forgejo: forgejo.NewClient(fjSrv.URL, "tok"),
+		Runners: runner.NewRegistry(runner.NewAgyRunner(runner.AgyOptions{Bin: fakeAgy, Mode: "auto"})),
+		Power:   pwr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// Cold-start baseline (empty).
+	orch.PollForgejoOnce(ctx)
+
+	// Apply `ai:foreman` label on Forgejo and poll.
+	mu.Lock()
+	hasForemanLabel = true
+	mu.Unlock()
+	orch.PollForgejoOnce(ctx)
+
+	taskID := store.MakeTaskID("cc/demo", 50)
+	// Wait until session ID is captured live while turn 1 is still sleeping.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if tk, err := st.GetTask(ctx, taskID); err == nil && tk.SessionID == "conv-fast" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Arm shutdown after this auto-pulled task while it is running.
+	sdResp, err := orch.Shutdown(ctx, ipc.ShutdownRequest{AfterTask: taskID, Source: "matrix:@cc:test"})
+	if err != nil || !sdResp.Accepted {
+		t.Fatalf("Shutdown(AfterTask) failed: resp=%+v err=%v", sdResp, err)
+	}
+	if !pwr.State().WhenIdleArmed {
+		t.Fatal("expected PowerGuard WhenIdleArmed=true after Shutdown(AfterTask)")
+	}
+
+	// Immediate AppendTask interrupts turn 1 and resumes right away (well before the 30s sleep!).
+	startAppend := time.Now()
+	appResp, err := orch.AppendTask(ctx, taskID, ipc.SupplementRequest{Content: "Also add docs"})
+	if err != nil || !appResp.OK {
+		t.Fatalf("AppendTask failed: resp=%+v err=%v", appResp, err)
+	}
+
+	waitForStatus(t, st, taskID, store.StatusReview, 10*time.Second)
+	if time.Since(startAppend) > 8*time.Second {
+		t.Fatalf("expected immediate append to interrupt 30s sleep quickly, took %v", time.Since(startAppend))
+	}
+
+	tk, _ := st.GetTask(ctx, taskID)
+	if !tk.AutoShutdown {
+		t.Fatal("expected task.AutoShutdown=true after Shutdown(AfterTask)")
+	}
+
+	prompts, _ := filepath.Glob(filepath.Join(cfg.TaskDir(taskID), "prompt-initial-*.md"))
+	if len(prompts) == 0 {
+		t.Fatal("expected initial prompt file")
+	}
+	pRaw, _ := os.ReadFile(prompts[0])
+	if !strings.Contains(string(pRaw), "FOREMAN_CUSTOM|Build widget|") {
+		t.Fatalf("expected custom foreman template from ai:foreman label, got:\n%s", string(pRaw))
+	}
+
+	callsRaw, _ := os.ReadFile(callsFile)
+	if !strings.Contains(string(callsRaw), "-r conv-fast") || !strings.Contains(string(callsRaw), "Also add docs") {
+		t.Fatalf("expected immediate resume with supplement, got calls:\n%s", string(callsRaw))
+	}
+
+	mu.Lock()
+	if removedForeman != 1 {
+		t.Fatalf("expected ai:foreman label removed once after success, got %d", removedForeman)
+	}
+	mu.Unlock()
+}

@@ -676,3 +676,82 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomPromptTemplatesAndLiveCodexInject(t *testing.T) {
+	tmp := t.TempDir()
+	tmplFile := filepath.Join(tmp, "foreman.tmpl")
+	if err := os.WriteFile(tmplFile, []byte("你是包工头，工作目录={{.WorktreePath}}，文档={{.Docs}}，目标={{.Goal}}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderInitialPrompt(tmplFile, InitialPromptInput{
+		Repo:         "cc/demo",
+		IssueNumber:  9,
+		IssueTitle:   "Refactor auth",
+		IssueBody:    "Split token logic.",
+		Branch:       "deardev/issue-9",
+		BaseBranch:   "main",
+		WorktreePath: "/tmp/wt-9",
+		DocFiles:     []string{".deardev-docs/spec.md"},
+	})
+	if err != nil {
+		t.Fatalf("RenderInitialPrompt(file): %v", err)
+	}
+	for _, want := range []string{"你是包工头", "工作目录=/tmp/wt-9", "文档=.deardev-docs/spec.md", "Refactor auth", "Split token logic."} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered template missing %q:\n%s", want, rendered)
+		}
+	}
+
+	if err := ValidateTemplate(tmplFile); err != nil {
+		t.Fatalf("ValidateTemplate(valid): %v", err)
+	}
+	if err := ValidateTemplate("broken {{.Unclosed"); err == nil {
+		t.Fatal("expected error for invalid template syntax")
+	}
+
+	// Test CodexRunner.Inject (`codex queue`).
+	queueArgsFile := filepath.Join(tmp, "queue-args.txt")
+	fakeCodex := writeFakeScript(t, tmp, "codex", fmt.Sprintf("printf '%%s\\n' \"$@\" > %q\n", queueArgsFile))
+	cr := NewCodexRunner(CodexOptions{Bin: fakeCodex})
+	if err := cr.Inject(context.Background(), "th-555", tmp, "stop touching db"); err != nil {
+		t.Fatalf("Codex Inject failed: %v", err)
+	}
+	raw, _ := os.ReadFile(queueArgsFile)
+	got := strings.Join(strings.Split(strings.TrimSpace(string(raw)), "\n"), " ")
+	if got != fmt.Sprintf("queue --thread th-555 --message stop touching db -C %s", tmp) {
+		t.Fatalf("unexpected codex queue args: %q", got)
+	}
+
+	// Test live OnSessionID callback fires while process is still running.
+	liveBin := writeFakeScript(t, tmp, "agy-live", `
+echo '{"conversation_id":"live-sid-99"}'
+sleep 5
+`)
+	ar := NewAgyRunner(AgyOptions{Bin: liveBin})
+	gotCh := make(chan string, 1)
+	proc, err := ar.Start(context.Background(), RunRequest{
+		WorktreePath: tmp,
+		Prompt:       "hi",
+		OnSessionID: func(sid string) {
+			gotCh <- sid
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sid := <-gotCh:
+		if sid != "live-sid-99" {
+			t.Fatalf("OnSessionID = %q, want live-sid-99", sid)
+		}
+	case <-time.After(3 * time.Second):
+		_ = proc.Stop(time.Second)
+		t.Fatal("timed out waiting for live OnSessionID")
+	}
+	if proc.SessionID() != "live-sid-99" {
+		t.Fatalf("proc.SessionID() = %q, want live-sid-99", proc.SessionID())
+	}
+	_ = proc.Stop(time.Second)
+	_, _ = proc.Wait()
+}

@@ -33,9 +33,11 @@ type Command struct {
 	Target           string
 	Agent            string
 	Model            string
+	Template         string
 	AllComments      bool
 	AutoShutdown     bool
 	Fresh            bool
+	AfterTurn        bool
 	Lines            int
 	Note             string
 	ShutdownNow      bool
@@ -70,7 +72,7 @@ func ParseCommand(text string) (Command, bool) {
 	case "rework":
 		return parseRework(trimmed, rest), true
 	case "append":
-		return parseTargetAndNote(trimmed, CmdAppend, name, rest), true
+		return parseAppend(trimmed, rest), true
 	case "steer":
 		return parseTargetAndNote(trimmed, CmdSteer, name, rest), true
 	case "stop":
@@ -134,6 +136,20 @@ func parseRun(raw, rest string) Command {
 			if errMsg := setModel(&cmd, val); errMsg != "" {
 				return unknownCmd(raw, errMsg)
 			}
+		case isFlag(tok, "--template") || isFlag(tok, "-t"):
+			flagName := "--template"
+			if isFlag(tok, "-t") {
+				flagName = "-t"
+			}
+			val, next, errMsg := takeFlagValue(args, i, flagName)
+			if errMsg != "" {
+				return unknownCmd(raw, errMsg)
+			}
+			i = next
+			if cmd.Template != "" {
+				return unknownCmd(raw, "template specified more than once")
+			}
+			cmd.Template = val
 		case strings.HasPrefix(tok, "-"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !run", tok))
 		case cmd.Target == "":
@@ -223,6 +239,32 @@ func parseRework(raw, rest string) Command {
 	return cmd
 }
 
+func parseAppend(raw, rest string) Command {
+	cmd := Command{Kind: CmdAppend, Raw: raw}
+	cur := strings.TrimSpace(rest)
+	for cur != "" {
+		tok, tail := cutWord(cur)
+		switch {
+		case tok == "--after-turn" || tok == "--defer":
+			cmd.AfterTurn = true
+			cur = tail
+		case cmd.Target == "":
+			if strings.HasPrefix(tok, "-") {
+				return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !append", tok))
+			}
+			cmd.Target = tok
+			cur = tail
+		default:
+			cmd.Note = strings.TrimSpace(cur)
+			return cmd
+		}
+	}
+	if cmd.Target == "" || cmd.Note == "" {
+		return unknownCmd(raw, "usage: !append <task-id> [--after-turn] <note>")
+	}
+	return cmd
+}
+
 func parseTargetAndNote(raw string, kind CommandKind, name, rest string) Command {
 	target, tail := cutWord(rest)
 	note := strings.TrimSpace(tail)
@@ -234,27 +276,44 @@ func parseTargetAndNote(raw string, kind CommandKind, name, rest string) Command
 
 func parseShutdown(raw, rest string) Command {
 	cmd := Command{Kind: CmdShutdown, Raw: raw}
-	for _, tok := range strings.Fields(rest) {
+	args := strings.Fields(rest)
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
 		switch strings.ToLower(tok) {
 		case "now":
-			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "" {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
 			cmd.ShutdownNow = true
 		case "when-idle", "--when-idle", "idle":
-			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "" {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
 			cmd.ShutdownWhenIdle = true
 		case "cancel":
-			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "" {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
 			cmd.ShutdownCancel = true
+		case "after", "--after":
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.Target != "" {
+				return unknownCmd(raw, "conflicting arguments for !shutdown")
+			}
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return unknownCmd(raw, "usage: !shutdown after <task-id>")
+			}
+			i++
+			cmd.Target = args[i]
 		case "--force":
 			cmd.ShutdownForce = true
 		default:
-			return unknownCmd(raw, fmt.Sprintf("unknown argument %q for !shutdown", tok))
+			if strings.HasPrefix(tok, "-") {
+				return unknownCmd(raw, fmt.Sprintf("unknown flag %q for !shutdown", tok))
+			}
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "" {
+				return unknownCmd(raw, fmt.Sprintf("unknown argument %q for !shutdown", tok))
+			}
+			cmd.Target = tok
 		}
 	}
 	return cmd
@@ -332,16 +391,16 @@ func isValidAgent(agent string) bool {
 // HelpText returns plain-text and HTML help summaries for all ops commands.
 func HelpText() (plain string, htmlBody string) {
 	items := []struct{ usage, desc string }{
-		{"!run <target> [agy|codex|opencode] [model] [--all-comments] [--auto-shutdown]", "Dispatch a Forgejo issue or comment URL"},
+		{"!run <target> [agy|codex|opencode] [model] [-t <template>] [--all-comments] [--auto-shutdown]", "Dispatch a Forgejo issue or comment URL"},
 		{"!status", "Show active/recent tasks, activity check, and power state"},
 		{"!task <id>", "Show details for a task"},
 		{"!logs <id> [lines]", "Show trailing log lines (default 20)"},
 		{"!rework <id> [--fresh] [agy|codex|opencode] [--model <m>] [note]", "Rework in existing worktree (use --fresh for a new session)"},
-		{"!append <id> <note>", "Queue a follow-up turn after the current turn finishes"},
+		{"!append <id> [--after-turn] <note>", "Inject a follow-up immediately (or queue with --after-turn)"},
 		{"!steer <id> <note>", "Interrupt the current turn and resume with new guidance"},
 		{"!stop <id>", "Stop a running task (preserves worktree and session)"},
 		{"!cleanup <id>", "Remove the local git worktree"},
-		{"!shutdown [when-idle|now|cancel] [--force]", "Check activity and power off (or arm when-idle)"},
+		{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check activity and power off, or arm shutdown after a task / when idle"},
 		{"!help", "Show this help message"},
 	}
 

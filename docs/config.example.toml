@@ -1,5 +1,6 @@
 # deardev configuration example
 # Default path: ~/.config/deardev/config.toml
+# Full usage guide: docs/usage.md
 
 data_dir = "~/.local/share/deardev"
 # socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock
@@ -13,7 +14,8 @@ token_env = "FORGEJO_TOKEN"
 # token_file = "/run/secrets/forgejo-token"
 poll_interval = "20s"
 allowed_authors = ["your-username"]
-# Single optional label to trigger dispatch from Forgejo; removed automatically after completion.
+# Single optional trigger label in Forgejo (set to "" to disable label polling).
+# Pre-existing labeled issues are skipped on initial sync; labels are removed only after success.
 trigger_label = "ai"
 remove_trigger_label = true
 # Native Forgejo reaction on a comment marks it as the approved solution/plan.
@@ -21,10 +23,27 @@ solution_reaction = "rocket"
 # Optional Markdown headings in the Issue body to strip before dispatching (empty by default).
 # ignore_sections = ["Memo", "备忘", "备忘录"]
 
+# Optional: map dedicated Forgejo trigger labels directly to prompt template presets.
+# [forgejo.label_templates]
+# "ai:foreman" = "foreman"
+# "ai:quick" = "quick"
+
 [docs]
 rclone_bin = "rclone"
 gdrive_remote = "gdrive"
 export_format = "md,xlsx,pptx,svg"
+
+[prompts]
+# Optional custom Go text/template prompt templates (preset name, file path, or inline string).
+# Template files are read fresh on every dispatch (no daemon restart needed after editing).
+# initial = "foreman"
+# rework = "~/.config/deardev/prompts/rework.tmpl"
+# supplement = "~/.config/deardev/prompts/supplement.tmpl"
+
+# Named prompt template presets selectable via `-t <name>`, repo `prompt_template`, or `label_templates`.
+# [prompts.presets]
+# foreman = "~/.config/deardev/prompts/foreman.tmpl"
+# quick = "Fix {{.IssueTitle}} on branch {{.Branch}}.\n\n{{.Goal}}"
 
 [matrix]
 enabled = true
@@ -76,6 +95,7 @@ local_path = "/home/cc/workspace/deardev"
 default_base = "main"
 default_agent = "agy"
 branch_prefix = "deardev"
+# prompt_template = "foreman"
 # bootstrap_cmd = ""
 auto_shutdown = false
 auto_create_pr = true

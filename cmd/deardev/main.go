@@ -24,6 +24,7 @@ import (
 	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
 	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
 	"forge.lomia.uk/CarbonC/deardev/internal/power"
+	"forge.lomia.uk/CarbonC/deardev/internal/runner"
 	"forge.lomia.uk/CarbonC/deardev/internal/store"
 )
 
@@ -269,7 +270,7 @@ func followFile(path string) error {
 }
 
 func newRunCmd() *cobra.Command {
-	var agent, model string
+	var agent, model, tmpl string
 	var allComments, autoShutdown bool
 	cmd := &cobra.Command{
 		Use:   "run <repo#issue | forgejo-issue-or-comment-url>",
@@ -293,6 +294,7 @@ func newRunCmd() *cobra.Command {
 				CommentID:    parsed.CommentID,
 				Agent:        agent,
 				Model:        model,
+				Template:     tmpl,
 				AllComments:  allComments,
 				AutoShutdown: autoShutdown,
 			})
@@ -305,6 +307,7 @@ func newRunCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner (agy|codex|opencode)")
 	cmd.Flags().StringVar(&model, "model", "", "override model name")
+	cmd.Flags().StringVarP(&tmpl, "template", "t", "", "prompt template preset name, file path, or inline template")
 	cmd.Flags().BoolVar(&allComments, "all-comments", false, "include the full issue comment thread")
 	cmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "allow agent-initiated shutdown for this task")
 	return cmd
@@ -346,18 +349,22 @@ func newReworkCmd() *cobra.Command {
 }
 
 func newAppendCmd() *cobra.Command {
-	return &cobra.Command{
+	var afterTurn bool
+	cmd := &cobra.Command{
 		Use:   "append <task-id> <message...>",
-		Short: "Queue a gentle follow-up instruction for a task",
+		Short: "Inject a follow-up instruction immediately (or queue with --after-turn)",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			resp, err := newIPCClient(cfg).AppendTask(ctx, args[0], strings.Join(args[1:], " "))
+			resp, err := newIPCClient(cfg).AppendTask(ctx, args[0], ipc.SupplementRequest{
+				Content:   strings.Join(args[1:], " "),
+				AfterTurn: afterTurn,
+			})
 			if err != nil {
 				return err
 			}
@@ -365,6 +372,8 @@ func newAppendCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&afterTurn, "after-turn", false, "wait for the current turn to finish before feeding the supplement")
+	return cmd
 }
 
 func newSteerCmd() *cobra.Command {
@@ -621,10 +630,10 @@ func editIssueInEditor(initialTitle string) (string, string, error) {
 
 func newShutdownCmd() *cobra.Command {
 	var whenIdle, cancelFlag, dryRun, force bool
-	var fromTask string
+	var fromTask, afterTask string
 	cmd := &cobra.Command{
 		Use:   "shutdown",
-		Short: "Check machine activity and safely power off (or arm shutdown-when-idle)",
+		Short: "Check machine activity and safely power off (or arm shutdown-when-idle / after a task)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
 			if err != nil {
@@ -636,6 +645,7 @@ func newShutdownCmd() *cobra.Command {
 				DryRun:    dryRun,
 				Force:     force,
 				FromTask:  fromTask,
+				AfterTask: afterTask,
 				CallerPID: os.Getpid(),
 				Source:    "cli",
 			}
@@ -661,7 +671,7 @@ func newShutdownCmd() *cobra.Command {
 
 			// Only fall back to standalone mode when no daemon is listening on the socket.
 			// Never bypass a running daemon on HTTP errors or timeouts.
-			if !ipc.IsDaemonUnavailable(err) || whenIdle || cancelFlag || fromTask != "" {
+			if !ipc.IsDaemonUnavailable(err) || whenIdle || cancelFlag || fromTask != "" || afterTask != "" {
 				return fmt.Errorf("cannot reach deardev daemon at %s: %w", cfg.SocketPath, err)
 			}
 
@@ -738,6 +748,7 @@ func newShutdownCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "check activity without shutting down")
 	cmd.Flags().BoolVar(&force, "force", false, "bypass activity checks")
 	cmd.Flags().StringVar(&fromTask, "from-task", "", "task ID when invoked by an AI agent")
+	cmd.Flags().StringVar(&afterTask, "after", "", "arm safe shutdown after the given task finishes and machine is idle")
 	return cmd
 }
 
@@ -801,6 +812,37 @@ func newDoctorCmd() *cobra.Command {
 					} else {
 						check("rclone remote", false, fmt.Sprintf("%s not listed in `rclone listremotes`", want))
 					}
+				}
+			}
+
+			// Validate configured prompt templates.
+			checkTemplate := func(label, spec string) {
+				if strings.TrimSpace(spec) == "" {
+					return
+				}
+				resolved, err := cfg.ResolvePromptTemplate("", spec, "")
+				if err != nil {
+					check(label, false, err.Error())
+					return
+				}
+				if err := runner.ValidateTemplate(resolved); err != nil {
+					check(label, false, err.Error())
+				} else {
+					check(label, true, "valid template")
+				}
+			}
+			checkTemplate("prompt:initial", cfg.Prompts.Initial)
+			checkTemplate("prompt:rework", cfg.Prompts.Rework)
+			checkTemplate("prompt:supplement", cfg.Prompts.Supplement)
+			for name, spec := range cfg.Prompts.Presets {
+				checkTemplate("preset:"+name, spec)
+			}
+			for lbl, spec := range cfg.Forgejo.LabelTemplates {
+				checkTemplate("label:"+lbl, spec)
+			}
+			for _, r := range cfg.Repos {
+				if r.PromptTemplate != "" {
+					checkTemplate("repo:"+r.Name, r.PromptTemplate)
 				}
 			}
 

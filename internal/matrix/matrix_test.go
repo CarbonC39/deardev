@@ -257,6 +257,42 @@ func TestParseCommand(t *testing.T) {
 			},
 		},
 		{
+			name:  "run with template flag",
+			input: "!run demo#42 -t foreman agy",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdRun || c.Target != "demo#42" || c.Template != "foreman" || c.Agent != "agy" {
+					t.Fatalf("unexpected run -t cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "append with after-turn flag",
+			input: "!append cc-demo-42 --after-turn check docs",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdAppend || c.Target != "cc-demo-42" || !c.AfterTurn || c.Note != "check docs" {
+					t.Fatalf("unexpected append --after-turn cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "shutdown after task",
+			input: "!shutdown after cc-demo-42",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdShutdown || c.Target != "cc-demo-42" || c.ShutdownNow || c.ShutdownCancel {
+					t.Fatalf("unexpected shutdown after cmd: %+v", c)
+				}
+			},
+		},
+		{
+			name:  "shutdown shorthand task id",
+			input: "!shutdown cc-demo-42",
+			check: func(t *testing.T, c Command) {
+				if c.Kind != CmdShutdown || c.Target != "cc-demo-42" {
+					t.Fatalf("unexpected shutdown shorthand cmd: %+v", c)
+				}
+			},
+		},
+		{
 			name:  "shutdown when-idle",
 			input: "!shutdown when-idle",
 			check: func(t *testing.T, c Command) {

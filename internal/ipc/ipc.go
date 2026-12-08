@@ -58,6 +58,7 @@ type RunTaskRequest struct {
 	CommentID    int64  `json:"comment_id,omitempty"`
 	Agent        string `json:"agent,omitempty"`
 	Model        string `json:"model,omitempty"`
+	Template     string `json:"template,omitempty"`
 	AllComments  bool   `json:"all_comments,omitempty"`
 	AutoShutdown bool   `json:"auto_shutdown,omitempty"`
 }
@@ -72,16 +73,18 @@ type ReworkRequest struct {
 
 // SupplementRequest supplies append or steer instructions for a task.
 type SupplementRequest struct {
-	Content string `json:"content"`
+	Content   string `json:"content"`
+	AfterTurn bool   `json:"after_turn,omitempty"`
 }
 
-// ShutdownRequest requests immediate, delayed-idle, or cancelled shutdown.
+// ShutdownRequest requests immediate, delayed-idle, after-task, or cancelled shutdown.
 type ShutdownRequest struct {
 	WhenIdle  bool   `json:"when_idle,omitempty"`
 	Cancel    bool   `json:"cancel,omitempty"`
 	DryRun    bool   `json:"dry_run,omitempty"`
 	Force     bool   `json:"force,omitempty"`
 	FromTask  string `json:"from_task,omitempty"`
+	AfterTask string `json:"after_task,omitempty"`
 	CallerPID int    `json:"caller_pid,omitempty"`
 	Source    string `json:"source,omitempty"`
 }
@@ -109,7 +112,7 @@ type Handler interface {
 	TaskLogs(ctx context.Context, taskID string, lines int) (*LogsResponse, error)
 	RunTask(ctx context.Context, req RunTaskRequest) (*ActionResponse, error)
 	ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error)
-	AppendTask(ctx context.Context, taskID string, content string) (*ActionResponse, error)
+	AppendTask(ctx context.Context, taskID string, req SupplementRequest) (*ActionResponse, error)
 	SteerTask(ctx context.Context, taskID string, content string) (*ActionResponse, error)
 	StopTask(ctx context.Context, taskID string) (*ActionResponse, error)
 	CleanupTask(ctx context.Context, taskID string) (*ActionResponse, error)
@@ -365,7 +368,7 @@ func (s *Server) handleAppendTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 		return
 	}
-	resp, err := s.handler.AppendTask(r.Context(), id, req.Content)
+	resp, err := s.handler.AppendTask(r.Context(), id, req)
 	if err != nil {
 		writeHandlerError(w, err)
 		return
@@ -541,10 +544,10 @@ func (c *Client) ReworkTask(ctx context.Context, taskID string, req ReworkReques
 	return &out, nil
 }
 
-func (c *Client) AppendTask(ctx context.Context, taskID string, content string) (*ActionResponse, error) {
+func (c *Client) AppendTask(ctx context.Context, taskID string, req SupplementRequest) (*ActionResponse, error) {
 	var out ActionResponse
 	path := fmt.Sprintf("/tasks/%s/append", url.PathEscape(taskID))
-	if err := c.doJSON(ctx, http.MethodPost, path, SupplementRequest{Content: content}, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

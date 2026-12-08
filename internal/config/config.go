@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -55,22 +56,33 @@ type Config struct {
 	Docs               DocsConfig    `toml:"docs"`
 	Matrix             MatrixConfig  `toml:"matrix"`
 	Runners            RunnersConfig `toml:"runners"`
+	Prompts            PromptsConfig `toml:"prompts"`
 	Power              PowerConfig   `toml:"power"`
 	Repos              []RepoConfig  `toml:"repos"`
 }
 
+// PromptsConfig configures custom Go text/template prompt templates.
+// Values may be a preset name from Presets, a file path (supports ~), or an inline template string.
+type PromptsConfig struct {
+	Initial    string            `toml:"initial"`
+	Rework     string            `toml:"rework"`
+	Supplement string            `toml:"supplement"`
+	Presets    map[string]string `toml:"presets"`
+}
+
 // ForgejoConfig configures Forgejo polling and issue/PR interactions.
 type ForgejoConfig struct {
-	URL                string   `toml:"url"`
-	Token              string   `toml:"token"`
-	TokenEnv           string   `toml:"token_env"`
-	TokenFile          string   `toml:"token_file"`
-	PollInterval       Duration `toml:"poll_interval"`
-	AllowedAuthors     []string `toml:"allowed_authors"`
-	TriggerLabel       string   `toml:"trigger_label"`
-	RemoveTriggerLabel *bool    `toml:"remove_trigger_label"`
-	SolutionReaction   string   `toml:"solution_reaction"`
-	IgnoreSections     []string `toml:"ignore_sections"`
+	URL                string            `toml:"url"`
+	Token              string            `toml:"token"`
+	TokenEnv           string            `toml:"token_env"`
+	TokenFile          string            `toml:"token_file"`
+	PollInterval       Duration          `toml:"poll_interval"`
+	AllowedAuthors     []string          `toml:"allowed_authors"`
+	TriggerLabel       string            `toml:"trigger_label"`
+	LabelTemplates     map[string]string `toml:"label_templates"`
+	RemoveTriggerLabel *bool             `toml:"remove_trigger_label"`
+	SolutionReaction   string            `toml:"solution_reaction"`
+	IgnoreSections     []string          `toml:"ignore_sections"`
 }
 
 // DocsConfig configures external documentation export via rclone.
@@ -144,15 +156,16 @@ type PowerConfig struct {
 
 // RepoConfig configures a managed repository.
 type RepoConfig struct {
-	Alias        string `toml:"alias"`
-	Name         string `toml:"name"`
-	LocalPath    string `toml:"local_path"`
-	DefaultBase  string `toml:"default_base"`
-	DefaultAgent string `toml:"default_agent"`
-	BranchPrefix string `toml:"branch_prefix"`
-	BootstrapCmd string `toml:"bootstrap_cmd"`
-	AutoShutdown bool   `toml:"auto_shutdown"`
-	AutoCreatePR *bool  `toml:"auto_create_pr"`
+	Alias          string `toml:"alias"`
+	Name           string `toml:"name"`
+	LocalPath      string `toml:"local_path"`
+	DefaultBase    string `toml:"default_base"`
+	DefaultAgent   string `toml:"default_agent"`
+	BranchPrefix   string `toml:"branch_prefix"`
+	BootstrapCmd   string `toml:"bootstrap_cmd"`
+	PromptTemplate string `toml:"prompt_template"`
+	AutoShutdown   bool   `toml:"auto_shutdown"`
+	AutoCreatePR   *bool  `toml:"auto_create_pr"`
 }
 
 // DefaultConfigPath returns the default configuration file path using XDG_CONFIG_HOME or ~/.config.
@@ -324,9 +337,27 @@ func (c *Config) expandPaths() {
 	c.Runners.Agy.Bin = expandBinaryPath(c.Runners.Agy.Bin)
 	c.Runners.Codex.Bin = expandBinaryPath(c.Runners.Codex.Bin)
 	c.Runners.Opencode.Bin = expandBinaryPath(c.Runners.Opencode.Bin)
+	c.Prompts.Initial = expandTemplatePath(c.Prompts.Initial)
+	c.Prompts.Rework = expandTemplatePath(c.Prompts.Rework)
+	c.Prompts.Supplement = expandTemplatePath(c.Prompts.Supplement)
+	for k, v := range c.Prompts.Presets {
+		c.Prompts.Presets[k] = expandTemplatePath(v)
+	}
+	for k, v := range c.Forgejo.LabelTemplates {
+		c.Forgejo.LabelTemplates[k] = expandTemplatePath(v)
+	}
 	for i := range c.Repos {
 		c.Repos[i].LocalPath = absExpand(c.Repos[i].LocalPath)
+		c.Repos[i].PromptTemplate = expandTemplatePath(c.Repos[i].PromptTemplate)
 	}
+}
+
+func expandTemplatePath(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "~/") {
+		return expandHome(trimmed)
+	}
+	return s
 }
 
 func absExpand(p string) string {
@@ -522,6 +553,98 @@ func (c *Config) WorktreeDir(repo string, issueNum int) string {
 // TaskDir returns <DataDir>/tasks/<taskID>.
 func (c *Config) TaskDir(taskID string) string {
 	return filepath.Join(c.DataDir, "tasks", taskID)
+}
+
+// TriggerLabels returns all configured Forgejo trigger labels (TriggerLabel plus any keys
+// in LabelTemplates), deduplicated and sorted.
+func (c *Config) TriggerLabels() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(lbl string) {
+		lbl = strings.TrimSpace(lbl)
+		if lbl == "" {
+			return
+		}
+		key := strings.ToLower(lbl)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, lbl)
+	}
+	add(c.Forgejo.TriggerLabel)
+	var extra []string
+	for k := range c.Forgejo.LabelTemplates {
+		extra = append(extra, k)
+	}
+	sort.Strings(extra)
+	for _, k := range extra {
+		add(k)
+	}
+	return out
+}
+
+// LabelTemplateFor returns the template preset/spec mapped to labelName in [forgejo.label_templates].
+func (c *Config) LabelTemplateFor(labelName string) (string, bool) {
+	for k, v := range c.Forgejo.LabelTemplates {
+		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(labelName)) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// ResolvePromptTemplate resolves a prompt template specification using precedence:
+// override > repoTemplate > globalDefault. Named presets in [prompts.presets] are expanded.
+func (c *Config) ResolvePromptTemplate(override, repoTemplate, globalDefault string) (string, error) {
+	pick := strings.TrimSpace(override)
+	explicit := pick != ""
+	if !explicit {
+		pick = strings.TrimSpace(repoTemplate)
+	}
+	if pick == "" {
+		pick = strings.TrimSpace(globalDefault)
+	}
+	if pick == "" {
+		return "", nil
+	}
+
+	if preset, ok := c.lookupPreset(pick); ok {
+		return preset, nil
+	}
+
+	if explicit && !looksLikePathOrInlineTemplate(pick) {
+		return "", fmt.Errorf("unknown prompt template preset %q", pick)
+	}
+	return pick, nil
+}
+
+func (c *Config) lookupPreset(name string) (string, bool) {
+	if len(c.Prompts.Presets) == 0 {
+		return "", false
+	}
+	if v, ok := c.Prompts.Presets[name]; ok {
+		return v, true
+	}
+	for k, v := range c.Prompts.Presets {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func looksLikePathOrInlineTemplate(s string) bool {
+	if strings.ContainsAny(s, "\r\n") || strings.Contains(s, "{{") {
+		return true
+	}
+	return strings.HasPrefix(s, "/") ||
+		strings.HasPrefix(s, "~/") ||
+		strings.HasPrefix(s, "./") ||
+		strings.HasPrefix(s, "../") ||
+		strings.HasSuffix(s, ".tmpl") ||
+		strings.HasSuffix(s, ".md") ||
+		strings.HasSuffix(s, ".txt")
 }
 
 // EffectiveAgent returns the repository's default agent, falling back to globalDefault or "agy".
