@@ -54,11 +54,11 @@ func (r *AgyRunner) Start(ctx context.Context, req RunRequest) (*RunningProcess,
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, fmt.Errorf("agy start: prompt is required")
 	}
-	args, err := r.buildArgs("", req)
+	args, spill, err := r.buildArgs("", req)
 	if err != nil {
 		return nil, err
 	}
-	return r.exec(ctx, args, req)
+	return r.exec(ctx, args, req, spill)
 }
 
 // Resume continues an existing agy conversation by session ID.
@@ -71,14 +71,14 @@ func (r *AgyRunner) Resume(ctx context.Context, sessionID string, req RunRequest
 		return nil, fmt.Errorf("agy resume: prompt is required")
 	}
 	req.SessionID = sid
-	args, err := r.buildArgs(sid, req)
+	args, spill, err := r.buildArgs(sid, req)
 	if err != nil {
 		return nil, err
 	}
-	return r.exec(ctx, args, req)
+	return r.exec(ctx, args, req, spill)
 }
 
-func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) ([]string, error) {
+func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) ([]string, string, error) {
 	args := []string{
 		"--output-format", "stream-json",
 		"--mode", r.opts.Mode,
@@ -101,43 +101,59 @@ func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) ([]string, error
 	}
 
 	promptArg := req.Prompt
+	var spill string
 	if len(promptArg) > maxArgvPromptBytes {
 		// Avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG by spilling oversized prompts to disk.
 		spillDir := filepath.Dir(req.LogPath)
 		if spillDir == "." || spillDir == "" {
 			spillDir = os.TempDir()
 		}
-		if err := os.MkdirAll(spillDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create spill dir for oversized prompt: %w", err)
+		if err := os.MkdirAll(spillDir, 0o700); err != nil {
+			return nil, "", fmt.Errorf("create spill dir for oversized prompt: %w", err)
 		}
 		spillFile, err := os.CreateTemp(spillDir, "agy-prompt-*.md")
 		if err != nil {
-			return nil, fmt.Errorf("create oversized prompt file: %w", err)
+			return nil, "", fmt.Errorf("create oversized prompt file: %w", err)
 		}
 		if _, err := spillFile.WriteString(promptArg); err != nil {
 			_ = spillFile.Close()
-			return nil, fmt.Errorf("write oversized prompt file: %w", err)
+			_ = os.Remove(spillFile.Name())
+			return nil, "", fmt.Errorf("write oversized prompt file: %w", err)
 		}
-		_ = spillFile.Close()
+		spill = spillFile.Name()
+		if err := spillFile.Close(); err != nil {
+			_ = os.Remove(spill)
+			return nil, "", fmt.Errorf("close oversized prompt file: %w", err)
+		}
 		promptArg = fmt.Sprintf("Read and follow the full task instructions in `%s`.", spillFile.Name())
 	}
 
 	// -p is a string flag in agy (-p=<prompt>); attaching with '=' avoids
 	// eating adjacent flags and handles prompts starting with '-'.
 	args = append(args, "-p="+promptArg)
-	return args, nil
+	return args, spill, nil
 }
 
-func (r *AgyRunner) exec(ctx context.Context, args []string, req RunRequest) (*RunningProcess, error) {
+func (r *AgyRunner) exec(ctx context.Context, args []string, req RunRequest, spill string) (*RunningProcess, error) {
 	if req.LastMessagePath != "" {
 		_ = os.Remove(req.LastMessagePath)
 	}
 	parser := newJSONStreamParser()
+	cleanup := func() {
+		if spill != "" {
+			_ = os.Remove(spill)
+		}
+	}
 	finalizer := func(res *RunResult) error {
+		defer cleanup()
 		if req.LastMessagePath != "" && res.LastMessage != "" {
 			return writeLastMessageFile(req.LastMessagePath, res.LastMessage)
 		}
 		return nil
 	}
-	return startProcess(ctx, r.opts.Bin, args, req, "", false, parser, finalizer)
+	proc, err := startProcess(ctx, r.opts.Bin, args, req, "", false, parser, finalizer)
+	if err != nil {
+		cleanup()
+	}
+	return proc, err
 }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // CodexOptions configures the codex CLI adapter.
@@ -96,6 +98,7 @@ func (r *CodexRunner) Inject(ctx context.Context, sessionID, worktreePath, messa
 	if worktreePath != "" {
 		cmd.Dir = worktreePath
 	}
+	cmd.Env = childenv.Filter(ctx, cmd.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

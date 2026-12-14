@@ -345,3 +345,35 @@ func TestHelpTextAndFormatters(t *testing.T) {
 func fmtInt64(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
+
+func TestParseConfigCommand(t *testing.T) {
+	for _, tc := range []struct {
+		input, action, target, value string
+	}{
+		{"!config", "show", "", ""},
+		{"!config SHOW", "show", "", ""},
+		{"!config get default_agent", "get", "default_agent", ""},
+		{"!config set prompts.presets.deep Review  the patch\nOnce more", "set", "prompts.presets.deep", "Review  the patch\nOnce more"},
+		{`!config set "forgejo.label_templates.needs review" deep`, "set", "forgejo.label_templates.needs review", "deep"},
+		{`!config set power.watch_processes ""`, "set", "power.watch_processes", ""},
+		{"!config unset prompts.initial", "unset", "prompts.initial", ""},
+		{"!config reload", "reload", "", ""},
+	} {
+		got, ok := ParseCommand(tc.input)
+		if !ok || got.Kind != CmdConfig || got.ConfigAction != tc.action || got.Target != tc.target || got.Note != tc.value {
+			t.Errorf("ParseCommand(%q) = %+v, %v", tc.input, got, ok)
+		}
+	}
+	for _, input := range []string{"!config get", "!config reload extra", "!config set key", "!config unset key extra", "!config bogus"} {
+		if got, ok := ParseCommand(input); !ok || got.Kind != CmdUnknown {
+			t.Errorf("expected usage error for %q, got %+v", input, got)
+		}
+	}
+}
+
+func TestEmptyAllowedUsersDenyCommands(t *testing.T) {
+	c := NewClient("https://matrix.example", "token", "!ops:example", []string{" ", "\t"})
+	if c.isAllowedSender("@user:example") {
+		t.Fatal("blank allowlist accepted a sender")
+	}
+}

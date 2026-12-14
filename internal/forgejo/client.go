@@ -117,8 +117,11 @@ type Reaction struct {
 
 // PRBranch identifies a pull request head or base branch.
 type PRBranch struct {
-	Ref string `json:"ref"`
-	SHA string `json:"sha"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo *struct {
+		FullName string `json:"full_name"`
+	} `json:"repo"`
 }
 
 // PullRequest represents a Forgejo pull request.
@@ -203,8 +206,40 @@ func NewClient(baseURL, token string) *Client {
 		},
 		downloadClient: &http.Client{
 			Transport: dlTransport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				previous := via[len(via)-1]
+				if previous.URL.Scheme == "https" && req.URL.Scheme == "http" {
+					return errors.New("refusing HTTPS attachment redirect to HTTP")
+				}
+				if !sameOrigin(parsed, req.URL) || previous.Header.Get("Authorization") == "" {
+					req.Header.Del("Authorization")
+				}
+				return nil
+			},
 		},
 	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Hostname() == "" || !strings.EqualFold(a.Hostname(), b.Hostname()) || a.Scheme != b.Scheme {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+				return strconv.FormatUint(n, 10)
+			}
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return (a.Scheme == "http" || a.Scheme == "https") && port(a) == port(b)
 }
 
 // Ping verifies connectivity and authentication via GET /api/v1/user, returning the username.
@@ -414,6 +449,8 @@ func (c *Client) ListCommentReactions(ctx context.Context, owner, repo string, c
 // DownloadAttachment downloads downloadURL to destPath, attaching the Forgejo token
 // if the target host matches the configured Forgejo instance. Returns bytes written.
 func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	parsed, err := url.Parse(strings.TrimSpace(downloadURL))
 	if err != nil {
 		return 0, fmt.Errorf("parse attachment url %q: %w", downloadURL, err)
@@ -435,11 +472,14 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 		return 0, fmt.Errorf("download attachment %q: unsupported scheme %q", downloadURL, parsed.Scheme)
 	}
 
+	if c.baseParsed != nil && c.baseParsed.Scheme == "https" && parsed.Scheme == "http" {
+		return 0, errors.New("refusing HTTP attachment for HTTPS Forgejo origin")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return 0, fmt.Errorf("create download request %q: %w", parsed.String(), err)
 	}
-	if c.token != "" && c.baseParsed != nil && strings.EqualFold(parsed.Host, c.baseParsed.Host) {
+	if c.token != "" && sameOrigin(parsed, c.baseParsed) {
 		req.Header.Set("Authorization", "token "+c.token)
 	}
 
@@ -464,7 +504,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, downloadURL, destPath s
 	}
 
 	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, fmt.Errorf("create destination directory %q: %w", dir, err)
 	}
 
@@ -514,6 +554,9 @@ func (c *Client) FindOpenPRByHeadBranch(ctx context.Context, owner, repo, headBr
 		}
 		for i := range prs {
 			if prs[i].Head.Ref != headBranch {
+				continue
+			}
+			if headRepo := prs[i].Head.Repo; headRepo != nil && headRepo.FullName != "" && !strings.EqualFold(headRepo.FullName, owner+"/"+repo) {
 				continue
 			}
 			if baseBranch != "" && prs[i].Base.Ref != "" && prs[i].Base.Ref != baseBranch {

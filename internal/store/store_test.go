@@ -59,12 +59,12 @@ func TestOpenWALAndIdempotentMigrations(t *testing.T) {
 }
 
 func TestMakeTaskID(t *testing.T) {
-	if got := MakeTaskID("CarbonC/deardev", 42); got != "CarbonC-deardev-42" {
-		t.Fatalf("MakeTaskID = %q, want CarbonC-deardev-42", got)
+	if got := MakeTaskID("CarbonC/deardev", 42); got != "carbonc-deardev-6146c1e41e78e07a-42" {
+		t.Fatalf("MakeTaskID = %q, want carbonc-deardev-6146c1e41e78e07a-42", got)
 	}
 	st := openTestStore(t)
-	if got := st.MakeTaskID("Other/deardev", 7); got != "Other-deardev-7" {
-		t.Fatalf("Store.MakeTaskID = %q, want Other-deardev-7", got)
+	if got := st.MakeTaskID("Other/deardev", 7); got != "other-deardev-0fbf4f72dc2f555e-7" {
+		t.Fatalf("Store.MakeTaskID = %q, want other-deardev-0fbf4f72dc2f555e-7", got)
 	}
 }
 
@@ -98,8 +98,8 @@ func TestTasksCRUDAndListing(t *testing.T) {
 	if err := st.UpsertTask(ctx, t1); err != nil {
 		t.Fatalf("UpsertTask t1: %v", err)
 	}
-	if t1.ID != "CarbonC-deardev-1" {
-		t.Fatalf("assigned ID = %q, want CarbonC-deardev-1", t1.ID)
+	if t1.ID != MakeTaskID(t1.Repo, t1.IssueNumber) {
+		t.Fatalf("assigned ID = %q, want %q", t1.ID, MakeTaskID(t1.Repo, t1.IssueNumber))
 	}
 
 	got, err := st.GetTask(ctx, t1.ID)
@@ -407,5 +407,137 @@ func TestShortIDAssignmentPreservationAndMigration(t *testing.T) {
 	}
 	if t3.ShortID != 3 {
 		t.Fatalf("new task after migration got ShortID=%d, want 3", t3.ShortID)
+	}
+}
+
+func TestOverrideCRUD(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, val := range []string{"agy", "codex"} {
+		if err := st.SetConfigOverride(ctx, "default_agent", val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys, err := st.GetConfigOverrides(ctx)
+	if err != nil || len(keys) != 1 || keys["default_agent"] != "codex" {
+		t.Fatalf("config overrides = %v, %v", keys, err)
+	}
+	r := RepoOverride{NameKey: "a/b", Name: "A/B", Payload: `{"Alias":"b"}`}
+	if err := st.UpsertRepoOverride(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListRepoOverrides(ctx)
+	if err != nil || len(rows) != 1 || rows[0].Name != r.Name || rows[0].Payload != r.Payload || rows[0].Deleted || rows[0].UpdatedAt.IsZero() {
+		t.Fatalf("repo overrides = %+v, %v", rows, err)
+	}
+	r.Deleted = true
+	r.Payload = ""
+	if err := st.UpsertRepoOverride(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.ListRepoOverrides(ctx)
+	if err != nil || len(rows) != 1 || !rows[0].Deleted || rows[0].Payload != "{}" {
+		t.Fatalf("repo tombstones = %+v, %v", rows, err)
+	}
+	for _, want := range []bool{true, false} {
+		if deleted, err := st.DeleteConfigOverride(ctx, "default_agent"); err != nil || deleted != want {
+			t.Fatalf("config delete = %v, %v, want %v", deleted, err, want)
+		}
+		if deleted, err := st.DeleteRepoOverride(ctx, r.NameKey); err != nil || deleted != want {
+			t.Fatalf("repo delete = %v, %v, want %v", deleted, err, want)
+		}
+	}
+}
+
+func TestTaskIDCollisions(t *testing.T) {
+	for _, pair := range [][2]string{{"a-b/c", "a/b-c"}, {"a_b/c", "a/b_c"}} {
+		if MakeTaskID(pair[0], 1) == MakeTaskID(pair[1], 1) {
+			t.Fatalf("task ID collision for %v", pair)
+		}
+	}
+	if MakeTaskID("OWNER/Repo", 1) != MakeTaskID("owner/repo", 1) {
+		t.Fatal("task ID changed with repo name casing")
+	}
+}
+
+func TestSupplementClaimLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	id, err := st.EnqueueSupplement(ctx, "task", "steer", "deliver me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func(want int) {
+		t.Helper()
+		items, err := st.ClaimPendingSupplements(ctx, "task")
+		if err != nil || len(items) != want || (want == 1 && items[0].ID != id) {
+			t.Fatalf("claim = %v, %v, want %d items", items, err, want)
+		}
+	}
+	claim(1)
+	claim(0)
+	if err := st.ReleaseSupplements(ctx, []int64{id}); err != nil {
+		t.Fatal(err)
+	}
+	claim(1)
+	if err := st.RecoverClaimedSupplements(ctx); err != nil {
+		t.Fatal(err)
+	}
+	claim(1)
+	if err := st.AckSupplements(ctx, []int64{id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecoverClaimedSupplements(ctx); err != nil {
+		t.Fatal(err)
+	}
+	claim(0)
+}
+
+func TestMigrateLabelKeysOnce(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.SetKV(ctx, "legacy-init", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKV(ctx, "legacy-seen", "12,14"); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"original", "changed"} {
+		if err := st.MigrateLabelKeys(ctx, "marker", "legacy-init", "legacy-seen", label+":init", label+":seen"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen, ok, err := st.GetKV(ctx, "original:seen")
+	if err != nil || !ok || seen != "12,14" {
+		t.Fatalf("migrated history = %q, %t, %v", seen, ok, err)
+	}
+	if _, ok, err := st.GetKV(ctx, "changed:init"); err != nil || ok {
+		t.Fatalf("new label inherited history: %t, %v", ok, err)
+	}
+}
+
+func TestListReviewTasksByRepoIncludesOlderTasks(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	for i := range 120 {
+		repo := "other/repo"
+		if i == 0 || i == 119 {
+			repo = "OWNER/Repo"
+		}
+		task := &Task{Repo: repo, IssueNumber: i + 1, Status: StatusReview, PRNumber: i + 1}
+		if err := st.UpsertTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpsertTask(ctx, &Task{Repo: "owner/repo", IssueNumber: 121, Status: StatusFailed, PRNumber: 121}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListReviewTasksByRepo(ctx, "owner/repo")
+	if err != nil || len(got) != 2 || got[0].IssueNumber != 120 || got[1].IssueNumber != 1 {
+		t.Fatalf("review tasks = %v, %v", got, err)
 	}
 }

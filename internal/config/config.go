@@ -1,14 +1,17 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -48,6 +51,7 @@ func (d Duration) String() string {
 
 // Config is the top-level configuration for deardev.
 type Config struct {
+	defined            map[string]bool
 	DataDir            string        `toml:"data_dir"`
 	SocketPath         string        `toml:"socket_path"`
 	MaxConcurrentTasks int           `toml:"max_concurrent_tasks"`
@@ -178,10 +182,19 @@ func DefaultConfigPath() string {
 
 // Load reads, parses, applies defaults, expands paths, and validates a TOML configuration file.
 func Load(path string) (*Config, error) {
-	if strings.TrimSpace(path) == "" {
-		path = DefaultConfigPath()
+	cfg, err := LoadBase(path)
+	if err != nil {
+		return nil, err
 	}
-	path = expandHome(path)
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadBase loads TOML and defaults before validation of the merged configuration.
+func LoadBase(path string) (*Config, error) {
+	path = ResolveConfigPath(path)
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -205,11 +218,19 @@ func Load(path string) (*Config, error) {
 	cfg.applyDefaults(&md)
 	cfg.expandPaths()
 
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	cfg.defined = make(map[string]bool)
+	for _, key := range md.Keys() {
+		cfg.defined[strings.Join(key, ".")] = true
 	}
-
 	return cfg, nil
+}
+
+// ResolveConfigPath expands the selected config path.
+func ResolveConfigPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultConfigPath()
+	}
+	return absExpand(path)
 }
 
 func (c *Config) applyDefaults(md *toml.MetaData) {
@@ -314,7 +335,10 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 		c.Power.NotifyDesktop = boolPtr(true)
 	}
 
-	// Repo defaults.
+	c.applyRepoDefaults()
+}
+
+func (c *Config) applyRepoDefaults() {
 	for i := range c.Repos {
 		if strings.TrimSpace(c.Repos[i].DefaultBase) == "" {
 			c.Repos[i].DefaultBase = "main"
@@ -396,6 +420,7 @@ func (c *Config) validate() error {
 		}
 	}
 	if c.Matrix.Enabled {
+
 		if c.Matrix.HomeserverURL == "" {
 			return errors.New("matrix.homeserver_url is required when matrix.enabled is true")
 		}
@@ -409,6 +434,9 @@ func (c *Config) validate() error {
 			strings.TrimSpace(c.Matrix.AccessTokenEnv) == "" &&
 			strings.TrimSpace(c.Matrix.AccessTokenFile) == "" {
 			return errors.New("matrix access token (access_token, access_token_env, or access_token_file) is required when matrix.enabled is true")
+		}
+		if !slices.ContainsFunc(c.Matrix.AllowedUsers, func(user string) bool { return strings.TrimSpace(user) != "" }) {
+			return errors.New("matrix.allowed_users requires at least one user when matrix.enabled is true")
 		}
 	} else if c.Matrix.HomeserverURL != "" {
 		if err := validateHTTPURL(c.Matrix.HomeserverURL); err != nil {
@@ -428,8 +456,7 @@ func (c *Config) validate() error {
 		if name == "" {
 			return fmt.Errorf("repos[%d].name is required", i)
 		}
-		parts := strings.Split(name, "/")
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		if _, _, ok := repoSegments(r.Name); !ok {
 			return fmt.Errorf("repos[%d].name %q must be in owner/repo format", i, r.Name)
 		}
 		lowerName := strings.ToLower(name)
@@ -544,10 +571,22 @@ func (c *Config) ResolveRepo(query string) (*RepoConfig, bool) {
 	return nil, false
 }
 
-// WorktreeDir returns <DataDir>/worktrees/<owner>_<repo>/issue-<num>.
+func repoSegments(name string) (owner, repo string, ok bool) {
+	owner, repo, ok = strings.Cut(name, "/")
+	valid := func(segment string) bool {
+		return segment != "" && segment != "." && segment != ".." && !strings.ContainsAny(segment, "/\\") &&
+			strings.IndexFunc(segment, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+	}
+	return owner, repo, ok && valid(owner) && valid(repo)
+}
+
+// WorktreeDir returns <DataDir>/worktrees/<owner>/<repo>/issue-<num>.
 func (c *Config) WorktreeDir(repo string, issueNum int) string {
-	safeRepo := strings.ReplaceAll(strings.TrimSpace(repo), "/", "_")
-	return filepath.Join(c.DataDir, "worktrees", safeRepo, fmt.Sprintf("issue-%d", issueNum))
+	owner, name, ok := repoSegments(repo)
+	if !ok {
+		return filepath.Join(c.DataDir, "invalid-repos", fmt.Sprintf("%x", sha256.Sum256([]byte(repo))), fmt.Sprintf("issue-%d", issueNum))
+	}
+	return filepath.Join(c.DataDir, "worktrees", owner, name, fmt.Sprintf("issue-%d", issueNum))
 }
 
 // TaskDir returns <DataDir>/tasks/<taskID>.
@@ -610,26 +649,41 @@ func (c *Config) ResolvePromptTemplate(override, repoTemplate, globalDefault str
 		return "", nil
 	}
 
-	if preset, ok := c.lookupPreset(pick); ok {
-		return preset, nil
+	seen := make(map[string]bool)
+	for {
+		preset, ok := c.lookupPreset(strings.TrimSpace(pick))
+		if !ok {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(pick))
+		if seen[key] {
+			return "", fmt.Errorf("cyclic prompt preset reference %q", pick)
+		}
+		seen[key] = true
+		pick = preset
 	}
-
-	if !looksLikePathOrInlineTemplate(pick) {
+	if len(seen) == 0 && !looksLikePathOrInlineTemplate(pick) {
 		return "", fmt.Errorf("unknown prompt template preset %q", pick)
 	}
 	return pick, nil
 }
 
+func (c *Config) HasPromptPreset(name string) bool {
+	_, ok := c.lookupPreset(strings.TrimSpace(name))
+	return ok
+}
+
 func (c *Config) lookupPreset(name string) (string, bool) {
-	if len(c.Prompts.Presets) == 0 {
-		return "", false
-	}
-	if v, ok := c.Prompts.Presets[name]; ok {
+	return lookupFold(c.Prompts.Presets, name)
+}
+
+func lookupFold(values map[string]string, name string) (string, bool) {
+	if v, ok := values[name]; ok {
 		return v, true
 	}
-	for k, v := range c.Prompts.Presets {
-		if strings.EqualFold(k, name) {
-			return v, true
+	for key, value := range values {
+		if strings.EqualFold(key, name) {
+			return value, true
 		}
 	}
 	return "", false
@@ -639,7 +693,7 @@ func looksLikePathOrInlineTemplate(s string) bool {
 	if strings.ContainsAny(s, "\r\n") || strings.Contains(s, "{{") {
 		return true
 	}
-	return strings.HasPrefix(s, "/") ||
+	return strings.ContainsAny(s, "/\\") ||
 		strings.HasPrefix(s, "~/") ||
 		strings.HasPrefix(s, "./") ||
 		strings.HasPrefix(s, "../") ||

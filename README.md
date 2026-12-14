@@ -38,6 +38,7 @@ deardev daemon
 | `!stop <id>` | Stop a running or queued task (preserves worktree and session) |
 | `!cleanup <id>` | Remove the local git worktree (refuses if uncommitted changes exist) |
 | `!shutdown [after <id> \| when-idle \| now \| cancel] [--force]` | Safe activity-checked shutdown or post-task / when-idle latch |
+| `!config [show \| get <key> \| set <key> <value> \| unset <key> \| reload]` | Inspect or update runtime configuration. Quote keys containing spaces. |
 | `!help` | Show command reference |
 
 > Tip: Every task is assigned a stable short numeric ID (shown as `#1`, `#2`, `#3` in notifications and `status`). Any Matrix or CLI `<id>` argument accepts `3` or `#3`, as well as the full task ID or `repo#issue`.
@@ -59,3 +60,26 @@ deardev issue new --repo <repo> [--ai]                        # Draft a clean Fo
 deardev shutdown [--after <id>] [--when-idle] [--cancel] [--dry-run] [--from-task <id>]
 deardev doctor                                                # Verify tools, templates, tokens, and power setup
 ```
+
+## Runtime Configuration
+
+Settings resolve in order from per-task flags, SQLite overrides in `state.db`, `config.toml`, and built-in defaults. Use `deardev config keys` to see which settings can be overridden. Bootstrap paths, connection credentials, and command and permission settings such as runner binaries and sandbox modes are set in TOML.
+
+```bash
+deardev config show [--overrides] [--json]
+deardev config get <key>
+deardev config set <key> <value>
+deardev config unset <key>
+deardev config reload
+deardev config path
+
+deardev repo list [--json]
+deardev repo add <owner/repo> --path <dir> [--alias <alias>]
+deardev repo set <target> --agent codex --auto-create-pr=false
+deardev repo remove <target>
+deardev repo reset <target>
+```
+
+Edits take effect immediately through a running daemon. Offline edits apply on its next start. Use `config reload` after editing TOML. Changes to the data directory, socket, or Forgejo and Matrix connection settings require a restart. Set the SQLite override for `forgejo.poll_interval` to `0s` to pause automatic polling. List values accept comma-separated text or a JSON array.
+
+Use a repository name or alias as `<target>`. Removing a TOML repository hides it through a SQLite override. Resetting it clears the override and restores its TOML definition if present. Run `deardev repo add --help` or `deardev repo set --help` for all repository flags.

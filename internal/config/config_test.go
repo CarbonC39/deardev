@@ -398,7 +398,7 @@ func TestResolveRepoAndHelpers(t *testing.T) {
 		t.Error("expected blank query not to match")
 	}
 
-	wantWT := filepath.Join("/data/deardev", "worktrees", "CarbonC_deardev", "issue-42")
+	wantWT := filepath.Join("/data/deardev", "worktrees", "CarbonC", "deardev", "issue-42")
 	if got := cfg.WorktreeDir("CarbonC/deardev", 42); got != wantWT {
 		t.Errorf("WorktreeDir = %q, want %q", got, wantWT)
 	}
@@ -478,5 +478,38 @@ func TestTriggerLabelsOrderAndTemplatePresetValidation(t *testing.T) {
 	inline, err := cfg.ResolvePromptTemplate("", "Custom {{.Goal}}", "")
 	if err != nil || inline != "Custom {{.Goal}}" {
 		t.Fatalf("inline template = (%q, %v)", inline, err)
+	}
+}
+
+func TestRepositoryPathsAndNames(t *testing.T) {
+	cfg := &Config{DataDir: t.TempDir(), MaxConcurrentTasks: 1, DefaultAgent: "agy"}
+	for _, pair := range [][2]string{{"a-b/c", "a/b-c"}, {"a_b/c", "a/b_c"}} {
+		if cfg.WorktreeDir(pair[0], 1) == cfg.WorktreeDir(pair[1], 1) {
+			t.Fatalf("worktree path collision for %v", pair)
+		}
+	}
+	for _, name := range []string{"../repo", "owner/.", "owner/a/b", "owner/a\\b", " owner/repo", "owner/re po", "owner/foo\x00bar"} {
+		cfg.Repos = []RepoConfig{{Name: name}}
+		if err := cfg.validate(); err == nil {
+			t.Errorf("accepted malformed repo name %q", name)
+		}
+		rel, err := filepath.Rel(cfg.DataDir, cfg.WorktreeDir(name, 1))
+		if err != nil || strings.HasPrefix(rel, "..") {
+			t.Errorf("invalid name escaped data directory: %q", name)
+		}
+	}
+}
+
+func TestMatrixRequiresNonEmptyAllowedUsers(t *testing.T) {
+	cfg := &Config{MaxConcurrentTasks: 1, DefaultAgent: "agy", Matrix: MatrixConfig{
+		Enabled: true, HomeserverURL: "https://matrix.example", RoomID: "!ops:example", AccessToken: "token",
+		AllowedUsers: []string{" ", "\t"},
+	}}
+	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "matrix.allowed_users") {
+		t.Fatalf("empty allowlist validation = %v", err)
+	}
+	cfg.Matrix.AllowedUsers = append(cfg.Matrix.AllowedUsers, " @admin:example ")
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
 	}
 }

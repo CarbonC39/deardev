@@ -221,7 +221,7 @@ func (f *Fetcher) SetRunner(r CmdRunner) {
 
 // FetchAll downloads all refs into destDir, returning metadata for each local file.
 func (f *Fetcher) FetchAll(ctx context.Context, refs []DocRef, destDir string) ([]DownloadedDoc, error) {
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create docs destination directory %s: %w", destDir, err)
 	}
 
@@ -323,7 +323,7 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 			return nil, fmt.Errorf("resolve destination path for %s: %w", rel, err)
 		}
 
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create destination parent for %s: %w", dstPath, err)
 		}
 
@@ -429,7 +429,7 @@ func (f *Fetcher) PullSingle(ctx context.Context, input string, outPath string) 
 		target = filepath.Join(cwd, filepath.Base(src.LocalPath))
 	} else {
 		if strings.HasSuffix(outPath, string(filepath.Separator)) {
-			if err := os.MkdirAll(outPath, 0o755); err != nil {
+			if err := os.MkdirAll(outPath, 0o700); err != nil {
 				return "", fmt.Errorf("create output directory %s: %w", outPath, err)
 			}
 			target = filepath.Join(outPath, filepath.Base(src.LocalPath))
@@ -440,7 +440,7 @@ func (f *Fetcher) PullSingle(ctx context.Context, input string, outPath string) 
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", fmt.Errorf("inspect output path %s: %w", outPath, err)
 			} else {
-				if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 					return "", fmt.Errorf("create output parent directory for %s: %w", outPath, err)
 				}
 				target = outPath
@@ -466,7 +466,7 @@ func moveFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -485,7 +485,7 @@ func moveFile(src, dst string) error {
 
 // WriteManifest writes CONTEXT_MANIFEST.md in destDir describing all downloaded docs.
 func WriteManifest(destDir string, docs []DownloadedDoc) (string, error) {
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return "", fmt.Errorf("create manifest directory %s: %w", destDir, err)
 	}
 
@@ -518,7 +518,7 @@ func WriteManifest(destDir string, docs []DownloadedDoc) (string, error) {
 		}
 	}
 
-	if err := os.WriteFile(manifestPath, []byte(buf.String()), 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, []byte(buf.String()), 0o600); err != nil {
 		return "", fmt.Errorf("write manifest %s: %w", manifestPath, err)
 	}
 	return manifestPath, nil

@@ -10,6 +10,7 @@ import (
 type CommandKind string
 
 const (
+	CmdConfig   CommandKind = "config"
 	CmdRun      CommandKind = "run"
 	CmdStatus   CommandKind = "status"
 	CmdTask     CommandKind = "task"
@@ -28,6 +29,7 @@ const defaultLogsLines = 20
 
 // Command holds a parsed Matrix ops remote command.
 type Command struct {
+	ConfigAction     string
 	Kind             CommandKind
 	Raw              string
 	Target           string
@@ -61,6 +63,8 @@ func ParseCommand(text string) (Command, bool) {
 
 	name := strings.ToLower(head[1:])
 	switch name {
+	case "config":
+		return parseConfig(trimmed, rest), true
 	case "run":
 		return parseRun(trimmed, rest), true
 	case "status", "ps":
@@ -86,6 +90,43 @@ func ParseCommand(text string) (Command, bool) {
 	default:
 		return unknownCmd(trimmed, fmt.Sprintf("unknown command !%s", name)), true
 	}
+}
+
+func parseConfig(raw, rest string) Command {
+	action, rest := cutWord(rest)
+	action = strings.ToLower(action)
+	if action == "" {
+		action = "show"
+	}
+	cmd := Command{Kind: CmdConfig, Raw: raw, ConfigAction: action}
+	switch action {
+	case "show", "reload":
+		if rest == "" {
+			return cmd
+		}
+	case "get", "set", "unset":
+		if strings.HasPrefix(rest, "\"") {
+			if quoted, err := strconv.QuotedPrefix(rest); err == nil {
+				cmd.Target, _ = strconv.Unquote(quoted)
+				rest = strings.TrimSpace(rest[len(quoted):])
+			}
+		} else {
+			cmd.Target, rest = cutWord(rest)
+		}
+		if cmd.Target == "" {
+			break
+		}
+		if action == "set" && rest != "" {
+			if rest != `""` {
+				cmd.Note = rest
+			}
+			return cmd
+		}
+		if action != "set" && rest == "" {
+			return cmd
+		}
+	}
+	return unknownCmd(raw, "usage: !config [show|get <key>|set <key> <value>|unset <key>|reload]")
 }
 
 func unknownCmd(raw, reason string) Command {
@@ -171,6 +212,8 @@ func parseRun(raw, rest string) Command {
 	return cmd
 }
 
+const MaxLogLines = 5000
+
 func parseLogs(raw, rest string) Command {
 	args := strings.Fields(rest)
 	if len(args) == 0 || len(args) > 2 || strings.HasPrefix(args[0], "-") {
@@ -179,7 +222,7 @@ func parseLogs(raw, rest string) Command {
 	lines := defaultLogsLines
 	if len(args) == 2 {
 		n, err := strconv.Atoi(args[1])
-		if err != nil || n <= 0 {
+		if err != nil || n <= 0 || n > MaxLogLines {
 			return unknownCmd(raw, fmt.Sprintf("invalid line count %q for !logs", args[1]))
 		}
 		lines = n
@@ -401,6 +444,7 @@ func HelpText() (plain string, htmlBody string) {
 		{"!stop <id>", "Stop a running task (preserves worktree and session)"},
 		{"!cleanup <id>", "Remove the local git worktree"},
 		{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check activity and power off, or arm shutdown after a task / when idle"},
+		{"!config [show|get <key>|set <key> <value>|unset <key>|reload]", "View or change dynamic configuration"},
 		{"!help", "Show this help message"},
 	}
 

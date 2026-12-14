@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,6 +231,7 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 		Matrix: config.MatrixConfig{
 			Enabled:       true,
 			HomeserverURL: mxSrv.URL,
+			AccessToken:   "test-token",
 			RoomID:        "!ops:test",
 			AllowedUsers:  []string{"@cc:test"},
 		},
@@ -897,5 +899,234 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step done
 	}
 	if !strings.Contains(cleanResp.Message, "#1 ") {
 		t.Fatalf("expected #1 in cleanup message, got %q", cleanResp.Message)
+	}
+}
+
+func TestCleanupRefusesBrokenWorktree(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	wt := filepath.Join(dir, "worktree")
+	if err := os.Mkdir(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{".git": "gitdir: /missing/metadata", "uncommitted": "preserve"} {
+		if err := os.WriteFile(filepath.Join(wt, path), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	o, err := New(Options{Config: &config.Config{DataDir: dir, Repos: []config.RepoConfig{{Name: "owner/repo", LocalPath: dir}}}, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &store.Task{Repo: "owner/repo", IssueNumber: 1, WorktreePath: wt, Status: store.StatusFailed}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.CleanupTask(ctx, task.ID); err == nil || !strings.Contains(err.Error(), "check git status") {
+		t.Fatalf("cleanup with broken metadata = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(wt, "uncommitted")); err != nil || string(got) != "preserve" {
+		t.Fatalf("uncommitted file = %q, %v", got, err)
+	}
+}
+
+func TestDaemonLockPrecedesRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	o, err := New(Options{Config: &config.Config{DataDir: dir}, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &store.Task{Repo: "owner/repo", IssueNumber: 1, Status: store.StatusRunning}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	err = WithDaemonLock(ctx, dir, func(context.Context) error { return o.Run(ctx) })
+	if err == nil || !strings.Contains(err.Error(), "another deardev daemon is already running") {
+		t.Fatalf("second daemon = %v", err)
+	}
+	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != store.StatusRunning {
+		t.Fatalf("second daemon modified task: %+v, %v", got, err)
+	}
+	if err := WithDaemonLock(ctx, dir, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("failed to reacquire daemon lock: %v", err)
+	}
+}
+
+func TestReadLastLinesBounds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	if err := os.WriteFile(path, []byte("discard\n\n"+strings.Repeat("a", 1<<20)+"\nlast"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := readLastLines(path, 3)
+	if err != nil || len(lines) != 3 || lines[0] != "" || len(lines[1]) != 8<<10 || lines[2] != "last" {
+		t.Fatalf("unexpected tail: %d lines, %v", len(lines), err)
+	}
+}
+
+func TestSupplementsArrivingWhileFinishing(t *testing.T) {
+	_, repo := initTestGitRepo(t)
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	finishing, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() {
+			close(finishing)
+			select {
+			case <-proceed:
+			case <-ctx.Done():
+			}
+		})
+		_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
+	}))
+	defer forge.Close()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte("#!/usr/bin/env sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	no := false
+	cfg := &config.Config{DataDir: dir, MaxConcurrentTasks: 1, Forgejo: config.ForgejoConfig{URL: forge.URL},
+		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo, AutoCreatePR: &no}},
+		Runners: config.RunnersConfig{Agy: config.AgyConfig{Bin: bin, Model: "original"}},
+	}
+	o, err := New(Options{Config: cfg, Store: st, Forgejo: forgejo.NewClient(forge.URL, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.wg.Wait()
+	state := o.runtime(ctx)
+	repoCfg, _ := state.Config.ResolveRepo("owner/repo")
+	task := &store.Task{ID: store.MakeTaskID(repoCfg.Name, 1), Repo: repoCfg.Name, IssueNumber: 1, Agent: "agy",
+		Branch: "issue-1", BaseBranch: "main", WorktreePath: state.Config.WorktreeDir(repoCfg.Name, 1), Status: store.StatusQueued}
+	if !o.reserveInFlight(ctx, task.ID) {
+		t.Fatal("reserve task")
+	}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.sem.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o.launchExecution(state, repoCfg, task, "initial", "original instructions", false, 0)
+	_, err = o.ConfigSet(ctx, ipc.ConfigSetRequest{Key: "runners.agy.model", Value: "changed"})
+	o.sem.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-finishing:
+	}
+	if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: "added during finalization", AfterTurn: true}); err != nil {
+		t.Fatal(err)
+	}
+	close(proceed)
+	waitForStatus(t, st, task.ID, store.StatusReview, 5*time.Second)
+	run, err := st.LatestRun(ctx, task.ID)
+	if err != nil || run.Kind != "append" {
+		t.Fatalf("late supplement run = %+v, %v", run, err)
+	}
+	if raw, err := os.ReadFile(run.LogPath); err != nil || !strings.Contains(string(raw), "--model\noriginal\n") {
+		t.Fatalf("queued task lost its runner config snapshot: %q, %v", raw, err)
+	}
+	if raw, err := os.ReadFile(run.PromptPath); err != nil || !strings.Contains(string(raw), "added during finalization") {
+		t.Fatalf("supplement prompt = %q, %v", raw, err)
+	}
+}
+
+func TestFailedSupplementLaunchReleasesClaim(t *testing.T) {
+	_, repo := initTestGitRepo(t)
+	dir := t.TempDir()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &config.Config{DataDir: dir,
+		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo}},
+		Runners: config.RunnersConfig{Agy: config.AgyConfig{Bin: filepath.Join(dir, "missing-runner")}},
+	}
+	o, err := New(Options{Config: cfg, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &store.Task{Repo: "owner/repo", IssueNumber: 1, Agent: "agy", Branch: "issue-1",
+		BaseBranch: "main", WorktreePath: cfg.WorktreeDir("owner/repo", 1), Status: store.StatusReview}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.SteerTask(ctx, task.ID, "try again"); err != nil {
+		t.Fatal(err)
+	}
+	o.wg.Wait()
+	got, err := st.GetTask(ctx, task.ID)
+	if err != nil || got.Status != store.StatusFailed || !strings.Contains(got.LastError, "launch agy") {
+		t.Fatalf("task after launch failure = %+v, %v", got, err)
+	}
+	pending, err := st.PopPendingSupplements(ctx, task.ID)
+	if err != nil || len(pending) != 1 || pending[0].Content != "try again" {
+		t.Fatalf("supplement not available for retry: %v, %v", pending, err)
+	}
+}
+
+func TestPRClosedCacheExpires(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var calls atomic.Int32
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls/42") {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"number":42,"state":"open"}`))
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer forge.Close()
+	cfg := &config.Config{DataDir: dir, Repos: []config.RepoConfig{{Name: "owner/repo"}}}
+	o, err := New(Options{Config: cfg, Store: st, Forgejo: forgejo.NewClient(forge.URL, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &store.Task{Repo: "owner/repo", IssueNumber: 1, PRNumber: 42, Status: store.StatusReview}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{time.Minute, 11 * time.Minute} {
+		stamp := time.Now().Add(-age).UTC().Format(time.RFC3339)
+		if err := st.SetKV(ctx, kvPRClosedPref+task.ID, "42:"+stamp); err != nil {
+			t.Fatal(err)
+		}
+		o.pollPRReviewsForRepo(ctx, cfg.Repos[0], "owner", "repo")
+		want := int32(0)
+		if age > 10*time.Minute {
+			want = 1
+		}
+		if calls.Load() != want {
+			t.Fatalf("PR fetch count for age %s = %d, want %d", age, calls.Load(), want)
+		}
 	}
 }

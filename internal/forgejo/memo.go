@@ -289,7 +289,7 @@ func parseCommentFragment(frag string) (int64, error) {
 
 // ExtractAttachmentURLs extracts unique inline Forgejo /attachments/<uuid> URLs from markdown.
 // Relative /attachments/<uuid> paths are resolved against forgejoBaseURL when provided,
-// and absolute URLs from a different host than forgejoBaseURL are excluded.
+// and absolute URLs from a different origin are excluded.
 func ExtractAttachmentURLs(markdown, forgejoBaseURL string) []string {
 	if markdown == "" {
 		return nil
@@ -318,7 +318,7 @@ func ExtractAttachmentURLs(markdown, forgejoBaseURL string) []string {
 
 		resolved := m
 		if parsed.Scheme != "" || parsed.Host != "" {
-			if baseParsed != nil && !strings.EqualFold(parsed.Host, baseParsed.Host) {
+			if baseParsed != nil && !sameOrigin(parsed, baseParsed) {
 				continue
 			}
 			resolved = parsed.String()

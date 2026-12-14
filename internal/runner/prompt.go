@@ -2,10 +2,13 @@ package runner
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/template"
 )
 
@@ -361,13 +364,35 @@ func LoadTemplateSource(spec string) (string, error) {
 		strings.HasSuffix(trimmed, ".md") ||
 		strings.HasSuffix(trimmed, ".txt")
 
-	if info, err := os.Stat(expanded); err == nil && !info.IsDir() {
-		raw, err := os.ReadFile(expanded)
+	if info, err := os.Stat(expanded); err == nil {
+		const maxSize = 1 << 20
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("prompt template %s must be a regular file", expanded)
+		}
+		if info.Size() > maxSize {
+			return "", fmt.Errorf("prompt template %s exceeds 1 MiB", expanded)
+		}
+		f, err := os.OpenFile(expanded, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		opened, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		if !opened.Mode().IsRegular() {
+			return "", fmt.Errorf("prompt template %s must be a regular file", expanded)
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+		if len(raw) > maxSize {
+			return "", fmt.Errorf("prompt template %s exceeds 1 MiB", expanded)
+		}
 		if err != nil {
 			return "", fmt.Errorf("read prompt template %s: %w", expanded, err)
 		}
 		return string(raw), nil
-	} else if looksLikePath {
+	} else if looksLikePath || !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read prompt template %s: %w", expanded, err)
 	}
 

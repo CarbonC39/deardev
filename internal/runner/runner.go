@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // RunRequest describes a single CLI agent execution or resume request.
@@ -205,28 +207,23 @@ func (p *RunningProcess) Stop(grace time.Duration) error {
 		pgid = actualPGID
 	}
 
-	if err := signalPGID(pgid, syscall.SIGINT); err != nil {
-		<-p.doneCh
-		return err
+	var signalErrors error
+	for _, step := range []struct {
+		signal  syscall.Signal
+		timeout time.Duration
+	}{
+		{syscall.SIGINT, grace}, {syscall.SIGTERM, 5 * time.Second}, {syscall.SIGKILL, 5 * time.Second},
+	} {
+		timeout := step.timeout
+		if err := signalPGID(pgid, step.signal); err != nil {
+			signalErrors = errors.Join(signalErrors, err)
+			timeout = 250 * time.Millisecond
+		}
+		if waitDone(p.doneCh, timeout) {
+			return nil
+		}
 	}
-	if waitDone(p.doneCh, grace) {
-		return nil
-	}
-
-	if err := signalPGID(pgid, syscall.SIGTERM); err != nil {
-		<-p.doneCh
-		return err
-	}
-	if waitDone(p.doneCh, 5*time.Second) {
-		return nil
-	}
-
-	if err := signalPGID(pgid, syscall.SIGKILL); err != nil {
-		<-p.doneCh
-		return err
-	}
-	<-p.doneCh
-	return nil
+	return errors.Join(signalErrors, fmt.Errorf("process group %d did not stop", pgid))
 }
 
 // Wait blocks until the subprocess and its log/stream readers finish, then returns the RunResult.
@@ -296,14 +293,14 @@ func startProcess(
 		cmd.Dir = req.WorktreePath
 	}
 
-	env := os.Environ()
+	env := cmd.Environ()
 	if req.TaskID != "" {
 		env = append(env, "DEARDEV_TASK_ID="+req.TaskID)
 	}
 	if len(req.ExtraEnv) > 0 {
 		env = append(env, req.ExtraEnv...)
 	}
-	cmd.Env = env
+	cmd.Env = childenv.Filter(ctx, env)
 
 	if hasStdin {
 		cmd.Stdin = strings.NewReader(stdinData)
@@ -311,10 +308,10 @@ func startProcess(
 
 	var logFile *os.File
 	if req.LogPath != "" {
-		if err := os.MkdirAll(filepath.Dir(req.LogPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(req.LogPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create log directory for %q: %w", req.LogPath, err)
 		}
-		f, err := os.OpenFile(req.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(req.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("open log file %q: %w", req.LogPath, err)
 		}
@@ -508,10 +505,10 @@ func writeLastMessageFile(path, content string) error {
 	if path == "" || content == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create last message directory for %q: %w", path, err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		return fmt.Errorf("write last message file %q: %w", path, err)
 	}
 	return nil
@@ -521,7 +518,7 @@ func ensureParentDir(path string) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create parent directory for %q: %w", path, err)
 	}
 	return nil

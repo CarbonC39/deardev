@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,13 +57,15 @@ type ActivityReport struct {
 
 // Request represents a shutdown, when-idle, dry-run, or cancel command.
 type Request struct {
-	WhenIdle  bool
-	Cancel    bool
-	DryRun    bool
-	Force     bool
-	FromTask  string
-	CallerPID int
-	Source    string
+	WhenIdle          bool
+	Cancel            bool
+	DryRun            bool
+	Force             bool
+	FromTask          string
+	CallerPID         int
+	Source            string
+	AuthorizedAgent   bool    `json:"-"`
+	ExpectedCancelGen *uint64 `json:"-"`
 }
 
 // Result describes the outcome of handling a Request.
@@ -100,14 +103,15 @@ type Guard struct {
 	activeTasks ActiveTasksFunc
 	notifier    NotifierFunc
 
-	mu              sync.Mutex
-	whenIdleArmed   bool
-	countdownActive bool
-	countdownStart  time.Time
-	countdownDur    time.Duration
-	countdownSource string
-	countdownCancel context.CancelFunc
-	countdownGen    uint64
+	mu                sync.Mutex
+	closed            bool
+	whenIdleArmed     bool
+	countdownActive   bool
+	countdownDeadline time.Time
+	cancelGen         uint64
+	countdownSource   string
+	countdownCancel   context.CancelFunc
+	countdownGen      uint64
 
 	procReader      procReaderFunc
 	cmdRunner       cmdRunnerFunc
@@ -151,9 +155,38 @@ func NewGuard(opts Options, activeTasks ActiveTasksFunc, notifier NotifierFunc) 
 	return g
 }
 
+// UpdateOptions replaces the effective settings and cancels pending shutdown when disabled.
+func (g *Guard) UpdateOptions(opts Options) {
+	opts.WatchProcesses = slices.Clone(opts.WatchProcesses)
+	if strings.TrimSpace(opts.PoweroffCmd) == "" {
+		opts.PoweroffCmd = defaultPoweroffCmd
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.opts = opts
+	if !opts.Enabled {
+		g.whenIdleArmed = false
+		if g.countdownCancel != nil {
+			g.countdownCancel()
+			g.countdownCancel = nil
+			g.countdownActive = false
+			g.countdownGen++
+			g.countdownDeadline = time.Time{}
+			g.countdownSource = ""
+		}
+	}
+}
+
+func (g *Guard) options() Options {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.opts
+}
+
 // CheckActivity inspects tasks, watched processes, loginctl sessions, and any
 // configured pre-shutdown hook to determine whether the host is idle.
 func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerPID int) ActivityReport {
+	opts := g.options()
 	var reasons []string
 
 	// 1. Active/queued tasks managed by daemon.
@@ -167,19 +200,19 @@ func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerP
 	}
 
 	// 2. Watched processes in /proc (excluding self, callerPID, and their ancestor/descendant chains).
-	if len(g.opts.WatchProcesses) > 0 {
-		procReasons := g.checkWatchedProcesses(ctx, callerPID)
+	if len(opts.WatchProcesses) > 0 {
+		procReasons := g.checkWatchedProcesses(ctx, callerPID, opts.WatchProcesses)
 		reasons = append(reasons, procReasons...)
 	}
 
 	// 3. loginctl SSH & desktop idle sessions.
-	if g.opts.CheckSSH || g.opts.CheckDesktopIdle {
-		sessionReasons := g.checkLoginctlSessions(ctx)
+	if opts.CheckSSH || opts.CheckDesktopIdle {
+		sessionReasons := g.checkLoginctlSessions(ctx, opts)
 		reasons = append(reasons, sessionReasons...)
 	}
 
 	// 4. Optional pre-shutdown check command.
-	if cmd := strings.TrimSpace(g.opts.PreShutdownCheckCmd); cmd != "" {
+	if cmd := strings.TrimSpace(opts.PreShutdownCheckCmd); cmd != "" {
 		if reason, busy := g.runPreShutdownHook(ctx, cmd); busy {
 			reasons = append(reasons, reason)
 		}
@@ -193,6 +226,9 @@ func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerP
 
 // Handle processes a shutdown, when-idle, dry-run, or cancel request.
 func (g *Guard) Handle(ctx context.Context, req Request) Result {
+	if req.Cancel && (req.WhenIdle || req.Force || req.DryRun) || req.DryRun && (req.WhenIdle || req.Force) || req.Force && req.WhenIdle {
+		return Result{Message: "conflicting shutdown options"}
+	}
 	if req.Cancel {
 		return g.handleCancel(ctx, req)
 	}
@@ -213,7 +249,8 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 		}
 	}
 
-	if !g.opts.Enabled {
+	opts := g.options()
+	if !opts.Enabled {
 		return Result{
 			Accepted: false,
 			Message:  "power guard is disabled",
@@ -221,7 +258,7 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 	}
 
 	srcLower := strings.ToLower(strings.TrimSpace(req.Source))
-	if (srcLower == "agent" || (strings.HasPrefix(srcLower, "agent:") && req.FromTask == "")) && !g.opts.AllowAgentShutdown {
+	if (req.FromTask != "" || srcLower == "agent" || strings.HasPrefix(srcLower, "agent:")) && !opts.AllowAgentShutdown && !req.AuthorizedAgent {
 		return Result{
 			Accepted: false,
 			Message:  "agent-initiated shutdown is disabled",
@@ -230,6 +267,14 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 
 	if req.WhenIdle {
 		g.mu.Lock()
+		if g.closed || !g.opts.Enabled {
+			g.mu.Unlock()
+			return Result{Message: "power guard is disabled"}
+		}
+		if req.ExpectedCancelGen != nil && g.cancelGen != *req.ExpectedCancelGen {
+			g.mu.Unlock()
+			return Result{Message: "shutdown request was cancelled"}
+		}
 		g.whenIdleArmed = true
 		alreadyCountdown := g.countdownActive
 		g.mu.Unlock()
@@ -255,7 +300,7 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 			}
 		}
 
-		started := g.startCountdown(req.Source, req.Force, req.FromTask, req.CallerPID, true)
+		started := g.startCountdown(req.Source, req.Force, true)
 		if !started {
 			return Result{
 				Accepted:      true,
@@ -266,7 +311,7 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 		return Result{
 			Accepted:      true,
 			ArmedWhenIdle: true,
-			Message:       fmt.Sprintf("system is idle; starting poweroff countdown (%s)", formatDuration(g.opts.GracePeriod)),
+			Message:       fmt.Sprintf("system is idle; starting poweroff countdown (%s)", formatDuration(opts.GracePeriod)),
 		}
 	}
 
@@ -283,7 +328,7 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 		}
 	}
 
-	started := g.startCountdown(req.Source, req.Force, req.FromTask, req.CallerPID, false)
+	started := g.startCountdown(req.Source, req.Force, false)
 	if !started {
 		snap := g.State()
 		return Result{
@@ -297,14 +342,14 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 	return Result{
 		Accepted:      true,
 		ArmedWhenIdle: snap.WhenIdleArmed,
-		Message:       fmt.Sprintf("poweroff countdown started (%s)", formatDuration(g.opts.GracePeriod)),
+		Message:       fmt.Sprintf("poweroff countdown started (%s)", formatDuration(opts.GracePeriod)),
 	}
 }
 
 // TickWhenIdle checks whether shutdown-when-idle is armed and starts the
 // grace-period countdown if the system has become idle.
 func (g *Guard) TickWhenIdle(ctx context.Context) {
-	if !g.opts.Enabled {
+	if !g.options().Enabled {
 		return
 	}
 
@@ -322,12 +367,13 @@ func (g *Guard) TickWhenIdle(ctx context.Context) {
 		return
 	}
 
-	g.startCountdown("when-idle", false, "", 0, true)
+	g.startCountdown("when-idle", false, true)
 }
 
 // Close cancels any active countdown and waits for background goroutines to finish.
 func (g *Guard) Close() {
 	g.mu.Lock()
+	g.closed = true
 	cancel := g.countdownCancel
 	g.countdownCancel = nil
 	g.countdownActive = false
@@ -351,7 +397,7 @@ func (g *Guard) State() StateSnapshot {
 		CountdownSource: g.countdownSource,
 	}
 	if g.countdownActive {
-		rem := g.countdownDur - g.now().Sub(g.countdownStart)
+		rem := g.countdownDeadline.Sub(g.now())
 		if rem < 0 {
 			rem = 0
 		}
@@ -360,15 +406,21 @@ func (g *Guard) State() StateSnapshot {
 	return snap
 }
 
+func (g *Guard) CancelGen() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cancelGen
+}
+
 func (g *Guard) handleCancel(ctx context.Context, req Request) Result {
 	g.mu.Lock()
+	g.cancelGen++
 	wasCountdown := g.countdownActive
 	wasArmed := g.whenIdleArmed
 	cancel := g.countdownCancel
 	g.countdownCancel = nil
 	g.countdownActive = false
-	g.countdownStart = time.Time{}
-	g.countdownDur = 0
+	g.countdownDeadline = time.Time{}
 	g.countdownSource = ""
 	g.countdownGen++
 	g.whenIdleArmed = false
@@ -407,9 +459,9 @@ func (g *Guard) handleCancel(ctx context.Context, req Request) Result {
 	}
 }
 
-func (g *Guard) startCountdown(source string, force bool, fromTask string, callerPID int, requireArmed bool) bool {
+func (g *Guard) startCountdown(source string, force, requireArmed bool) bool {
 	g.mu.Lock()
-	if g.countdownActive {
+	if g.closed || !g.opts.Enabled || g.countdownActive {
 		g.mu.Unlock()
 		return false
 	}
@@ -422,26 +474,29 @@ func (g *Guard) startCountdown(source string, force bool, fromTask string, calle
 	g.countdownGen++
 	gen := g.countdownGen
 	g.countdownActive = true
-	g.countdownStart = g.now()
-	g.countdownDur = g.opts.GracePeriod
+	opts := g.opts
+	g.countdownDeadline = g.now().Add(opts.GracePeriod)
+	timer := time.NewTimer(opts.GracePeriod)
 	g.countdownSource = source
 	g.countdownCancel = cancel
+	g.wg.Add(1)
 	g.mu.Unlock()
 
-	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
-		g.runCountdown(cdCtx, gen, source, force, fromTask, callerPID)
+		defer cancel()
+		g.runCountdown(cdCtx, timer, gen, source, force, opts)
 	}()
 	return true
 }
 
-func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, force bool, fromTask string, callerPID int) {
+func (g *Guard) runCountdown(cdCtx context.Context, timer *time.Timer, gen uint64, source string, force bool, opts Options) {
+	defer timer.Stop()
 	if cdCtx.Err() != nil {
 		return
 	}
 
-	durStr := formatDuration(g.opts.GracePeriod)
+	durStr := formatDuration(opts.GracePeriod)
 	srcLabel := sourceDisplay(source)
 	plain := fmt.Sprintf("System will power off in %s (source: %s). Cancel before timer expires to abort.", durStr, srcLabel)
 	htmlMsg := fmt.Sprintf(
@@ -449,14 +504,11 @@ func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, f
 		html.EscapeString(durStr),
 		html.EscapeString(srcLabel),
 	)
-	g.notify(cdCtx, plain, htmlMsg)
+	g.wg.Go(func() { g.notify(cdCtx, plain, htmlMsg) })
 
-	if g.opts.NotifyDesktop && g.notifyDesktopFn != nil {
+	if opts.NotifyDesktop && g.notifyDesktopFn != nil {
 		go g.notifyDesktopFn(cdCtx, "System Poweroff Scheduled", plain)
 	}
-
-	timer := time.NewTimer(g.opts.GracePeriod)
-	defer timer.Stop()
 
 	select {
 	case <-cdCtx.Done():
@@ -484,25 +536,28 @@ func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, f
 		}
 	}
 
-	if cdCtx.Err() != nil {
+	g.mu.Lock()
+	if cdCtx.Err() != nil || !g.opts.Enabled || g.countdownGen != gen {
+		g.mu.Unlock()
 		return
 	}
-
-	g.clearCountdown(gen, true)
+	poweroffCmd := g.opts.PoweroffCmd
+	g.clearCountdownLocked(gen, true)
+	g.mu.Unlock()
 
 	execCtx, cancel := context.WithTimeout(context.Background(), poweroffCmdTimeout)
 	defer cancel()
-	out, err := g.cmdRunner(execCtx, "sh", "-c", g.opts.PoweroffCmd)
+	out, err := g.cmdRunner(execCtx, "sh", "-c", poweroffCmd)
 	if err != nil {
 		trimmed := strings.TrimSpace(string(out))
 		detail := err.Error()
 		if trimmed != "" {
 			detail = fmt.Sprintf("%v: %s", err, trimmed)
 		}
-		failPlain := fmt.Sprintf("Poweroff command failed (%s): %s", g.opts.PoweroffCmd, detail)
+		failPlain := fmt.Sprintf("Poweroff command failed (%s): %s", poweroffCmd, detail)
 		failHTML := fmt.Sprintf(
 			"<p><strong>Poweroff command failed</strong> (<code>%s</code>): %s</p>",
-			html.EscapeString(g.opts.PoweroffCmd),
+			html.EscapeString(poweroffCmd),
 			html.EscapeString(detail),
 		)
 		g.notify(context.Background(), failPlain, failHTML)
@@ -512,12 +567,15 @@ func (g *Guard) runCountdown(cdCtx context.Context, gen uint64, source string, f
 func (g *Guard) clearCountdown(gen uint64, disarmWhenIdle bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.clearCountdownLocked(gen, disarmWhenIdle)
+}
+
+func (g *Guard) clearCountdownLocked(gen uint64, disarmWhenIdle bool) {
 	if g.countdownGen != gen {
 		return
 	}
 	g.countdownActive = false
-	g.countdownStart = time.Time{}
-	g.countdownDur = 0
+	g.countdownDeadline = time.Time{}
 	g.countdownSource = ""
 	g.countdownCancel = nil
 	if disarmWhenIdle {
@@ -541,9 +599,9 @@ func (g *Guard) defaultNotifyDesktop(parentCtx context.Context, summary, body st
 	_, _ = g.cmdRunner(ctx, "notify-send", "-u", "critical", summary, body)
 }
 
-func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int) []string {
-	targets := make(map[string]struct{}, len(g.opts.WatchProcesses))
-	for _, w := range g.opts.WatchProcesses {
+func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int, watch []string) []string {
+	targets := make(map[string]struct{}, len(watch))
+	for _, w := range watch {
 		w = strings.TrimSpace(w)
 		if w == "" {
 			continue
@@ -767,14 +825,14 @@ type loginctlSessionSummary struct {
 	tty   string
 }
 
-func (g *Guard) checkLoginctlSessions(ctx context.Context) []string {
+func (g *Guard) checkLoginctlSessions(ctx context.Context, opts Options) []string {
 	listCtx, cancel := context.WithTimeout(ctx, loginctlTimeout)
 	defer cancel()
 
 	out, err := g.cmdRunner(listCtx, "loginctl", "list-sessions", "--no-legend")
 	if err != nil {
 		if isCommandNotFound(err) {
-			return nil
+			return []string{"loginctl is unavailable; cannot check login sessions"}
 		}
 		return []string{fmt.Sprintf("failed to query loginctl sessions: %v", err)}
 	}
@@ -811,7 +869,7 @@ func (g *Guard) checkLoginctlSessions(ctx context.Context) []string {
 		}
 
 		props := parseKeyValueProps(string(propsOut))
-		reason := g.evaluateSession(sess, props)
+		reason := g.evaluateSession(sess, props, opts)
 		if reason != "" {
 			reasons = append(reasons, reason)
 		}
@@ -848,7 +906,7 @@ func parseKeyValueProps(out string) map[string]string {
 	return props
 }
 
-func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]string) string {
+func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]string, opts Options) string {
 	state := strings.ToLower(props["State"])
 	remote := strings.ToLower(props["Remote"])
 	sessType := strings.ToLower(props["Type"])
@@ -876,7 +934,7 @@ func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]st
 	}
 
 	// Check remote (SSH / Remote-SSH / mosh) session, even without an allocated TTY.
-	if g.opts.CheckSSH && remote == "yes" {
+	if opts.CheckSSH && remote == "yes" {
 		if state == "active" || state == "online" {
 			switch {
 			case user != "" && tty != "":
@@ -891,7 +949,7 @@ func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]st
 	}
 
 	// Check local graphical/tty desktop session.
-	if g.opts.CheckDesktopIdle && remote == "no" && state == "active" {
+	if opts.CheckDesktopIdle && remote == "no" && state == "active" {
 		if !isLocalInteractiveSession(sessType, tty) {
 			return ""
 		}
@@ -906,11 +964,11 @@ func (g *Guard) evaluateSession(sess loginctlSessionSummary, props map[string]st
 				// Fail-safe: do not bypass idle_threshold when timestamp is missing/unparseable.
 				return "desktop session idle timestamp unavailable"
 			}
-			if idleDur < g.opts.IdleThreshold {
+			if idleDur < opts.IdleThreshold {
 				return fmt.Sprintf(
 					"desktop session active (idle %s < %s)",
 					formatDuration(idleDur),
-					formatDuration(g.opts.IdleThreshold),
+					formatDuration(opts.IdleThreshold),
 				)
 			}
 		}

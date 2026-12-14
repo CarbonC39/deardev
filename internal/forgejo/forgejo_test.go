@@ -634,3 +634,54 @@ and external [other](https://other.example.com/attachments/99999999-8888-7777-66
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestAttachmentOriginAndRedirectCredentials(t *testing.T) {
+	got := ExtractAttachmentURLs("https://forge.example:443/attachments/yes http://forge.example/attachments/no https://forge.example:444/attachments/no", "https://FORGE.example")
+	if len(got) != 1 || !strings.HasSuffix(got[0], "/yes") {
+		t.Fatalf("matching attachments = %v", got)
+	}
+
+	outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("cross-origin attachment received authorization")
+		}
+		_, _ = w.Write([]byte("attachment"))
+	}))
+	defer outside.Close()
+	trusted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "token secret" {
+			t.Error("trusted origin missed authorization")
+		}
+		http.Redirect(w, r, outside.URL+"/attachment", http.StatusFound)
+	}))
+	defer trusted.Close()
+	c := NewClient(trusted.URL, "secret")
+	for i, u := range []string{trusted.URL, outside.URL} {
+		if _, err := c.DownloadAttachment(context.Background(), u, filepath.Join(t.TempDir(), string(rune('a'+i)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, outside.URL, http.StatusFound)
+	}))
+	defer tls.Close()
+	c = NewClient(tls.URL, "secret")
+	c.downloadClient.Transport = tls.Client().Transport
+	if _, err := c.DownloadAttachment(context.Background(), tls.URL, filepath.Join(t.TempDir(), "file")); err == nil || !strings.Contains(err.Error(), "redirect to HTTP") {
+		t.Fatalf("HTTPS downgrade = %v", err)
+	}
+}
+
+func TestFindOpenPRSkipsForks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+   {"number":1,"head":{"ref":"issue","repo":{"full_name":"fork/repo"}}},
+   {"number":2,"head":{"ref":"issue","repo":{"full_name":"OWNER/REPO"}}}
+  ]`))
+	}))
+	defer server.Close()
+	pr, err := NewClient(server.URL, "").FindOpenPRByHeadBranch(context.Background(), "owner", "repo", "issue", "")
+	if err != nil || pr == nil || pr.Number != 2 {
+		t.Fatalf("matching PR = %+v, %v", pr, err)
+	}
+}

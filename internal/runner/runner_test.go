@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -754,4 +755,71 @@ sleep 5
 	}
 	_ = proc.Stop(time.Second)
 	_, _ = proc.Wait()
+}
+
+func TestTemplateSourceRejectsUnsafeFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "blocked.tmpl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(dir, "large.tmpl")
+	if err := os.WriteFile(oversized, make([]byte, (1<<20)+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, fifo, oversized} {
+		if _, err := LoadTemplateSource(path); err == nil {
+			t.Errorf("read invalid template %q", path)
+		}
+	}
+}
+
+func TestAgySpillFileCleanup(t *testing.T) {
+	dir := t.TempDir()
+	prompt := strings.Repeat("x", maxArgvPromptBytes+1)
+	req := RunRequest{WorktreePath: dir, LogPath: filepath.Join(dir, "log"), Prompt: prompt}
+	r := NewAgyRunner(AgyOptions{Bin: filepath.Join(dir, "missing")})
+	if _, err := r.Start(context.Background(), req); err == nil {
+		t.Fatal("missing binary succeeded")
+	}
+	check := func() {
+		t.Helper()
+		if files, err := filepath.Glob(filepath.Join(dir, "agy-prompt-*.md")); err != nil || len(files) != 0 {
+			t.Fatalf("spill files = %v, %v", files, err)
+		}
+	}
+	check()
+	r = NewAgyRunner(AgyOptions{Bin: writeFakeScript(t, dir, "agy", "exit 0")})
+	proc, err := r.Start(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proc.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestRunnerAndCodexQueueFilterDaemonCredentials(t *testing.T) {
+	t.Setenv("FORGEJO_TOKEN", "secret")
+	t.Setenv("MATRIX_ACCESS_TOKEN", "secret")
+	t.Setenv("CUSTOM_FORGEJO_TOKEN", "secret")
+	t.Setenv("OTHER", "keep")
+	ctx := childenv.WithSecrets(context.Background(), " $CUSTOM_FORGEJO_TOKEN ")
+	dir := t.TempDir()
+	script := writeFakeScript(t, dir, "codex", `
+test -z "${FORGEJO_TOKEN+x}${MATRIX_ACCESS_TOKEN+x}${CUSTOM_FORGEJO_TOKEN+x}"
+test "$OTHER" = keep
+`)
+	r := NewCodexRunner(CodexOptions{Bin: script})
+	proc, err := r.Start(ctx, RunRequest{WorktreePath: dir, Prompt: "test", ExtraEnv: []string{"FORGEJO_TOKEN=extra"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proc.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Inject(ctx, "thread", dir, "follow up"); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -15,6 +15,7 @@ import (
 )
 
 type mockHandler struct {
+	ConfigHandler
 	statusResp    *StatusResponse
 	detailResp    *TaskDetailResponse
 	logsResp      *LogsResponse

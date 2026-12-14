@@ -107,6 +107,7 @@ type ActionResponse struct {
 
 // Handler defines the daemon control operations exposed over the IPC socket.
 type Handler interface {
+	ConfigHandler
 	Status(ctx context.Context) (*StatusResponse, error)
 	TaskDetail(ctx context.Context, taskID string) (*TaskDetailResponse, error)
 	TaskLogs(ctx context.Context, taskID string, lines int) (*LogsResponse, error)
@@ -135,6 +136,7 @@ type Server struct {
 	closed     bool
 	stopCh     chan struct{}
 	serveDone  chan struct{}
+	closeDone  chan struct{}
 }
 
 // NewServer constructs a new IPC Server bound to socketPath.
@@ -185,6 +187,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.closed = false
 	s.stopCh = make(chan struct{})
 	s.serveDone = make(chan struct{})
+	s.closeDone = make(chan struct{})
 	s.httpServer = &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -221,10 +224,17 @@ func (s *Server) Start(ctx context.Context) error {
 // Close gracefully shuts down the IPC server and removes the Unix socket file.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if !s.started || s.closed {
+	if !s.started {
 		s.mu.Unlock()
 		return nil
 	}
+	done := s.closeDone
+	if s.closed {
+		s.mu.Unlock()
+		<-done
+		return nil
+	}
+	defer close(done)
 	s.closed = true
 	close(s.stopCh)
 	srv := s.httpServer
@@ -291,6 +301,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /tasks/{id}/stop", s.handleStopTask)
 	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
+	s.configRoutes(mux)
 	return mux
 }
 

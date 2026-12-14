@@ -1,0 +1,270 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"unicode"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/config"
+	"forge.lomia.uk/CarbonC/deardev/internal/docs"
+	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
+	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
+	"forge.lomia.uk/CarbonC/deardev/internal/power"
+	"forge.lomia.uk/CarbonC/deardev/internal/runner"
+	"forge.lomia.uk/CarbonC/deardev/internal/settings"
+	"forge.lomia.uk/CarbonC/deardev/internal/store"
+)
+
+type runtimeState struct {
+	settings.Effective
+	runners *runner.Registry
+	docs    *docs.Fetcher
+}
+
+type runtimeContextKey struct{}
+
+func (o *Orchestrator) runtime(ctx context.Context) *runtimeState {
+	if state, ok := ctx.Value(runtimeContextKey{}).(*runtimeState); ok {
+		return state
+	}
+	return o.state.Load()
+}
+
+func (o *Orchestrator) pinRuntime(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(runtimeContextKey{}).(*runtimeState); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimeContextKey{}, o.state.Load())
+}
+
+func (o *Orchestrator) makeRuntimeState(effective settings.Effective) *runtimeState {
+	cfg := effective.Config
+	registry := o.injectedRunners
+	if registry == nil {
+		registry = buildDefaultRegistry(cfg)
+	}
+	fetcher := o.injectedDocs
+	if fetcher == nil {
+		fetcher = docs.NewFetcher(cfg.Docs.RcloneBin, cfg.Docs.GDriveRemote, cfg.Docs.ExportFormat)
+	}
+	return &runtimeState{Effective: effective, runners: registry, docs: fetcher}
+}
+
+func (o *Orchestrator) publishConfig(effective settings.Effective) {
+	previous := o.state.Load().Config
+	o.sem.SetLimit(effective.Config.MaxConcurrentTasks)
+	if !reflect.DeepEqual(previous.Power, effective.Config.Power) {
+		o.power.UpdateOptions(power.OptionsFromConfig(effective.Config.Power))
+	}
+	o.state.Store(o.makeRuntimeState(effective))
+	select {
+	case o.cfgChangedCh <- struct{}{}:
+	default:
+	}
+}
+
+// ReloadConfig re-reads the baseline (when a path is configured) and SQLite overrides.
+func (o *Orchestrator) ReloadConfig(ctx context.Context) error {
+	o.configMu.Lock()
+	defer o.configMu.Unlock()
+	base := o.baseConfig
+	if o.configPath != "" {
+		var err error
+		base, err = config.LoadBase(o.configPath)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+		}
+		current := o.baseConfig
+		if base.DataDir != current.DataDir || base.SocketPath != current.SocketPath ||
+			base.Forgejo.URL != current.Forgejo.URL || base.Forgejo.Token != current.Forgejo.Token ||
+			base.Forgejo.TokenEnv != current.Forgejo.TokenEnv || base.Forgejo.TokenFile != current.Forgejo.TokenFile ||
+			!reflect.DeepEqual(base.Matrix, current.Matrix) {
+			return fmt.Errorf("%w: changing bootstrap or Forgejo/Matrix connection settings requires a daemon restart", ipc.ErrBadRequest)
+		}
+	}
+	effective, err := settings.Load(ctx, base, o.store)
+	if err != nil {
+		return err
+	}
+	o.baseConfig = base
+	o.publishConfig(effective)
+	return nil
+}
+
+func (o *Orchestrator) ConfigShow(_ context.Context, onlyOverrides bool) (*ipc.ConfigShowResponse, error) {
+	state := o.state.Load()
+	response := &ipc.ConfigShowResponse{Entries: config.EffectiveEntries(state.Config, state.Meta, onlyOverrides)}
+	if !onlyOverrides {
+		response.OperationSettings = &ipc.OperationSettings{
+			Docs: state.Config.Docs, Repos: state.Config.Repos, TriggerLabel: state.Config.Forgejo.TriggerLabel,
+		}
+	}
+	return response, nil
+}
+
+func (o *Orchestrator) ConfigGet(_ context.Context, key string) (*config.ConfigEntry, error) {
+	return o.state.Load().ConfigGet(key)
+}
+
+func (o *Orchestrator) ConfigReload(ctx context.Context) (*ipc.ActionResponse, error) {
+	if err := o.ReloadConfig(ctx); err != nil {
+		return nil, err
+	}
+	return &ipc.ActionResponse{OK: true, Message: "Configuration reloaded"}, nil
+}
+
+func (o *Orchestrator) RepoList(_ context.Context) (*ipc.RepoListResponse, error) {
+	return o.state.Load().RepoList(), nil
+}
+
+func updateConfig[T any](ctx context.Context, o *Orchestrator, req T, change func(context.Context, *config.Config, *store.Store, T) (settings.Effective, error), message string) (*ipc.ActionResponse, error) {
+	o.configMu.Lock()
+	defer o.configMu.Unlock()
+	effective, err := change(ctx, o.baseConfig, o.store, req)
+	if err != nil {
+		return nil, err
+	}
+	o.publishConfig(effective)
+	return &ipc.ActionResponse{OK: true, Message: message}, nil
+}
+
+func (o *Orchestrator) ConfigSet(ctx context.Context, req ipc.ConfigSetRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.SetConfig, "Configuration override set")
+}
+
+func (o *Orchestrator) ConfigUnset(ctx context.Context, req ipc.ConfigKeyRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.UnsetConfig, "Configuration override cleared")
+}
+
+func (o *Orchestrator) RepoAdd(ctx context.Context, req ipc.RepoAddRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.AddRepo, "Repository added")
+}
+
+func (o *Orchestrator) RepoSet(ctx context.Context, req ipc.RepoSetRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.SetRepo, "Repository updated")
+}
+
+func (o *Orchestrator) RepoRemove(ctx context.Context, req ipc.RepoTargetRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.RemoveRepo, "Repository removed")
+}
+
+func (o *Orchestrator) RepoReset(ctx context.Context, req ipc.RepoTargetRequest) (*ipc.ActionResponse, error) {
+	return updateConfig(ctx, o, req, settings.ResetRepo, "Repository override cleared")
+}
+
+func (o *Orchestrator) handleMatrixConfig(ctx context.Context, cmd matrix.Command) (string, error) {
+	var resp *ipc.ActionResponse
+	var err error
+	switch cmd.ConfigAction {
+	case "show":
+		show, _ := o.ConfigShow(ctx, false)
+		var lines []string
+		for _, entry := range show.Entries {
+			if entry.Source == "db" || entry.Key == "default_agent" || entry.Key == "max_concurrent_tasks" ||
+				entry.Key == "power.enabled" || entry.Key == "forgejo.poll_interval" {
+				lines = append(lines, formatMatrixConfigEntry(entry))
+			}
+		}
+		return strings.Join(lines, "\n"), nil
+	case "get":
+		entry, err := o.ConfigGet(ctx, cmd.Target)
+		if err != nil {
+			return "", err
+		}
+		return formatMatrixConfigEntry(*entry), nil
+	case "set":
+		value := cmd.Note
+		if strings.HasPrefix(cmd.Target, "prompts.") || strings.HasPrefix(cmd.Target, "forgejo.label_templates.") {
+			value, err = o.matrixPromptSpec(o.runtime(ctx).Config, value)
+			if err != nil {
+				return "", err
+			}
+		}
+		resp, err = o.ConfigSet(ctx, ipc.ConfigSetRequest{Key: cmd.Target, Value: value})
+	case "unset":
+		resp, err = o.ConfigUnset(ctx, ipc.ConfigKeyRequest{Key: cmd.Target})
+	case "reload":
+		resp, err = o.ConfigReload(ctx)
+	default:
+		return "", ipc.ErrBadRequest
+	}
+	if err != nil {
+		return "", err
+	}
+	return resp.Message, nil
+}
+
+func formatMatrixConfigEntry(entry config.ConfigEntry) string {
+	return fmt.Sprintf("%s = %s [%s]", entry.Key, entry.Value, entry.Source)
+}
+
+// matrixPromptSpec authorizes filesystem paths before handing them to the template loader.
+func (o *Orchestrator) matrixPromptSpec(cfg *config.Config, spec string) (string, error) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" || cfg.HasPromptPreset(trimmed) {
+		return spec, nil
+	}
+
+	startsPath := filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "./") ||
+		strings.HasPrefix(trimmed, "../") || strings.HasPrefix(trimmed, "~/")
+	singleToken := strings.IndexFunc(trimmed, unicode.IsSpace) < 0
+	pathLike := startsPath || singleToken && strings.ContainsAny(trimmed, "/\\")
+	inline := strings.Contains(trimmed, "{{") || strings.ContainsAny(trimmed, "\r\n")
+	if inline && !pathLike {
+		return spec, nil
+	}
+
+	deny := func() (string, error) {
+		return "", fmt.Errorf("%w: Matrix prompt requires a configured preset, an inline template, or a regular file inside the configuration prompts directory", ipc.ErrBadRequest)
+	}
+	if inline {
+		return deny()
+	}
+	cfgDir, err := filepath.Abs(filepath.Dir(config.ResolveConfigPath(o.configPath)))
+	if err != nil {
+		return deny()
+	}
+	cfgDir, err = filepath.EvalSymlinks(cfgDir)
+	if err != nil {
+		return deny()
+	}
+	root := filepath.Join(cfgDir, "prompts")
+	if strings.HasPrefix(trimmed, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return deny()
+		}
+		trimmed = filepath.Join(home, trimmed[2:])
+	}
+	if !filepath.IsAbs(trimmed) {
+		base := root
+		if strings.HasPrefix(filepath.Clean(trimmed), "prompts"+string(filepath.Separator)) {
+			base = cfgDir
+		}
+		trimmed = filepath.Join(base, trimmed)
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return deny()
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil || strings.Contains(resolved, "{{") || strings.ContainsAny(resolved, "\r\n") {
+		return deny()
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return deny()
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return deny()
+	}
+	if err := runner.ValidateTemplate(resolved); err != nil {
+		return "", fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+	}
+	return resolved, nil
+}

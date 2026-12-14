@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -58,6 +57,8 @@ func main() {
 		newIssueCmd(),
 		newShutdownCmd(),
 		newDoctorCmd(),
+		newConfigCmd(),
+		newRepoCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -66,7 +67,7 @@ func main() {
 }
 
 func loadConfig() (*config.Config, error) {
-	cfg, err := config.Load(cfgPath)
+	cfg, err := config.LoadBase(cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("load config %s: %w", cfgPath, err)
 	}
@@ -82,44 +83,7 @@ func newDaemonCmd() *cobra.Command {
 		Use:   "daemon",
 		Short: "Start the background deardev daemon",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig()
-			if err != nil {
-				return err
-			}
-
-			dbPath := filepath.Join(cfg.DataDir, "state.db")
-			st, err := store.Open(dbPath)
-			if err != nil {
-				return fmt.Errorf("open state db: %w", err)
-			}
-			defer st.Close()
-
-			var fjClient *forgejo.Client
-			if strings.TrimSpace(cfg.Forgejo.URL) != "" {
-				tok, err := cfg.ForgejoToken()
-				if err != nil {
-					return fmt.Errorf("resolve forgejo token: %w", err)
-				}
-				fjClient = forgejo.NewClient(cfg.Forgejo.URL, tok)
-			}
-
-			var mxClient *matrix.Client
-			if cfg.Matrix.Enabled {
-				tok, err := cfg.MatrixToken()
-				if err != nil {
-					return fmt.Errorf("resolve matrix token: %w", err)
-				}
-				mxClient = matrix.NewClient(cfg.Matrix.HomeserverURL, tok, cfg.Matrix.RoomID, cfg.Matrix.AllowedUsers)
-			}
-
-			logger := log.New(os.Stderr, "[deardev] ", log.LstdFlags)
-			orch, err := orchestrator.New(orchestrator.Options{
-				Config:  cfg,
-				Store:   st,
-				Forgejo: fjClient,
-				Matrix:  mxClient,
-				Logger:  logger,
-			})
+			cfg, err := config.LoadBase(cfgPath)
 			if err != nil {
 				return err
 			}
@@ -127,8 +91,48 @@ func newDaemonCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			logger.Printf("deardev daemon v%s starting (repos=%d, max_concurrent=%d)", version, len(cfg.Repos), cfg.MaxConcurrentTasks)
-			return orch.Run(ctx)
+			return orchestrator.WithDaemonLock(ctx, cfg.DataDir, func(ctx context.Context) error {
+				dbPath := stateDBPath(cfg)
+				st, err := store.Open(dbPath)
+				if err != nil {
+					return fmt.Errorf("open state db: %w", err)
+				}
+				defer st.Close()
+
+				var fjClient *forgejo.Client
+				if strings.TrimSpace(cfg.Forgejo.URL) != "" {
+					tok, err := cfg.ForgejoToken()
+					if err != nil {
+						return fmt.Errorf("resolve forgejo token: %w", err)
+					}
+					fjClient = forgejo.NewClient(cfg.Forgejo.URL, tok)
+				}
+
+				var mxClient *matrix.Client
+				if cfg.Matrix.Enabled {
+					tok, err := cfg.MatrixToken()
+					if err != nil {
+						return fmt.Errorf("resolve matrix token: %w", err)
+					}
+					mxClient = matrix.NewClient(cfg.Matrix.HomeserverURL, tok, cfg.Matrix.RoomID, cfg.Matrix.AllowedUsers)
+				}
+
+				logger := log.New(os.Stderr, "[deardev] ", log.LstdFlags)
+				orch, err := orchestrator.New(orchestrator.Options{
+					Config:     cfg,
+					ConfigPath: config.ResolveConfigPath(cfgPath),
+					Store:      st,
+					Forgejo:    fjClient,
+					Matrix:     mxClient,
+					Logger:     logger,
+				})
+				if err != nil {
+					return err
+				}
+
+				logger.Printf("deardev daemon v%s starting", version)
+				return orch.Run(ctx)
+			})
 		},
 	}
 }
@@ -458,7 +462,7 @@ func newDocCmd() *cobra.Command {
 			rcloneBin := "rclone"
 			gdriveRemote := "gdrive"
 			exportFmt := "md,xlsx,pptx,svg"
-			if cfg, err := config.Load(cfgPath); err == nil {
+			if cfg, err := loadOperationConfig(cmd.Context()); err == nil {
 				rcloneBin = cfg.Docs.RcloneBin
 				gdriveRemote = cfg.Docs.GDriveRemote
 				exportFmt = cfg.Docs.ExportFormat
@@ -499,7 +503,7 @@ func newIssueCmd() *cobra.Command {
 		Use:   "new",
 		Short: "Draft a clean Forgejo issue in $EDITOR (nvim) and submit it",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig()
+			cfg, err := loadOperationConfig(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -635,7 +639,7 @@ func newShutdownCmd() *cobra.Command {
 		Use:   "shutdown",
 		Short: "Check machine activity and safely power off (or arm shutdown-when-idle / after a task)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig()
+			cfg, err := config.LoadBase(cfgPath)
 			if err != nil {
 				return err
 			}
@@ -675,22 +679,18 @@ func newShutdownCmd() *cobra.Command {
 				return fmt.Errorf("cannot reach deardev daemon at %s: %w", cfg.SocketPath, err)
 			}
 
+			cfg, err = loadEffectiveConfig(ctx)
+			if err != nil {
+				return err
+			}
+
 			if !config.BoolVal(cfg.Power.Enabled, true) && !dryRun {
 				return errors.New("power guard is disabled in config")
 			}
 
-			guard := power.NewGuard(power.Options{
-				Enabled:             config.BoolVal(cfg.Power.Enabled, true),
-				GracePeriod:         cfg.Power.GracePeriod.Std(),
-				IdleThreshold:       cfg.Power.IdleThreshold.Std(),
-				CheckSSH:            config.BoolVal(cfg.Power.CheckSSH, true),
-				CheckDesktopIdle:    config.BoolVal(cfg.Power.CheckDesktopIdle, true),
-				WatchProcesses:      cfg.Power.WatchProcesses,
-				PreShutdownCheckCmd: cfg.Power.PreShutdownCheckCmd,
-				PoweroffCmd:         cfg.Power.PoweroffCmd,
-				AllowAgentShutdown:  cfg.Power.AllowAgentShutdown,
-				NotifyDesktop:       config.BoolVal(cfg.Power.NotifyDesktop, true),
-			}, nil, nil)
+			powerOpts := power.OptionsFromConfig(cfg.Power)
+			guard := power.NewGuard(powerOpts, nil, nil)
+			guard.UpdateOptions(powerOpts)
 
 			if dryRun {
 				report := guard.CheckActivity(ctx, "", os.Getpid())
@@ -768,11 +768,19 @@ func newDoctorCmd() *cobra.Command {
 				fmt.Printf("[%s] %-16s %s\n", badge, name, detail)
 			}
 
-			cfg, cfgErr := config.Load(cfgPath)
+			cfg, cfgErr := loadEffectiveConfig(ctx)
 			if cfgErr != nil {
-				check("config", false, fmt.Sprintf("%s (%v)", cfgPath, cfgErr))
+				check("on-disk config", false, fmt.Sprintf("%s (%v)", cfgPath, cfgErr))
 			} else {
-				check("config", true, fmt.Sprintf("%s (%d repos)", cfgPath, len(cfg.Repos)))
+				check("on-disk config", true, fmt.Sprintf("%s (%d repos)", cfgPath, len(cfg.Repos)))
+			}
+
+			if base, err := config.LoadBase(cfgPath); err == nil {
+				if _, err := newIPCClient(base).Status(ctx); err == nil {
+					check("daemon", true, "reachable at "+base.SocketPath)
+				} else {
+					check("daemon", false, fmt.Sprintf("unreachable at %s (%v)", base.SocketPath, err))
+				}
 			}
 
 			for _, bin := range []string{"git", "rclone", "agy", "codex", "opencode"} {

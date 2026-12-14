@@ -292,3 +292,25 @@ func TestManager_LocalOnlyRepoAndExistingLocalBranch(t *testing.T) {
 		t.Fatalf("CommitCountAhead = %d, err = %v, want 0", ahead, err)
 	}
 }
+
+func TestRejectForeignAndOrphanedWorktrees(t *testing.T) {
+	ctx := context.Background()
+	a, b := t.TempDir(), t.TempDir()
+	runGitCmd(t, a, "init", "-b", "main")
+	runGitCmd(t, b, "init", "-b", "main")
+	m := NewManager()
+	if _, err := m.EnsureWorktree(ctx, a, b, "issue-1", "main", ""); err == nil || !strings.Contains(err.Error(), "different repository") {
+		t.Fatalf("EnsureWorktree accepted a foreign repo: %v", err)
+	}
+	orphan := t.TempDir()
+	file := filepath.Join(orphan, "user-file")
+	if err := os.WriteFile(file, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RemoveWorktree(ctx, a, orphan); err == nil {
+		t.Fatal("removed an unregistered directory")
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "keep me" {
+		t.Fatalf("orphaned worktree file = %q, %v", got, err)
+	}
+}

@@ -318,10 +318,10 @@ func TestCheckActivity_LoginctlSSHAndDesktopIdle(t *testing.T) {
 			wantIdle: true,
 		},
 		{
-			name:     "loginctl unavailable degrades gracefully",
-			opts:     Options{Enabled: true, CheckSSH: true, CheckDesktopIdle: true},
-			listErr:  exec.ErrNotFound,
-			wantIdle: true,
+			name:           "loginctl unavailable blocks shutdown",
+			opts:           Options{Enabled: true, CheckSSH: true, CheckDesktopIdle: true},
+			listErr:        exec.ErrNotFound,
+			wantSubstrings: []string{"loginctl is unavailable"},
 		},
 	}
 
@@ -424,7 +424,7 @@ func TestHandle_DryRunDoesNotMutateState(t *testing.T) {
 		return []string{"task-1"}, nil
 	}, rec)
 
-	res := g.Handle(context.Background(), Request{DryRun: true, WhenIdle: true})
+	res := g.Handle(context.Background(), Request{DryRun: true})
 	if !res.Accepted || !res.Busy || len(res.Reasons) != 1 {
 		t.Fatalf("unexpected dry-run result: %+v", res)
 	}
@@ -768,5 +768,90 @@ func TestCheckPoweroffPermission(t *testing.T) {
 	}
 	if !strings.Contains(msg, "systemctl at /usr/bin/systemctl") {
 		t.Fatalf("expected partial systemctl info, got %q", msg)
+	}
+}
+
+func TestUpdateOptionsConcurrent(t *testing.T) {
+	g := newTestGuard(Options{Enabled: true, GracePeriod: time.Hour}, nil, &testRecorder{})
+	defer g.Close()
+	ctx := context.Background()
+	if result := g.Handle(ctx, Request{Force: true}); !result.Accepted {
+		t.Fatalf("initial countdown = %+v", result)
+	}
+	g.UpdateOptions(Options{Enabled: false})
+	if state := g.State(); state.CountdownActive || state.WhenIdleArmed {
+		t.Fatalf("disabled guard still armed: %+v", state)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 100 {
+			watch := []string{"example"}
+			g.UpdateOptions(Options{Enabled: i%2 == 0, WatchProcesses: watch, GracePeriod: time.Hour})
+			watch[0] = "modified after update"
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			g.CheckActivity(ctx, "", 0)
+			g.TickWhenIdle(ctx)
+			g.State()
+		}
+	})
+	wg.Wait()
+	if got := g.options().WatchProcesses[0]; got != "example" {
+		t.Fatalf("guard retained caller-owned process list: %s", got)
+	}
+}
+
+func TestAuthorizedAgentShutdownRespectsCancellationGeneration(t *testing.T) {
+	ctx := context.Background()
+	g := newTestGuard(Options{Enabled: true}, func(context.Context, string) ([]string, error) {
+		return []string{"busy task"}, nil
+	}, newTestRecorder())
+	t.Cleanup(g.Close)
+	gen := g.CancelGen()
+	req := Request{WhenIdle: true, FromTask: "task", Source: "agent:task", ExpectedCancelGen: &gen}
+	if res := g.Handle(ctx, req); res.Accepted {
+		t.Fatalf("unauthorized agent accepted: %+v", res)
+	}
+	req.AuthorizedAgent = true
+	if res := g.Handle(ctx, req); !res.ArmedWhenIdle {
+		t.Fatalf("authorized agent denied: %+v", res)
+	}
+	g.Handle(ctx, Request{Cancel: true})
+	if got := g.CancelGen(); got != gen+1 {
+		t.Fatalf("cancel generation = %d, want %d", got, gen+1)
+	}
+	if res := g.Handle(ctx, req); res.Accepted || g.State().WhenIdleArmed {
+		t.Fatalf("stale intent rearmed shutdown: %+v", res)
+	}
+}
+
+func TestCountdownDoesNotWaitForNotifier(t *testing.T) {
+	notified, release := make(chan struct{}), make(chan struct{})
+	rec := newTestRecorder()
+	g := newTestGuard(Options{Enabled: true, GracePeriod: 20 * time.Millisecond}, nil, rec)
+	g.notifier = func(ctx context.Context, plain, html string) {
+		if strings.Contains(plain, "will power off") {
+			close(notified)
+			<-release
+		}
+	}
+	defer g.Close()
+	defer close(release)
+	if res := g.Handle(context.Background(), Request{Force: true}); !res.Accepted {
+		t.Fatalf("request = %+v", res)
+	}
+	select {
+	case <-notified:
+	case <-time.After(time.Second):
+		t.Fatal("countdown notification did not start")
+	}
+	deadline := time.Now().Add(time.Second)
+	for rec.poweroffCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if rec.poweroffCount() != 1 {
+		t.Fatal("slow notifier delayed poweroff")
 	}
 }

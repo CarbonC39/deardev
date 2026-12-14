@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -82,6 +83,7 @@ type Supplement struct {
 
 // Store provides SQLite-backed persistence for tasks, runs, supplements, and key-value state.
 type Store struct {
+	overrideQueries
 	db *sql.DB
 }
 
@@ -92,7 +94,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, errors.New("dbPath must not be empty")
 	}
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create db parent dir: %w", err)
 		}
 	}
@@ -109,12 +111,19 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
 	}
 
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("secure sqlite file: %w", err)
+		}
+	}
+
 	if _, err := db.Exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, overrideQueries: overrideQueries{db}}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
@@ -192,6 +201,20 @@ CREATE TABLE IF NOT EXISTS supplements (
 
 CREATE INDEX IF NOT EXISTS idx_supplements_pending ON supplements(task_id, consumed, id ASC);
 
+CREATE TABLE IF NOT EXISTS config_overrides (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_overrides (
+	name_key TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	payload TEXT NOT NULL DEFAULT '{}',
+	deleted INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS kv (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL,
@@ -266,8 +289,15 @@ func (s *Store) migrateShortIDs() error {
 
 // MakeTaskID builds a deterministic, owner-qualified task ID such as "CarbonC-deardev-42".
 func MakeTaskID(repo string, issueNum int) string {
-	sanitized := strings.ReplaceAll(strings.TrimSpace(repo), "/", "-")
-	return fmt.Sprintf("%s-%d", sanitized, issueNum)
+	owner, name, _ := strings.Cut(strings.ToLower(strings.TrimSpace(repo)), "/")
+	digest := sha256.Sum256([]byte(owner + "\x00" + name))
+	slug := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' {
+			return r
+		}
+		return '-'
+	}, owner+"/"+name)
+	return fmt.Sprintf("%s-%x-%d", slug[:min(len(slug), 120)], digest[:8], issueNum)
 }
 
 // MakeTaskID builds a deterministic, owner-qualified task ID.
@@ -375,6 +405,16 @@ const taskSelectCols = `
 	created_at, updated_at, started_at, finished_at
 `
 
+func (s *Store) SetTaskSession(ctx context.Context, id, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE tasks SET session_id = ? WHERE id = ?", sessionID, id)
+	return err
+}
+
+func (s *Store) EnableTaskAutoShutdown(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE tasks SET auto_shutdown = 1 WHERE id = ?", id)
+	return err
+}
+
 // GetTaskByShortID fetches a task by its stable numeric short_id.
 func (s *Store) GetTaskByShortID(ctx context.Context, shortID int64) (*Task, error) {
 	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE short_id = ?`
@@ -412,6 +452,16 @@ func (s *Store) GetTaskByRepoIssue(ctx context.Context, repo string, issueNum in
 		return nil, fmt.Errorf("get task %s#%d: %w", repo, issueNum, err)
 	}
 	return t, nil
+}
+
+func (s *Store) ListReviewTasksByRepo(ctx context.Context, repo string) ([]*Task, error) {
+	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE AND status = 'review' AND pr_number > 0 ORDER BY updated_at DESC`
+	rows, err := s.db.QueryContext(ctx, q, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTasks(rows)
 }
 
 // ListTasks returns tasks ordered by updated_at DESC. If limit > 0, at most limit tasks are returned.
@@ -544,6 +594,45 @@ func (s *Store) EnqueueSupplement(ctx context.Context, taskID, kind, content str
 
 // PopPendingSupplements atomically consumes and returns all pending supplements for taskID ordered by id ASC.
 func (s *Store) PopPendingSupplements(ctx context.Context, taskID string) ([]*Supplement, error) {
+	return s.takePendingSupplements(ctx, taskID, 1)
+}
+
+// Values 0 and 1 retain their original pending and delivered meanings.
+func (s *Store) ClaimPendingSupplements(ctx context.Context, taskID string) ([]*Supplement, error) {
+	return s.takePendingSupplements(ctx, taskID, 2)
+}
+
+func (s *Store) AckSupplements(ctx context.Context, ids []int64) error {
+	return s.updateClaims(ctx, ids, 1)
+}
+
+func (s *Store) ReleaseSupplements(ctx context.Context, ids []int64) error {
+	return s.updateClaims(ctx, ids, 0)
+}
+
+func (s *Store) updateClaims(ctx context.Context, ids []int64, state int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, "UPDATE supplements SET consumed = ? WHERE consumed = 2 AND id = ?", state, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RecoverClaimedSupplements(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE supplements SET consumed = 0 WHERE consumed = 2")
+	return err
+}
+
+func (s *Store) takePendingSupplements(ctx context.Context, taskID string, state int) ([]*Supplement, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx for pop supplements: %w", err)
@@ -577,7 +666,7 @@ ORDER BY id ASC
 			_ = rows.Close()
 			return nil, fmt.Errorf("parse supplement created_at: %w", err)
 		}
-		sup.Consumed = true
+		sup.Consumed = state == 1
 		if sup.ID > maxID {
 			maxID = sup.ID
 		}
@@ -590,8 +679,8 @@ ORDER BY id ASC
 	_ = rows.Close()
 
 	if len(items) > 0 {
-		const updQ = `UPDATE supplements SET consumed = 1 WHERE task_id = ? AND consumed = 0 AND id <= ?`
-		if _, err := tx.ExecContext(ctx, updQ, taskID, maxID); err != nil {
+		const updQ = `UPDATE supplements SET consumed = ? WHERE task_id = ? AND consumed = 0 AND id <= ?`
+		if _, err := tx.ExecContext(ctx, updQ, state, taskID, maxID); err != nil {
 			return nil, fmt.Errorf("mark supplements consumed for %s: %w", taskID, err)
 		}
 	}
@@ -627,6 +716,26 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		return fmt.Errorf("set kv %q: %w", key, err)
 	}
 	return nil
+}
+
+// MigrateLabelKeys copies legacy history to the first primary label atomically.
+func (s *Store) MigrateLabelKeys(ctx context.Context, marker, oldInit, oldSeen, newInit, newSeen string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, pair := range [][2]string{{oldSeen, newSeen}, {oldInit, newInit}} {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO kv(key,value,updated_at)
+   SELECT ?, value, updated_at FROM kv WHERE key = ?
+   AND NOT EXISTS (SELECT 1 FROM kv WHERE key IN (?, ?))`, pair[1], pair[0], marker, newInit); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO kv(key,value,updated_at) VALUES (?, '1', ?)`, marker, formatTime(time.Now().UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type rowScanner interface {

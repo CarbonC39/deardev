@@ -242,10 +242,8 @@ func (c *Client) RunSyncLoop(
 		if self := c.getSelfUserID(); self != "" && evt.Sender == self {
 			return
 		}
-		if len(c.allowedUsers) > 0 {
-			if _, ok := c.allowedUsers[evt.Sender]; !ok {
-				return
-			}
+		if !c.isAllowedSender(evt.Sender) {
+			return
 		}
 		if evt.ID != "" && !c.markEventSeen(evt.ID) {
 			return
@@ -282,6 +280,11 @@ func (c *Client) RunSyncLoop(
 		return ctx.Err()
 	}
 	return err
+}
+
+func (c *Client) isAllowedSender(sender id.UserID) bool {
+	_, ok := c.allowedUsers[sender]
+	return ok
 }
 
 func (c *Client) markEventSeen(eventID id.EventID) bool {

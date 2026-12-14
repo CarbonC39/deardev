@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // Slugify converts a title into a lowercase ASCII kebab-case slug.
@@ -119,6 +121,15 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 	unlock := m.lockRepo(repoPath)
 	defer unlock()
 
+	_, pathErr := os.Lstat(worktreePath)
+	if pathErr == nil {
+		if err := m.verifyOwnership(ctx, repoPath, worktreePath); err != nil {
+			return false, err
+		}
+	} else if !errors.Is(pathErr, os.ErrNotExist) {
+		return false, pathErr
+	}
+
 	hasOrigin, err := m.hasRemote(ctx, repoPath, "origin")
 	if err != nil {
 		return false, err
@@ -129,13 +140,15 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 		}
 	}
 
-	if m.isValidWorktree(ctx, worktreePath) {
+	if pathErr == nil {
 		// Verify HEAD is still on the expected branch when resuming.
-		if curBranch, err := m.runGit(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-			if strings.TrimSpace(curBranch) != branch {
-				if _, coErr := m.runGit(ctx, worktreePath, "checkout", branch); coErr != nil {
-					return false, fmt.Errorf("existing worktree %s is on %q instead of %q: %w", worktreePath, strings.TrimSpace(curBranch), branch, coErr)
-				}
+		curBranch, err := m.runGit(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(curBranch) != branch {
+			if _, err := m.runGit(ctx, worktreePath, "checkout", branch); err != nil {
+				return false, fmt.Errorf("existing worktree %s is on %q instead of %q: %w", worktreePath, strings.TrimSpace(curBranch), branch, err)
 			}
 		}
 		return false, nil
@@ -144,7 +157,7 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 	// Prune stale worktree registrations before adding.
 	_, _ = m.runGit(ctx, repoPath, "worktree", "prune")
 
-	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o700); err != nil {
 		return false, fmt.Errorf("create worktree parent dir: %w", err)
 	}
 
@@ -175,6 +188,7 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 func runBootstrap(ctx context.Context, worktreePath, bootstrapCmd string) error {
 	cmd := exec.Command("sh", "-c", bootstrapCmd)
 	cmd.Dir = worktreePath
+	cmd.Env = childenv.Filter(ctx, cmd.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -201,6 +215,31 @@ func runBootstrap(ctx context.Context, worktreePath, bootstrapCmd string) error 
 		<-done
 		return fmt.Errorf("bootstrap command cancelled: %w", ctx.Err())
 	}
+}
+
+func (m *Manager) verifyOwnership(ctx context.Context, repoPath, worktreePath string) error {
+	if !m.isValidWorktree(ctx, worktreePath) {
+		return fmt.Errorf("invalid worktree %s", worktreePath)
+	}
+	commonDir := func(path string) (string, error) {
+		dir, err := m.runGit(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(strings.TrimSpace(dir))
+	}
+	want, err := commonDir(repoPath)
+	if err != nil {
+		return err
+	}
+	got, err := commonDir(worktreePath)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("worktree %s belongs to a different repository", worktreePath)
+	}
+	return nil
 }
 
 func (m *Manager) isValidWorktree(ctx context.Context, worktreePath string) bool {
@@ -383,27 +422,17 @@ func (m *Manager) PushBranch(ctx context.Context, worktreePath, branch string) e
 	return nil
 }
 
-// RemoveWorktree unlinks .deardev-docs, removes the git worktree, and prunes stale entries.
+// RemoveWorktree removes a clean registered git worktree and prunes stale entries.
 func (m *Manager) RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
 	unlock := m.lockRepo(repoPath)
 	defer unlock()
 
-	if _, err := os.Stat(worktreePath); err == nil {
-		linkPath := filepath.Join(worktreePath, ".deardev-docs")
-		if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			if err := os.Remove(linkPath); err != nil {
-				return fmt.Errorf("remove docs symlink %s: %w", linkPath, err)
-			}
+	if _, err := os.Lstat(worktreePath); err == nil {
+		if err := m.verifyOwnership(ctx, repoPath, worktreePath); err != nil {
+			return err
 		}
-		if _, err := m.runGit(ctx, repoPath, "worktree", "remove", "--force", worktreePath); err != nil {
-			// Handle orphaned/unregistered directories cleanly if git no longer tracks worktreePath.
-			if !m.isValidWorktree(ctx, worktreePath) {
-				if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
-					return fmt.Errorf("remove orphaned worktree dir %s: %w", worktreePath, rmErr)
-				}
-			} else {
-				return fmt.Errorf("remove worktree %s: %w", worktreePath, err)
-			}
+		if _, err := m.runGit(ctx, repoPath, "worktree", "remove", worktreePath); err != nil {
+			return fmt.Errorf("remove worktree %s: %w", worktreePath, err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect worktree %s: %w", worktreePath, err)
