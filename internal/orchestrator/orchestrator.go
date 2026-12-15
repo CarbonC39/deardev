@@ -53,11 +53,12 @@ type activeExecution struct {
 	mu            sync.Mutex
 	proc          *runner.RunningProcess
 	runner        runner.Runner
-	stopRequested bool
-	steerPending  bool
-	agentShutdown *uint64
-	afterShutdown bool
-	finishing     bool
+	stopRequested   bool
+	steerPending    bool
+	agentShutdown   *uint64
+	autoShutdownGen *uint64
+	afterShutdown   bool
+	finishing       bool
 }
 
 // Orchestrator coordinates Forgejo polling, Matrix commands, git worktrees,
@@ -2205,6 +2206,14 @@ func (o *Orchestrator) executeTask(
 			t.AutoShutdown = true
 		}
 	}
+	if t.AutoShutdown {
+		gen := o.power.CancelGen()
+		ex.mu.Lock()
+		if ex.autoShutdownGen == nil {
+			ex.autoShutdownGen = &gen
+		}
+		ex.mu.Unlock()
+	}
 
 	startTime := time.Now().UTC()
 	t.Status = store.StatusRunning
@@ -2569,13 +2578,19 @@ func (o *Orchestrator) prepareSuccess(ctx context.Context, repoCfg *config.RepoC
 func (o *Orchestrator) finalizeSuccess(ctx context.Context, t *store.Task, elapsed time.Duration, ex *activeExecution) {
 	ex.mu.Lock()
 	shutdownGen := ex.agentShutdown
+	autoGen := ex.autoShutdownGen
 	ex.mu.Unlock()
 	o.notifyTaskCompleted(ctx, t, elapsed)
-	if shutdownGen != nil {
+	switch {
+	case shutdownGen != nil:
 		o.power.Handle(ctx, power.Request{
 			WhenIdle: true, AuthorizedAgent: true, ExpectedCancelGen: shutdownGen, Source: "agent:" + t.ID,
 		})
-	} else {
+	case autoGen != nil:
+		o.power.Handle(ctx, power.Request{
+			WhenIdle: true, ExpectedCancelGen: autoGen, Source: "auto-shutdown:" + t.ID,
+		})
+	default:
 		o.power.TickWhenIdle(ctx)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
 	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
 	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
+	"forge.lomia.uk/CarbonC/deardev/internal/power"
 	"forge.lomia.uk/CarbonC/deardev/internal/runner"
 	"forge.lomia.uk/CarbonC/deardev/internal/store"
 )
@@ -324,5 +325,18 @@ func TestReviewFixRegressions(t *testing.T) {
 	defer o.releaseCleaning(task.ID)
 	if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: "late note"}); !errors.Is(err, ipc.ErrBadRequest) {
 		t.Fatalf("expected append rejection while cleaning, got %v", err)
+	}
+
+	// AutoShutdown fallback arms WhenIdle on completion, and respects prior cancel.
+	gen := o.power.CancelGen()
+	ex := &activeExecution{autoShutdownGen: &gen}
+	o.finalizeSuccess(ctx, task, 0, ex)
+	if !o.power.State().WhenIdleArmed {
+		t.Fatal("expected auto-shutdown fallback to arm WhenIdle")
+	}
+	o.power.Handle(ctx, power.Request{Cancel: true, Source: "test"})
+	o.finalizeSuccess(ctx, task, 0, ex)
+	if o.power.State().WhenIdleArmed {
+		t.Fatal("expected cancelled auto-shutdown fallback to stay disarmed")
 	}
 }

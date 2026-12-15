@@ -616,11 +616,13 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		"Closes #12",
 		"`deardev/issue-12`",
 		"`main`",
-		`deardev shutdown --from-task "$DEARDEV_TASK_ID"`,
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, full)
 		}
+	}
+	if strings.Contains(full, "deardev shutdown") {
+		t.Errorf("BuildInitialPrompt should not nudge agent to run shutdown:\n%s", full)
 	}
 
 	minimal := BuildInitialPrompt(InitialPromptInput{

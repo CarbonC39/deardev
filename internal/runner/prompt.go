@@ -163,9 +163,6 @@ func BuildInitialPrompt(in InitialPromptInput) string {
 	} else if in.BaseBranch != "" {
 		fmt.Fprintf(&b, "- Open or update a PR targeting `%s`.\n", in.BaseBranch)
 	}
-	if in.AutoShutdownHint {
-		b.WriteString("- When finished, you may run `deardev shutdown --from-task \"$DEARDEV_TASK_ID\"`.\n")
-	}
 
 	return strings.TrimSpace(b.String()) + "\n"
 }
