@@ -30,6 +30,7 @@ type ConfigSetRequest struct {
 }
 
 type RepoEntry struct {
+	DefaultBase    string `json:"default_base"`
 	Alias          string `json:"alias"`
 	Name           string `json:"name"`
 	LocalPath      string `json:"local_path"`
@@ -198,4 +199,73 @@ func (c *Client) RepoReset(ctx context.Context, req RepoTargetRequest) (*ActionR
 		return nil, err
 	}
 	return &resp, nil
+}
+
+type TemplateEntry struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+	Body   string `json:"body,omitempty"`
+}
+
+type TemplateListResponse struct {
+	Templates []TemplateEntry `json:"templates"`
+}
+
+type TemplateSaveRequest struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Body string `json:"body"`
+}
+
+type TemplateRemoveRequest struct {
+	Name string `json:"name"`
+}
+
+type TemplateHandler interface {
+	TemplateList(context.Context) (*TemplateListResponse, error)
+	TemplateGet(context.Context, string) (*TemplateEntry, error)
+	TemplateSave(context.Context, TemplateSaveRequest) (*ActionResponse, error)
+	TemplateRemove(context.Context, TemplateRemoveRequest) (*ActionResponse, error)
+}
+
+func (s *Server) templateRoutes(mux *http.ServeMux) {
+	h, ok := s.handler.(TemplateHandler)
+	if !ok {
+		return
+	}
+	mux.HandleFunc("GET /templates", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := h.TemplateList(r.Context())
+		writeConfigResponse(w, resp, err)
+	})
+	mux.HandleFunc("GET /templates/get", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := h.TemplateGet(r.Context(), r.URL.Query().Get("name"))
+		writeConfigResponse(w, resp, err)
+	})
+	mux.HandleFunc("POST /templates/save", jsonAction(h.TemplateSave))
+	mux.HandleFunc("POST /templates/rm", jsonAction(h.TemplateRemove))
+}
+
+func (c *Client) TemplateList(ctx context.Context) (*TemplateListResponse, error) {
+	var resp TemplateListResponse
+	err := c.doJSON(ctx, http.MethodGet, "/templates", nil, &resp)
+	return &resp, err
+}
+
+func (c *Client) TemplateGet(ctx context.Context, name string) (*TemplateEntry, error) {
+	var resp TemplateEntry
+	err := c.doJSON(ctx, http.MethodGet, "/templates/get?name="+url.QueryEscape(name), nil, &resp)
+	return &resp, err
+}
+
+func (c *Client) TemplateSave(ctx context.Context, req TemplateSaveRequest) (*ActionResponse, error) {
+	var resp ActionResponse
+	err := c.doJSON(ctx, http.MethodPost, "/templates/save", req, &resp)
+	return &resp, err
+}
+
+func (c *Client) TemplateRemove(ctx context.Context, req TemplateRemoveRequest) (*ActionResponse, error) {
+	var resp ActionResponse
+	err := c.doJSON(ctx, http.MethodPost, "/templates/rm", req, &resp)
+	return &resp, err
 }

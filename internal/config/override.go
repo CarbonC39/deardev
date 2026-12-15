@@ -20,6 +20,8 @@ func (c *Config) Clone() *Config {
 	out.Forgejo.AllowedAuthors = slices.Clone(c.Forgejo.AllowedAuthors)
 	out.Forgejo.IgnoreSections = slices.Clone(c.Forgejo.IgnoreSections)
 	out.Forgejo.LabelTemplates = maps.Clone(c.Forgejo.LabelTemplates)
+	out.Forgejo.AutoSyncMerged = cloneBool(c.Forgejo.AutoSyncMerged)
+	out.Forgejo.AutoCleanupMerged = cloneBool(c.Forgejo.AutoCleanupMerged)
 	out.Forgejo.RemoveTriggerLabel = cloneBool(c.Forgejo.RemoveTriggerLabel)
 	out.Matrix.AllowedUsers = slices.Clone(c.Matrix.AllowedUsers)
 	out.Runners.Agy.ExtraArgs = slices.Clone(c.Runners.Agy.ExtraArgs)
@@ -72,6 +74,8 @@ var scalarOverrides = []overrideSpec{
 	{KeySpec{"prompts.initial", "string", "Initial prompt template"}, func(c *Config) any { return &c.Prompts.Initial }},
 	{KeySpec{"prompts.rework", "string", "Rework prompt template"}, func(c *Config) any { return &c.Prompts.Rework }},
 	{KeySpec{"prompts.supplement", "string", "Supplement prompt template"}, func(c *Config) any { return &c.Prompts.Supplement }},
+	{KeySpec{"forgejo.auto_sync_merged", "bool", "Sync the local base after a pull request merges"}, func(c *Config) any { return &c.Forgejo.AutoSyncMerged }},
+	{KeySpec{"forgejo.auto_cleanup_merged", "bool", "Remove clean worktrees after a pull request merges"}, func(c *Config) any { return &c.Forgejo.AutoCleanupMerged }},
 	{KeySpec{"forgejo.poll_interval", "duration", "Forgejo polling interval"}, func(c *Config) any { return &c.Forgejo.PollInterval }},
 	{KeySpec{"forgejo.trigger_label", "string", "Issue dispatch label"}, func(c *Config) any { return &c.Forgejo.TriggerLabel }},
 	{KeySpec{"forgejo.remove_trigger_label", "bool", "Remove dispatch labels on success"}, func(c *Config) any { return &c.Forgejo.RemoveTriggerLabel }},
@@ -242,6 +246,10 @@ func RepoNameKey(name string) string {
 }
 
 func ApplyOverrides(base *Config, overrides map[string]string, repoOverrides []RepoOverrideInput) (*Config, *OverrideMeta, error) {
+	return ApplyOverridesWithTemplates(base, overrides, repoOverrides, nil)
+}
+
+func ApplyOverridesWithTemplates(base *Config, overrides map[string]string, repoOverrides []RepoOverrideInput, dbTemplates map[string]string) (*Config, *OverrideMeta, error) {
 	cfg := base.Clone()
 	if cfg.defined == nil {
 		cfg.applyDefaults(nil)
@@ -337,7 +345,7 @@ func ApplyOverrides(base *Config, overrides map[string]string, repoOverrides []R
 	if err := cfg.validate(); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.ValidatePromptTemplates(); err != nil {
+	if err := cfg.ValidatePromptTemplatesWithDB(dbTemplates); err != nil {
 		return nil, nil, err
 	}
 	return cfg, meta, nil
@@ -430,14 +438,43 @@ func DecodeRepoOverride(input RepoOverrideInput, base RepoConfig) (RepoConfig, e
 }
 
 func (c *Config) ValidatePromptTemplates() error {
-	validate := func(key, spec string, resolve bool) error {
-		if resolve {
+	return c.ValidatePromptTemplatesWithDB(nil)
+}
+
+func (c *Config) ValidatePromptTemplatesWithDB(dbTemplates map[string]string) error {
+	lookupDB := func(name string) (string, bool) {
+		if len(dbTemplates) == 0 {
+			return "", false
+		}
+		key := strings.ToLower(strings.TrimSpace(name))
+		if kind, ok := dbTemplates[key]; ok {
+			return kind, true
+		}
+		for k, kind := range dbTemplates {
+			if strings.EqualFold(k, key) {
+				return kind, true
+			}
+		}
+		return "", false
+	}
+	validate := func(key, expectedKind, spec string, resolve bool) error {
+		trimmed := strings.TrimSpace(spec)
+		if resolve && trimmed != "" {
+			if kind, ok := lookupDB(trimmed); ok {
+				if kind == "" {
+					kind = "initial"
+				}
+				if expectedKind != "" && kind != expectedKind {
+					return fmt.Errorf("%s: database template %q has kind %q (expected %q)", key, trimmed, kind, expectedKind)
+				}
+				return nil
+			}
 			value, err := c.ResolvePromptTemplate(spec, "", "")
 			if err != nil {
 				return fmt.Errorf("%s: %w", key, err)
 			}
 			spec = value
-		} else if _, ok := c.lookupPreset(strings.TrimSpace(spec)); ok {
+		} else if _, ok := c.lookupPreset(trimmed); ok {
 			resolved, err := c.ResolvePromptTemplate(spec, "", "")
 			if err != nil {
 				return fmt.Errorf("%s: %w", key, err)
@@ -449,23 +486,30 @@ func (c *Config) ValidatePromptTemplates() error {
 		}
 		return nil
 	}
-	for key, spec := range map[string]string{"prompts.initial": c.Prompts.Initial, "prompts.rework": c.Prompts.Rework, "prompts.supplement": c.Prompts.Supplement} {
-		if err := validate(key, spec, true); err != nil {
+	promptSpecs := []struct {
+		key, kind, spec string
+	}{
+		{"prompts.initial", "initial", c.Prompts.Initial},
+		{"prompts.rework", "rework", c.Prompts.Rework},
+		{"prompts.supplement", "supplement", c.Prompts.Supplement},
+	}
+	for _, item := range promptSpecs {
+		if err := validate(item.key, item.kind, item.spec, true); err != nil {
 			return err
 		}
 	}
 	for name, spec := range c.Prompts.Presets {
-		if err := validate("prompts.presets."+name, spec, false); err != nil {
+		if err := validate("prompts.presets."+name, "", spec, false); err != nil {
 			return err
 		}
 	}
 	for label, spec := range c.Forgejo.LabelTemplates {
-		if err := validate("forgejo.label_templates."+label, spec, true); err != nil {
+		if err := validate("forgejo.label_templates."+label, "initial", spec, true); err != nil {
 			return err
 		}
 	}
 	for _, r := range c.Repos {
-		if err := validate(r.Name+" prompt_template", r.PromptTemplate, true); err != nil {
+		if err := validate(r.Name+" prompt_template", "initial", r.PromptTemplate, true); err != nil {
 			return err
 		}
 	}

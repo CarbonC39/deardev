@@ -1,6 +1,6 @@
 # `deardev` 使用指南
 
-这份文档完整说明 `deardev` 的配置方法、Forgejo 触发与防误触机制、自定义包工头 Prompt 模板、Matrix 远程控制、实时补充与安全关机。
+这份文档完整说明 `deardev` 的配置方法、Forgejo 触发与防误触机制、自定义包工头 Prompt 模板、Matrix 远程控制、实时补充与安全关机。设计理念与架构分工见 [design.md](design.md)。
 
 ---
 
@@ -82,7 +82,7 @@ NixOS 下常驻 `systemd --user` 服务与最小权限 `polkit` 关机规则见 
   - 若已有新提交，无论 PR 是 Agent 自己建的还是需要 `deardev` 兜底建的，都会确保 `git push` 并关联开启状态的 PR（自动写 `Closes #N`）。
 - 验收不满意时，直接在 Forgejo PR 页面写行内代码评审意见并点击原生 **Request Changes**：
   - `deardev` 会抓取本次新增的评审总评和行内 `file:line` 意见，**自动在原 worktree 续跑原会话**修改代码并 push 更新同一个 PR。
-  - 已合并或已关闭的 PR 会自动停止轮询。
+  - **PR 合并后自动收尾**：轮询检测到 PR 已 `merged` 后（仅触发一次，重启不重复），默认会自动 `git fetch` 并快进同步本地基线分支（`forgejo.auto_sync_merged = true`），若 worktree 无未提交改动则自动移除并标记 `cleaned`（`forgejo.auto_cleanup_merged = true`），同时向 Matrix 发一条结果通知。已关闭未合并的 PR 也会停止轮询。
 
 ---
 
@@ -123,6 +123,8 @@ prompt_template = "foreman"
 2. 仓库级 `[[repos]].prompt_template`
 3. 全局 `[prompts].initial`
 4. `deardev` 内置英文默认模板
+
+> **动态模板（SQLite 覆盖）**：除了写在 `config.toml`，也可以直接用 `deardev template edit <name>`（调 `$EDITOR`）或 Matrix `!template save <name> -- <body>` 把模板存进 `state.db`。同名模板会**优先于 TOML 预设**生效，且不依赖重启 daemon；`rm` 删除后自动回退到 TOML 定义。
 
 ### 4.2 包工头模板示例 (`~/.config/deardev/prompts/foreman.tmpl`)
 
@@ -176,17 +178,25 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 
 ### 6.1 全部指令一览
 
+> **手机端高效写法**：
+> - **引用回复（Quote-Reply）**：直接引用机器人发出的 **Issue 卡片**或**任务消息**，可省略 `<target>` 或 `<id>`（例如直接回复 `!run codex`、`!logs`、`!append -- 补测`）。
+> - **单行 `--` 分隔符**：带附言或正文的指令（`!run`、`!issue`、`!append`、`!steer`、`!rework`、`!template save`）优先用单行 `-- <内容>` 传入（也兼容换行多行正文），本地附言不会写回 Forgejo。
+
 | Matrix 指令 | 说明 |
 | :--- | :--- |
-| `!run <repo#id \| 评论链接> [agy\|codex\|opencode] [model] [-t <preset>] [--all-comments] [--auto-shutdown]` | 远程派发任务 |
+| `!run <repo#id \| 评论链接> [agent] [model] [-t <preset>] [--all-comments] [--auto-shutdown] [-- <附言>]` | 远程派发任务（可附带一次性本地 AI 指导） |
+| `!issue <repo> [--run] <标题> [-- <正文>]` | 在 Forgejo 创建 Issue（幂等去重；不带 `--run` 时可直接引用卡片回复 `!run [-- 附言]`） |
 | `!status`（或 `!ps`） | 查看运行中/排队/近期任务、机器活跃度判定与关机预约状态 |
 | `!task <id>` | 查看单任务详情（分支、Session ID、是否已预约关机、PR 链接、Diff、报错） |
 | `!logs <id> [行数]` | 查看最近 N 行日志（默认 20 行） |
-| `!append <id> [--after-turn] <补充内容>` | **默认尽快插入**（见下方说明）；加 `--after-turn` 则等当前整轮跑完后再补跑一轮 |
-| `!steer <id> <转向指令>` | 强制立即优雅中断当前步并带着新指令续跑 |
-| `!rework <id> [--fresh] [agent] [--model <m>] [备注]` | 在原 worktree 返工（自动拉取新 PR Review；`--fresh` 重开会话；可换 Agent 接力） |
+| `!append <id> [--after-turn] [-- <补充内容>]` | **默认尽快插入**（见下方说明）；加 `--after-turn` 则等当前整轮跑完后再补跑一轮 |
+| `!steer <id> [-- <转向指令>]` | 强制立即优雅中断当前步并带着新指令续跑 |
+| `!rework <id> [--fresh] [agent] [--model <m>] [-- <备注>]` | 在原 worktree 返工（自动拉取新 PR Review；`--fresh` 重开会话；可换 Agent 接力） |
 | `!stop <id>` | 叫停运行中或排队中的任务（保留 worktree 代码现场与 Session） |
 | `!cleanup <id>` | 删除该任务本地 worktree（若存在未提交改动会安全拒绝） |
+| `!repo [list \| add [target] \| rm <target>]` | 查看已管仓库；`!repo add` 扫描 `workspace_root` 下未纳管仓库并引用回复序号批量纳管；`rm` 仅取消纳管，不删磁盘文件 |
+| `!template [list \| show <name> \| save <name> [--kind k] -- <body> \| rm <name>]` | 查看或管理 SQLite/TOML Prompt 模板 |
+| `!config [show \| get <key> \| set <key> <value> \| unset <key> \| reload]` | 在线查看/热改配置或重载 `config.toml` |
 | `!shutdown` | 空闲时立即进入 60s 倒计时关机；有任务在跑时自动预约 `when-idle` |
 | `!shutdown after <id>`（简写 `!shutdown <id>`） | **给已跑起来的任务追加“结束后关机”**（如 Forgejo 自动拉起的任务） |
 | `!shutdown when-idle` | 预约在所有任务结束且机器空闲后安全关机 |
@@ -223,13 +233,30 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 
 ---
 
-## 8. 常用本地 CLI 与排障
+## 8. 分层动态配置（`config` / `repo`）与常用 CLI
+
+配置按优先级 **单次任务参数 > SQLite 覆盖 (`state.db`) > `config.toml` > 内置默认值** 解析。路径、Token、Runner 二进制与沙箱权限等信任边界只能留在 `config.toml`；其余运行参数可通过 CLI 或 Matrix 实时热改（daemon 在线时立即生效，离线时下次启动生效）：
+
+```bash
+deardev config keys                               # 查看所有支持动态覆盖的键
+deardev config set default_agent codex            # 写入 SQLite 覆盖
+deardev config unset default_agent                # 清除覆盖，回退到 TOML
+deardev config reload                             # 热重载 config.toml
+
+deardev repo list                                 # 查看仓库及来源 (toml / db / db-override)
+deardev repo add owner/repo --path ~/workspace/r  # 动态注册仓库
+deardev repo set r --agent codex --auto-create-pr=false
+deardev repo reset r                              # 清除仓库覆盖，恢复 TOML 定义
+```
+
+常用本地 CLI 与排障：
 
 ```bash
 deardev status                                    # 查看状态（含 #短ID）与电源预约
 deardev logs 3 -f                                 # 用短 ID 实时跟踪某任务原始日志
 deardev issue new -r <repo> [--ai]                # 用 nvim 起草干净的 Forgejo Issue
-deardev run <repo#id> -t foreman                  # 本地指定模板派发
+deardev run <repo#id> -t foreman --note "只改单测" # 本地派发并附带一次性指导（或 --note-file -）
+deardev template edit foreman                     # 用 $EDITOR 编辑数据库模板
 deardev append 3 "补一句要求"                      # 本地实时插入补充
 deardev shutdown --after 3                        # 给运行中任务追加结束后关机
 deardev shutdown --dry-run                        # 只测当前是否满足关机条件，不真关机

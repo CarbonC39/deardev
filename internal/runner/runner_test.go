@@ -823,3 +823,41 @@ test "$OTHER" = keep
 		t.Fatal(err)
 	}
 }
+
+func TestDispatchNoteAndLiteralTemplates(t *testing.T) {
+	in := InitialPromptInput{IssueTitle: "Fix tests", Note: "  Keep changes small\n    preserve indentation  "}
+	note := "Keep changes small\n    preserve indentation"
+	for _, tc := range []struct{ template, want string }{
+		{"", "Issue: Fix tests\n\n" + note + "\n\n## Instructions"},
+		{"README.md", "README.md\n\n" + note + "\n"},
+		{"{{.Note}}\n{{.Goal}}", note + "\nFix tests\n"},
+		{"{{.DefaultPrompt}}", "Issue: Fix tests\n\n" + note + "\n\n## Instructions"},
+		{"{{if .Note}} {{end}}{{.Goal}}", "Fix tests\n\n" + note + "\n"},
+	} {
+		got, err := RenderInitialPromptSource(TemplateSpec{Body: tc.template, Literal: true}, in)
+		if err != nil || !strings.HasPrefix(got, tc.want) || strings.Count(got, note) != 1 || strings.Contains(got, "## Dispatch Note") {
+			t.Errorf("%q rendered %q, %v", tc.template, got, err)
+		}
+	}
+}
+
+func TestValidateTemplateForKind(t *testing.T) {
+	for kind, body := range map[string]string{"initial": "README.md", "rework": "{{(index .ReviewItems 0).Body}}", "supplement": "{{index .Contents 0}}"} {
+		if err := ValidateTemplateForKind(kind, body, true); err != nil {
+			t.Errorf("%s: %v", kind, err)
+		}
+	}
+	for _, tc := range []struct{ kind, body string }{
+		{"invalid", "hello"},
+		{"initial", "{{.Reviews}}"},
+		{"rework", "{{if .Note}}{{.Unknown}}{{end}}"},
+		{"supplement", "{{if not .Content}}text{{end}}"},
+		{"initial", `{{printf "%1100000s" "x"}}`},
+		{"initial", `{{define "r"}}{{template "r"}}{{end}}{{template "r"}}`},
+		{"initial", `{{printf "%*s" 100 "x"}}`},
+	} {
+		if err := ValidateTemplateForKind(tc.kind, tc.body, true); err == nil {
+			t.Errorf("accepted invalid %s template %q", tc.kind, tc.body)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"maunium.net/go/mautrix"
@@ -30,10 +31,11 @@ const (
 
 // IncomingMessage represents a filtered command message from the configured ops room.
 type IncomingMessage struct {
-	EventID   string
-	Sender    string
-	Body      string
-	Timestamp time.Time
+	ReplyToEventID string
+	EventID        string
+	Sender         string
+	Body           string
+	Timestamp      time.Time
 }
 
 // Client wraps a mautrix.Client scoped to a single unencrypted ops room.
@@ -122,7 +124,7 @@ func (c *Client) WhoAmI(ctx context.Context) (string, error) {
 }
 
 // SendText sends a plain m.text message to the configured ops room, safely bounded in size.
-func (c *Client) SendText(ctx context.Context, plainText string) error {
+func (c *Client) SendText(ctx context.Context, plainText string) (string, error) {
 	return c.send(ctx, &event.MessageEventContent{
 		MsgType: event.MsgText,
 		Body:    truncateUTF8(plainText, maxPlainBodyBytes, "\n... (truncated)"),
@@ -130,7 +132,7 @@ func (c *Client) SendText(ctx context.Context, plainText string) error {
 }
 
 // SendHTML sends an m.text message with plain-text fallback and org.matrix.custom.html body.
-func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) error {
+func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) (string, error) {
 	plain := truncateUTF8(plainText, maxPlainBodyBytes, "\n... (truncated)")
 	if len(htmlBody) > maxHTMLBodyBytes {
 		// Fall back to safe escaped plain text rather than truncating mid-HTML tag.
@@ -144,18 +146,21 @@ func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) error
 	})
 }
 
-func (c *Client) send(ctx context.Context, content *event.MessageEventContent) error {
+func (c *Client) RoomID() string { return string(c.roomID) }
+
+func (c *Client) send(ctx context.Context, content *event.MessageEventContent) (string, error) {
 	if c.roomID == "" {
-		return errors.New("matrix send: room ID is empty")
+		return "", errors.New("matrix send: room ID is empty")
 	}
 	cli, err := c.sdkClient()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := cli.SendMessageEvent(ctx, c.roomID, event.EventMessage, content); err != nil {
-		return fmt.Errorf("matrix send message: %w", err)
+	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventMessage, content)
+	if err != nil {
+		return "", fmt.Errorf("matrix send message: %w", err)
 	}
-	return nil
+	return string(resp.EventID), nil
 }
 
 func (c *Client) roomSyncFilter() *mautrix.Filter {
@@ -252,8 +257,8 @@ func (c *Client) RunSyncLoop(
 		if msg == nil || msg.MsgType != event.MsgText {
 			return
 		}
-		trimmed := strings.TrimSpace(msg.Body)
-		if !strings.HasPrefix(trimmed, "!") {
+		body, replyTo, ok := commandMessage(msg)
+		if !ok {
 			return
 		}
 
@@ -267,10 +272,11 @@ func (c *Client) RunSyncLoop(
 		}
 
 		onMessage(evCtx, IncomingMessage{
-			EventID:   string(evt.ID),
-			Sender:    string(evt.Sender),
-			Body:      trimmed,
-			Timestamp: ts,
+			EventID:        string(evt.ID),
+			Sender:         string(evt.Sender),
+			Body:           body,
+			ReplyToEventID: replyTo,
+			Timestamp:      ts,
 		})
 	})
 	cli.Syncer = syncer
@@ -398,4 +404,24 @@ func FormatLink(href, label string) string {
 		return html.EscapeString(label)
 	}
 	return `<a href="` + html.EscapeString(trimmed) + `">` + html.EscapeString(label) + `</a>`
+}
+
+func commandMessage(msg *event.MessageEventContent) (body, replyTo string, ok bool) {
+	body = msg.Body
+	if rel := msg.RelatesTo; rel != nil {
+		if rel.Type == event.RelReplace {
+			return "", "", false
+		}
+		replyTo = string(rel.GetReplyTo())
+		if replyTo != "" && strings.HasPrefix(body, ">") {
+			for strings.HasPrefix(body, ">") {
+				_, body, _ = strings.Cut(body, "\n")
+			}
+			if line, rest, found := strings.Cut(body, "\n"); found && strings.TrimSpace(line) == "" {
+				body = rest
+			}
+		}
+	}
+	header, _, _ := strings.Cut(body, "\n")
+	return body, replyTo, strings.HasPrefix(strings.TrimLeftFunc(header, unicode.IsSpace), "!")
 }

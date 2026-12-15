@@ -21,6 +21,7 @@ type OverrideQueries interface {
 	ListRepoOverrides(context.Context) ([]RepoOverride, error)
 	UpsertRepoOverride(context.Context, RepoOverride) error
 	DeleteRepoOverride(context.Context, string) (bool, error)
+	ListTemplateKinds(context.Context) (map[string]string, error)
 }
 
 type overrideDB interface {
@@ -125,6 +126,23 @@ func (q overrideQueries) UpsertRepoOverride(ctx context.Context, r RepoOverride)
 
 func (q overrideQueries) DeleteRepoOverride(ctx context.Context, nameKey string) (bool, error) {
 	return deleteOverride(ctx, q.db, "DELETE FROM repo_overrides WHERE name_key = ?", nameKey)
+}
+
+func (q overrideQueries) ListTemplateKinds(ctx context.Context) (map[string]string, error) {
+	rows, err := q.db.QueryContext(ctx, "SELECT name_key, kind FROM templates")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var key, kind string
+		if err := rows.Scan(&key, &kind); err != nil {
+			return nil, err
+		}
+		out[key] = kind
+	}
+	return out, rows.Err()
 }
 
 func deleteOverride(ctx context.Context, db overrideDB, query, key string) (bool, error) {

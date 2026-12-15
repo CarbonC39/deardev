@@ -149,7 +149,18 @@ func (o *Orchestrator) RepoSet(ctx context.Context, req ipc.RepoSetRequest) (*ip
 }
 
 func (o *Orchestrator) RepoRemove(ctx context.Context, req ipc.RepoTargetRequest) (*ipc.ActionResponse, error) {
-	return updateConfig(ctx, o, req, settings.RemoveRepo, "Repository removed")
+	return updateConfig(ctx, o, req, func(ctx context.Context, base *config.Config, st *store.Store, req ipc.RepoTargetRequest) (settings.Effective, error) {
+		if repo, ok := o.state.Load().Config.ResolveRepo(req.Target); ok {
+			busy, err := o.repoHasActiveTasks(ctx, repo.Name)
+			if err != nil {
+				return settings.Effective{}, err
+			}
+			if busy {
+				return settings.Effective{}, fmt.Errorf("%w: repository %s has active or queued tasks", ipc.ErrBadRequest, repo.Name)
+			}
+		}
+		return settings.RemoveRepo(ctx, base, st, req)
+	}, "Repository removed")
 }
 
 func (o *Orchestrator) RepoReset(ctx context.Context, req ipc.RepoTargetRequest) (*ipc.ActionResponse, error) {
@@ -179,7 +190,7 @@ func (o *Orchestrator) handleMatrixConfig(ctx context.Context, cmd matrix.Comman
 	case "set":
 		value := cmd.Note
 		if strings.HasPrefix(cmd.Target, "prompts.") || strings.HasPrefix(cmd.Target, "forgejo.label_templates.") {
-			value, err = o.matrixPromptSpec(o.runtime(ctx).Config, value)
+			value, err = o.matrixPromptSpec(ctx, o.runtime(ctx).Config, value)
 			if err != nil {
 				return "", err
 			}
@@ -203,9 +214,12 @@ func formatMatrixConfigEntry(entry config.ConfigEntry) string {
 }
 
 // matrixPromptSpec authorizes filesystem paths before handing them to the template loader.
-func (o *Orchestrator) matrixPromptSpec(cfg *config.Config, spec string) (string, error) {
+func (o *Orchestrator) matrixPromptSpec(ctx context.Context, cfg *config.Config, spec string) (string, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" || cfg.HasPromptPreset(trimmed) {
+		return spec, nil
+	}
+	if _, err := o.store.GetTemplate(ctx, trimmed); err == nil {
 		return spec, nil
 	}
 

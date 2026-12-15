@@ -148,3 +148,23 @@ name = "Owner/Kept"
 		t.Fatal("applied TOML-only key from DB")
 	}
 }
+
+func TestMergeDefaultsAndWorkspaceRoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("workspace_root = \"~/work\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base, err := LoadBase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(base.WorkspaceRoot) || base.Clone().WorkspaceRoot != base.WorkspaceRoot ||
+		base.Forgejo.AutoSyncMerged == nil || !*base.Forgejo.AutoSyncMerged ||
+		base.Forgejo.AutoCleanupMerged == nil || !*base.Forgejo.AutoCleanupMerged {
+		t.Fatalf("unexpected defaults: %+v", base.Forgejo)
+	}
+	effective, _, err := ApplyOverrides(base, map[string]string{"forgejo.auto_sync_merged": "false", "forgejo.auto_cleanup_merged": "false"}, nil)
+	if err != nil || *effective.Forgejo.AutoSyncMerged || *effective.Forgejo.AutoCleanupMerged || !*base.Forgejo.AutoSyncMerged {
+		t.Fatalf("unexpected dynamic config: %+v, %v", effective, err)
+	}
+}

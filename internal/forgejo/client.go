@@ -851,3 +851,12 @@ func readErrorSnippet(r io.Reader) string {
 	}
 	return strings.TrimSpace(string(b))
 }
+
+// RepoDefaultBranch returns the default branch advertised by Forgejo.
+func (c *Client) RepoDefaultBranch(ctx context.Context, owner, repo string) (string, error) {
+	var result struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, repoBasePath(owner, repo), nil, &result)
+	return result.DefaultBranch, err
+}

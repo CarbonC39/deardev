@@ -4,12 +4,17 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // CommandKind identifies a parsed ops remote command.
 type CommandKind string
 
 const (
+	CmdIssue    CommandKind = "issue"
+	CmdRepo     CommandKind = "repo"
+	CmdTemplate CommandKind = "template"
 	CmdConfig   CommandKind = "config"
 	CmdRun      CommandKind = "run"
 	CmdStatus   CommandKind = "status"
@@ -29,6 +34,11 @@ const defaultLogsLines = 20
 
 // Command holds a parsed Matrix ops remote command.
 type Command struct {
+	Action           string
+	Args             []string
+	Title            string
+	TemplateKind     string
+	RunIssue         bool
 	ConfigAction     string
 	Kind             CommandKind
 	Raw              string
@@ -51,7 +61,11 @@ type Command struct {
 
 // ParseCommand parses a !-prefixed Matrix command. Non-command messages return (zero, false).
 func ParseCommand(text string) (Command, bool) {
-	trimmed := strings.TrimSpace(text)
+	return ParseCommandWithReply(text, false)
+}
+
+func ParseCommandWithReply(text string, hasReply bool) (Command, bool) {
+	trimmed, body := splitCommand(text)
 	if !strings.HasPrefix(trimmed, "!") {
 		return Command{}, false
 	}
@@ -62,27 +76,58 @@ func ParseCommand(text string) (Command, bool) {
 	}
 
 	name := strings.ToLower(head[1:])
+	if body != "" {
+		switch name {
+		case "status", "ps", "task", "logs", "stop", "cleanup", "shutdown", "help":
+			return unknownCmd(text, fmt.Sprintf("!%s does not accept a message body", name)), true
+		}
+	}
 	switch name {
+	case "repo":
+		return parseRepo(text, rest, body), true
+	case "template":
+		return parseTemplate(text, rest, body), true
+	case "issue":
+		target, title := cutWord(rest)
+		run := false
+		if word, tail := cutWord(title); word == "--run" {
+			run, title = true, tail
+		}
+		if target == "" || title == "" || strings.HasPrefix(title, "--") {
+			return unknownCmd(text, "usage: !issue <repo> [--run] <title> [-- <body>]"), true
+		}
+		return Command{Kind: CmdIssue, Raw: text, Target: target, Title: title, Note: body, RunIssue: run}, true
 	case "config":
-		return parseConfig(trimmed, rest), true
+		cmd := parseConfig(trimmed, rest)
+		if body != "" {
+			if cmd.Kind == CmdConfig && cmd.ConfigAction == "set" {
+				cmd.Note = noteWithBody(cmd.Note, body)
+			} else if action, key := cutWord(rest); strings.EqualFold(action, "set") {
+				cmd = parseConfig(trimmed, action+" "+key+" "+`""`)
+				if cmd.Kind == CmdConfig {
+					cmd.Note = body
+				}
+			}
+		}
+		return cmd, true
 	case "run":
-		return parseRun(trimmed, rest), true
+		return parseRun(text, rest, body, hasReply), true
 	case "status", "ps":
 		return parseNoArgs(trimmed, CmdStatus, name, rest), true
 	case "task":
-		return parseSingleTarget(trimmed, CmdTask, name, rest), true
+		return parseSingleTarget(trimmed, CmdTask, name, rest, hasReply), true
 	case "logs":
-		return parseLogs(trimmed, rest), true
+		return parseLogs(text, rest, hasReply), true
 	case "rework":
-		return parseRework(trimmed, rest), true
+		return parseRework(text, rest, body, hasReply), true
 	case "append":
-		return parseAppend(trimmed, rest), true
+		return parseAppend(text, rest, body, hasReply), true
 	case "steer":
-		return parseTargetAndNote(trimmed, CmdSteer, name, rest), true
+		return parseTargetAndNote(text, CmdSteer, name, rest, body, hasReply), true
 	case "stop":
-		return parseSingleTarget(trimmed, CmdStop, name, rest), true
+		return parseSingleTarget(trimmed, CmdStop, name, rest, hasReply), true
 	case "cleanup":
-		return parseSingleTarget(trimmed, CmdCleanup, name, rest), true
+		return parseSingleTarget(trimmed, CmdCleanup, name, rest, hasReply), true
 	case "shutdown":
 		return parseShutdown(trimmed, rest), true
 	case "help":
@@ -140,7 +185,10 @@ func parseNoArgs(raw string, kind CommandKind, name, rest string) Command {
 	return Command{Kind: kind, Raw: raw}
 }
 
-func parseSingleTarget(raw string, kind CommandKind, name, rest string) Command {
+func parseSingleTarget(raw string, kind CommandKind, name, rest string, reply bool) Command {
+	if reply && rest == "" {
+		return Command{Kind: kind, Raw: raw}
+	}
 	args := strings.Fields(rest)
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		return unknownCmd(raw, fmt.Sprintf("usage: !%s <task-id>", name))
@@ -148,8 +196,8 @@ func parseSingleTarget(raw string, kind CommandKind, name, rest string) Command 
 	return Command{Kind: kind, Raw: raw, Target: args[0]}
 }
 
-func parseRun(raw, rest string) Command {
-	cmd := Command{Kind: CmdRun, Raw: raw}
+func parseRun(raw, rest, body string, reply bool) Command {
+	cmd := Command{Kind: CmdRun, Raw: raw, Note: body}
 	args := strings.Fields(rest)
 
 	for i := 0; i < len(args); i++ {
@@ -193,7 +241,7 @@ func parseRun(raw, rest string) Command {
 			cmd.Template = val
 		case strings.HasPrefix(tok, "-"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !run", tok))
-		case cmd.Target == "":
+		case cmd.Target == "" && !(reply && (cmd.Agent != "" || isValidAgent(strings.ToLower(tok)) || !looksLikeRunTarget(tok))):
 			cmd.Target = tok
 		case isValidAgent(strings.ToLower(tok)):
 			if errMsg := setAgent(&cmd, tok); errMsg != "" {
@@ -206,32 +254,49 @@ func parseRun(raw, rest string) Command {
 		}
 	}
 
-	if cmd.Target == "" {
+	if cmd.Target == "" && !reply {
 		return unknownCmd(raw, "usage: !run <repo#issue | comment-url> [agy|codex|opencode] [model]")
 	}
 	return cmd
 }
 
-const MaxLogLines = 5000
-
-func parseLogs(raw, rest string) Command {
-	args := strings.Fields(rest)
-	if len(args) == 0 || len(args) > 2 || strings.HasPrefix(args[0], "-") {
-		return unknownCmd(raw, "usage: !logs <task-id> [lines]")
-	}
-	lines := defaultLogsLines
-	if len(args) == 2 {
-		n, err := strconv.Atoi(args[1])
-		if err != nil || n <= 0 || n > MaxLogLines {
-			return unknownCmd(raw, fmt.Sprintf("invalid line count %q for !logs", args[1]))
-		}
-		lines = n
-	}
-	return Command{Kind: CmdLogs, Raw: raw, Target: args[0], Lines: lines}
+func looksLikeRunTarget(tok string) bool {
+	return strings.ContainsAny(tok, "#/") || strings.HasPrefix(tok, "http://") || strings.HasPrefix(tok, "https://")
 }
 
-func parseRework(raw, rest string) Command {
-	cmd := Command{Kind: CmdRework, Raw: raw}
+const MaxLogLines = 5000
+
+func parseLogs(raw, rest string, reply bool) Command {
+	args := strings.Fields(rest)
+	cmd := Command{Kind: CmdLogs, Raw: raw, Lines: defaultLogsLines}
+	if len(args) > 0 && (!reply || strings.ContainsAny(args[0], "#/-")) && !strings.HasPrefix(args[0], "-") {
+		cmd.Target, args = args[0], args[1:]
+	}
+	if len(args) > 1 || !reply && cmd.Target == "" {
+		return unknownCmd(raw, "usage: !logs <task-id> [lines]")
+	}
+	if len(args) == 1 {
+		n, err := strconv.Atoi(args[0])
+		if err != nil || n <= 0 || n > MaxLogLines {
+			return unknownCmd(raw, fmt.Sprintf("invalid line count %q for !logs", args[0]))
+		}
+		cmd.Lines = n
+	}
+	return cmd
+}
+
+func noteWithBody(note, body string) string {
+	if note == "" {
+		return body
+	}
+	if body == "" {
+		return note
+	}
+	return note + "\n" + body
+}
+
+func parseRework(raw, rest, body string, reply bool) Command {
+	cmd := Command{Kind: CmdRework, Raw: raw, Note: body}
 	cur := strings.TrimSpace(rest)
 
 	for cur != "" {
@@ -260,7 +325,7 @@ func parseRework(raw, rest string) Command {
 			cur = nextCur
 		case strings.HasPrefix(tok, "--"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
-		case cmd.Target == "":
+		case cmd.Target == "" && !(reply && isValidAgent(strings.ToLower(tok))):
 			if strings.HasPrefix(tok, "-") {
 				return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
 			}
@@ -271,19 +336,19 @@ func parseRework(raw, rest string) Command {
 			cur = tail
 		default:
 			// Preserve the remaining text verbatim (including Markdown bullets and newlines) as the rework note.
-			cmd.Note = strings.TrimSpace(cur)
+			cmd.Note = noteWithBody(cur, body)
 			return cmd
 		}
 	}
 
-	if cmd.Target == "" {
+	if cmd.Target == "" && !reply {
 		return unknownCmd(raw, "usage: !rework <task-id> [--fresh] [agy|codex|opencode] [note]")
 	}
 	return cmd
 }
 
-func parseAppend(raw, rest string) Command {
-	cmd := Command{Kind: CmdAppend, Raw: raw}
+func parseAppend(raw, rest, body string, reply bool) Command {
+	cmd := Command{Kind: CmdAppend, Raw: raw, Note: body}
 	cur := strings.TrimSpace(rest)
 	for cur != "" {
 		tok, tail := cutWord(cur)
@@ -298,20 +363,20 @@ func parseAppend(raw, rest string) Command {
 			cmd.Target = tok
 			cur = tail
 		default:
-			cmd.Note = strings.TrimSpace(cur)
+			cmd.Note = noteWithBody(cur, body)
 			return cmd
 		}
 	}
-	if cmd.Target == "" || cmd.Note == "" {
+	if cmd.Target == "" && !reply || strings.TrimSpace(cmd.Note) == "" {
 		return unknownCmd(raw, "usage: !append <task-id> [--after-turn] <note>")
 	}
 	return cmd
 }
 
-func parseTargetAndNote(raw string, kind CommandKind, name, rest string) Command {
+func parseTargetAndNote(raw string, kind CommandKind, name, rest, body string, reply bool) Command {
 	target, tail := cutWord(rest)
-	note := strings.TrimSpace(tail)
-	if target == "" || strings.HasPrefix(target, "-") || note == "" {
+	note := noteWithBody(tail, body)
+	if target == "" && !reply || strings.HasPrefix(target, "-") || strings.TrimSpace(note) == "" {
 		return unknownCmd(raw, fmt.Sprintf("usage: !%s <task-id> <note>", name))
 	}
 	return Command{Kind: kind, Raw: raw, Target: target, Note: note}
@@ -434,27 +499,122 @@ func isValidAgent(agent string) bool {
 // HelpText returns plain-text and HTML help summaries for all ops commands.
 func HelpText() (plain string, htmlBody string) {
 	items := []struct{ usage, desc string }{
-		{"!run <target> [agy|codex|opencode] [model] [-t <template>] [--all-comments] [--auto-shutdown]", "Dispatch a Forgejo issue or comment URL"},
-		{"!status", "Show active/recent tasks, activity check, and power state"},
+		{"!run <target> [agent] [model] [-t <tmpl>] [--all-comments] [--auto-shutdown] [-- <note>]", "Dispatch a Forgejo issue or comment URL"},
+		{"!issue <repo> [--run] <title> [-- <body>]", "Create a Forgejo issue (quote-reply !run to dispatch)"},
+		{"!status", "Show active/recent tasks, idle check, and power state"},
 		{"!task <id>", "Show details for a task"},
 		{"!logs <id> [lines]", "Show trailing log lines (default 20)"},
-		{"!rework <id> [--fresh] [agy|codex|opencode] [--model <m>] [note]", "Rework in existing worktree (use --fresh for a new session)"},
-		{"!append <id> [--after-turn] <note>", "Inject a follow-up immediately (or queue with --after-turn)"},
-		{"!steer <id> <note>", "Interrupt the current turn and resume with new guidance"},
+		{"!append <id> [--after-turn] [-- <note>]", "Inject a follow-up now (or queue with --after-turn)"},
+		{"!steer <id> [-- <note>]", "Interrupt current turn and resume with guidance"},
+		{"!rework <id> [--fresh] [agent] [--model <m>] [-- <note>]", "Rework in existing worktree (--fresh for new session)"},
 		{"!stop <id>", "Stop a running task (preserves worktree and session)"},
 		{"!cleanup <id>", "Remove the local git worktree"},
-		{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check activity and power off, or arm shutdown after a task / when idle"},
-		{"!config [show|get <key>|set <key> <value>|unset <key>|reload]", "View or change dynamic configuration"},
+		{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check activity and power off, or arm post-task shutdown"},
+		{"!repo [list|add [target]|rm <target>]", "List, scan/add, or unlink managed repositories"},
+		{"!template [list|show <name>|save <name> [--kind k] -- <body>|rm <name>]", "Manage prompt templates"},
+		{"!config [show|get <k>|set <k> <v>|unset <k>|reload]", "View or change dynamic configuration"},
 		{"!help", "Show this help message"},
 	}
 
+	const tipPlain = "Tip: Use short IDs (3 or #3), or quote-reply an issue/task message to omit <target>/<id>. Use `-- <text>` for single-line notes/bodies."
+	const tipHTML = "<strong>deardev commands</strong><br>Tip: Use short IDs (<code>3</code> or <code>#3</code>), or quote-reply an issue/task message to omit <code>&lt;target&gt;</code>/<code>&lt;id&gt;</code>. Use <code>-- &lt;text&gt;</code> for single-line notes/bodies.<ul>"
+
 	var p, h strings.Builder
-	p.WriteString("deardev commands (use short ID like 3 or #3 anywhere <id> is accepted):\n")
-	h.WriteString("<strong>deardev commands</strong> (use short ID like <code>3</code> or <code>#3</code> anywhere <code>&lt;id&gt;</code> is accepted)<ul>")
+	p.WriteString("deardev commands\n")
+	p.WriteString(tipPlain)
+	p.WriteString("\n")
+	h.WriteString(tipHTML)
 	for _, it := range items {
 		fmt.Fprintf(&p, "  %s — %s\n", it.usage, it.desc)
 		fmt.Fprintf(&h, "<li>%s &mdash; %s</li>", FormatCode(it.usage), EscapeHTML(it.desc))
 	}
 	h.WriteString("</ul>")
 	return strings.TrimRight(p.String(), "\n"), h.String()
+}
+
+// splitCommand separates the command header from literal message content.
+func splitCommand(text string) (string, string) {
+	header, tail, multiline := strings.Cut(text, "\n")
+	header = strings.TrimSuffix(header, "\r")
+	lines := strings.Split(tail, "\n")
+	if !multiline {
+		lines = nil
+	}
+	space := func(r rune) bool { return unicode.IsSpace(r) }
+	for pos := 0; pos < len(header); {
+		pos += len(header[pos:]) - len(strings.TrimLeftFunc(header[pos:], space))
+		end := strings.IndexFunc(header[pos:], space)
+		if end < 0 {
+			end = len(header) - pos
+		}
+		if header[pos:pos+end] == "--" {
+			inline := header[pos+end:]
+			if len(inline) > 0 {
+				_, size := utf8.DecodeRuneInString(inline)
+				inline = inline[size:]
+			}
+			if strings.TrimSpace(inline) != "" {
+				lines = append([]string{inline}, lines...)
+			}
+			header = header[:pos]
+			break
+		}
+		pos += end
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.TrimSpace(header), strings.Join(lines, "\n")
+}
+
+func parseRepo(raw, rest, body string) Command {
+	action, tail := cutWord(rest)
+	args := strings.Fields(tail)
+	if body == "" {
+		switch action {
+		case "", "list":
+			if len(args) == 0 {
+				return Command{Kind: CmdRepo, Raw: raw, Action: "list"}
+			}
+		case "add":
+			return Command{Kind: CmdRepo, Raw: raw, Action: action, Args: args}
+		case "rm":
+			if len(args) == 1 {
+				return Command{Kind: CmdRepo, Raw: raw, Action: action, Target: args[0]}
+			}
+		}
+	}
+	return unknownCmd(raw, "usage: !repo [list|add [<dir-or-owner/repo> [--name <owner/repo>] [--base <branch>] [--alias <alias>]]|rm <target>]")
+}
+
+func parseTemplate(raw, rest, body string) Command {
+	action, tail := cutWord(rest)
+	args := strings.Fields(tail)
+	cmd := Command{Kind: CmdTemplate, Raw: raw, Action: action, Note: body}
+	switch action {
+	case "", "list":
+		cmd.Action = "list"
+		if len(args) == 0 && body == "" {
+			return cmd
+		}
+	case "show", "rm":
+		if len(args) == 1 && body == "" {
+			cmd.Target = args[0]
+			return cmd
+		}
+	case "save":
+		if (len(args) == 1 || len(args) == 3 && args[1] == "--kind") && strings.TrimSpace(body) != "" {
+			cmd.Target = args[0]
+			if len(args) == 3 {
+				cmd.TemplateKind = args[2]
+			}
+			return cmd
+		}
+	default:
+		if len(args) == 0 && body == "" {
+			cmd.Action, cmd.Target = "show", action
+			return cmd
+		}
+	}
+	return unknownCmd(raw, "usage: !template [list|show <name>|save <name> [--kind <kind>] -- <body>|rm <name>]")
 }

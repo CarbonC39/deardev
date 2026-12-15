@@ -59,6 +59,7 @@ func main() {
 		newDoctorCmd(),
 		newConfigCmd(),
 		newRepoCmd(),
+		newTemplateCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -274,13 +275,27 @@ func followFile(path string) error {
 }
 
 func newRunCmd() *cobra.Command {
-	var agent, model, tmpl string
+	var agent, model, tmpl, note, noteFile string
 	var allComments, autoShutdown bool
 	cmd := &cobra.Command{
 		Use:   "run <repo#issue | forgejo-issue-or-comment-url>",
 		Short: "Dispatch a Forgejo issue (or specific solution comment URL) to an agent",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			dispatchNote := note
+			if cmd.Flags().Changed("note-file") {
+				var body []byte
+				var err error
+				if noteFile == "-" {
+					body, err = io.ReadAll(cmd.InOrStdin())
+				} else {
+					body, err = os.ReadFile(noteFile)
+				}
+				if err != nil {
+					return fmt.Errorf("read dispatch note: %w", err)
+				}
+				dispatchNote = string(body)
+			}
 			cfg, err := loadConfig()
 			if err != nil {
 				return err
@@ -299,6 +314,7 @@ func newRunCmd() *cobra.Command {
 				Agent:        agent,
 				Model:        model,
 				Template:     tmpl,
+				Note:         dispatchNote,
 				AllComments:  allComments,
 				AutoShutdown: autoShutdown,
 			})
@@ -314,6 +330,9 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&tmpl, "template", "t", "", "prompt template preset name, file path, or inline template")
 	cmd.Flags().BoolVar(&allComments, "all-comments", false, "include the full issue comment thread")
 	cmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "allow agent-initiated shutdown for this task")
+	cmd.Flags().StringVar(&note, "note", "", "dispatch guidance")
+	cmd.Flags().StringVar(&noteFile, "note-file", "", "read dispatch guidance from a file or stdin (-)")
+	cmd.MarkFlagsMutuallyExclusive("note", "note-file")
 	return cmd
 }
 

@@ -174,7 +174,7 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 
 	// RunTask
-	runReq := RunTaskRequest{Repo: "CarbonC/deardev", IssueNumber: 42, CommentID: 99, Agent: "codex", Model: "o3", AllComments: true, AutoShutdown: true}
+	runReq := RunTaskRequest{Repo: "CarbonC/deardev", IssueNumber: 42, CommentID: 99, Note: "Keep changes small\n    Keep indentation", Agent: "codex", Model: "o3", AllComments: true, AutoShutdown: true}
 	act, err := cli.RunTask(ctx, runReq)
 	if err != nil {
 		t.Fatalf("RunTask: %v", err)

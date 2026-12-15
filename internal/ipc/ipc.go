@@ -53,6 +53,7 @@ type LogsResponse struct {
 
 // RunTaskRequest requests starting or queuing a task for an issue.
 type RunTaskRequest struct {
+	Note         string `json:"note,omitempty"`
 	Repo         string `json:"repo"`
 	IssueNumber  int    `json:"issue_number"`
 	CommentID    int64  `json:"comment_id,omitempty"`
@@ -302,6 +303,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
 	s.configRoutes(mux)
+	s.templateRoutes(mux)
 	return mux
 }
 

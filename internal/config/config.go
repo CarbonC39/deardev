@@ -51,6 +51,7 @@ func (d Duration) String() string {
 
 // Config is the top-level configuration for deardev.
 type Config struct {
+	WorkspaceRoot      string `toml:"workspace_root"`
 	defined            map[string]bool
 	DataDir            string        `toml:"data_dir"`
 	SocketPath         string        `toml:"socket_path"`
@@ -76,6 +77,8 @@ type PromptsConfig struct {
 
 // ForgejoConfig configures Forgejo polling and issue/PR interactions.
 type ForgejoConfig struct {
+	AutoSyncMerged     *bool             `toml:"auto_sync_merged"`
+	AutoCleanupMerged  *bool             `toml:"auto_cleanup_merged"`
 	URL                string            `toml:"url"`
 	Token              string            `toml:"token"`
 	TokenEnv           string            `toml:"token_env"`
@@ -252,6 +255,12 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 	}
 
 	// Forgejo defaults.
+	if c.Forgejo.AutoSyncMerged == nil {
+		c.Forgejo.AutoSyncMerged = boolPtr(true)
+	}
+	if c.Forgejo.AutoCleanupMerged == nil {
+		c.Forgejo.AutoCleanupMerged = boolPtr(true)
+	}
 	c.Forgejo.URL = strings.TrimRight(strings.TrimSpace(c.Forgejo.URL), "/")
 	if c.Forgejo.PollInterval == 0 {
 		c.Forgejo.PollInterval = Duration(20 * time.Second)
@@ -353,6 +362,7 @@ func (c *Config) applyRepoDefaults() {
 }
 
 func (c *Config) expandPaths() {
+	c.WorkspaceRoot = absExpand(c.WorkspaceRoot)
 	c.DataDir = absExpand(c.DataDir)
 	c.SocketPath = absExpand(c.SocketPath)
 	c.Forgejo.TokenFile = absExpand(c.Forgejo.TokenFile)

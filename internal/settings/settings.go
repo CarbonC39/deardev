@@ -34,7 +34,7 @@ func (e Effective) RepoList() *ipc.RepoListResponse {
 	out := &ipc.RepoListResponse{Repos: make([]ipc.RepoEntry, 0, len(cfg.Repos))}
 	for _, r := range cfg.Repos {
 		out.Repos = append(out.Repos, ipc.RepoEntry{
-			Alias: r.Alias, Name: r.Name, LocalPath: r.LocalPath,
+			Alias: r.Alias, Name: r.Name, LocalPath: r.LocalPath, DefaultBase: r.DefaultBase,
 			DefaultAgent: r.EffectiveAgent(cfg.DefaultAgent), PromptTemplate: r.PromptTemplate,
 			Source: e.Meta.RepoSources[config.RepoNameKey(r.Name)],
 		})
@@ -59,8 +59,9 @@ func Load(ctx context.Context, base *config.Config, st *store.Store) (Effective,
 }
 
 type layers struct {
-	keys  map[string]string
-	repos []store.RepoOverride
+	keys      map[string]string
+	repos     []store.RepoOverride
+	templates map[string]string
 }
 
 func readLayers(ctx context.Context, q store.OverrideQueries) (layers, error) {
@@ -69,7 +70,11 @@ func readLayers(ctx context.Context, q store.OverrideQueries) (layers, error) {
 		return layers{}, err
 	}
 	repos, err := q.ListRepoOverrides(ctx)
-	return layers{keys: keys, repos: repos}, err
+	if err != nil {
+		return layers{}, err
+	}
+	templates, err := q.ListTemplateKinds(ctx)
+	return layers{keys: keys, repos: repos, templates: templates}, err
 }
 
 func (l layers) apply(base *config.Config) (Effective, error) {
@@ -77,7 +82,7 @@ func (l layers) apply(base *config.Config) (Effective, error) {
 	for i, r := range l.repos {
 		repos[i] = config.RepoOverrideInput{NameKey: r.NameKey, Name: r.Name, Payload: r.Payload, Deleted: r.Deleted}
 	}
-	cfg, meta, err := config.ApplyOverrides(base, l.keys, repos)
+	cfg, meta, err := config.ApplyOverridesWithTemplates(base, l.keys, repos, l.templates)
 	if err != nil {
 		return Effective{}, badRequest(err)
 	}

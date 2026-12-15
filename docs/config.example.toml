@@ -1,8 +1,13 @@
 # deardev configuration example
 # Default path: ~/.config/deardev/config.toml
 # Full usage guide: docs/usage.md
+#
+# Runtime overrides (config keys, tracked repos, and prompt templates) can also be
+# managed dynamically in SQLite (state.db) via:
+#   deardev config | deardev repo | deardev template   (or Matrix !config / !repo / !template)
 
 data_dir = "~/.local/share/deardev"
+# workspace_root = "~/workspace"  # required for Matrix `!repo add` scanning & boundary checks
 # socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock
 max_concurrent_tasks = 2
 default_agent = "agy" # agy | codex | opencode
@@ -22,6 +27,9 @@ remove_trigger_label = true
 solution_reaction = "rocket"
 # Optional Markdown headings in the Issue body to strip before dispatching (empty by default).
 # ignore_sections = ["Memo", "备忘", "备忘录"]
+# Automatically fast-forward local base branch and remove clean worktrees when a PR merges (both default true).
+auto_sync_merged = true
+auto_cleanup_merged = true
 
 # Optional: map dedicated Forgejo trigger labels directly to prompt template presets.
 # [forgejo.label_templates]

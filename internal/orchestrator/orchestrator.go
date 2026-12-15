@@ -37,6 +37,7 @@ import (
 const (
 	kvMatrixNextBatch = "matrix:next_batch"
 	kvLastReviewPref  = "forgejo:last_review:"
+	kvPRMergedPref    = "forgejo:pr_merged:"
 	kvPRClosedPref    = "forgejo:pr_closed:"
 	kvLabelInitPref   = "forgejo:label_init:"
 	kvLabelSeenPref   = "forgejo:label_seen:"
@@ -77,15 +78,19 @@ type Orchestrator struct {
 	injectedDocs    *docs.Fetcher
 	cfgChangedCh    chan struct{}
 
-	sem         dynamicSemaphore
-	mu          sync.Mutex
-	runCtx      context.Context
-	active      map[string]*activeExecution
-	inFlight    map[string]struct{}
-	queuedStop  map[string]context.CancelFunc
-	taskLocks   map[string]*taskLock
-	labelSeenMu sync.Mutex
-	wg          sync.WaitGroup
+	sem          dynamicSemaphore
+	mu           sync.Mutex
+	runCtx       context.Context
+	active       map[string]*activeExecution
+	inFlight     map[string]struct{}
+	cleaning     map[string]struct{}
+	queuedStop   map[string]context.CancelFunc
+	taskLocks    map[string]*taskLock
+	labelSeenMu  sync.Mutex
+	scanMu       sync.Mutex
+	scans        map[string]repoScan
+	pendingRepos map[string]string
+	wg           sync.WaitGroup
 }
 
 // Options configures optional dependencies for constructing an Orchestrator.
@@ -159,6 +164,7 @@ func New(opts Options) (*Orchestrator, error) {
 		runCtx:          context.Background(),
 		active:          make(map[string]*activeExecution),
 		inFlight:        make(map[string]struct{}),
+		cleaning:        make(map[string]struct{}),
 		queuedStop:      make(map[string]context.CancelFunc),
 		taskLocks:       make(map[string]*taskLock),
 	}
@@ -413,19 +419,28 @@ func (o *Orchestrator) activeTaskDescriptions(ctx context.Context, excludeTaskID
 }
 
 func (o *Orchestrator) notifyMatrix(ctx context.Context, plain, htmlBody string) {
+	o.notifyMatrixRef(ctx, plain, htmlBody, "", "")
+}
+
+func (o *Orchestrator) notifyMatrixRef(ctx context.Context, plain, htmlBody, kind, target string) {
 	if o.matrix == nil {
 		return
 	}
 	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
+	var eventID string
 	var err error
 	if strings.TrimSpace(htmlBody) != "" {
-		err = o.matrix.SendHTML(sendCtx, plain, htmlBody)
+		eventID, err = o.matrix.SendHTML(sendCtx, plain, htmlBody)
 	} else {
-		err = o.matrix.SendText(sendCtx, plain)
+		eventID, err = o.matrix.SendText(sendCtx, plain)
 	}
 	if err != nil {
 		o.logger.Printf("matrix notify failed: %v", err)
+	} else if eventID != "" && kind != "" && target != "" {
+		if err := o.store.SaveMatrixRef(sendCtx, o.matrix.RoomID(), eventID, kind, target); err != nil {
+			o.logger.Printf("save matrix reply reference: %v", err)
+		}
 	}
 }
 
@@ -679,7 +694,7 @@ func (o *Orchestrator) pollPRReviewsForRepo(ctx context.Context, repoCfg config.
 		if ctx.Err() != nil {
 			return
 		}
-		if o.isTaskBusy(ctx, t.ID) {
+		if merged, _, _ := o.store.GetKV(ctx, kvPRMergedPref+t.ID); merged == strconv.Itoa(t.PRNumber) {
 			continue
 		}
 		// Skip PRs already observed as merged or closed.
@@ -694,8 +709,16 @@ func (o *Orchestrator) pollPRReviewsForRepo(ctx context.Context, repoCfg config.
 		if err != nil {
 			continue
 		}
-		if pr.Merged || !strings.EqualFold(pr.State, "open") {
+		if pr.Merged {
+			o.handleMergedPR(ctx, repoCfg, t, pr)
+			continue
+		}
+		if !strings.EqualFold(pr.State, "open") {
 			_ = o.store.SetKV(ctx, kvPRClosedPref+t.ID, fmt.Sprintf("%d:%s", t.PRNumber, time.Now().UTC().Format(time.RFC3339)))
+			continue
+		}
+
+		if o.isTaskBusy(ctx, t.ID) {
 			continue
 		}
 
@@ -787,8 +810,9 @@ func (o *Orchestrator) isTaskBusy(ctx context.Context, taskID string) bool {
 	o.mu.Lock()
 	_, active := o.active[taskID]
 	_, queued := o.inFlight[taskID]
+	_, cleaning := o.cleaning[taskID]
 	o.mu.Unlock()
-	if active || queued {
+	if active || queued || cleaning {
 		return true
 	}
 	t, err := o.store.GetTask(ctx, taskID)
@@ -798,7 +822,7 @@ func (o *Orchestrator) isTaskBusy(ctx context.Context, taskID string) bool {
 	return t.Status == store.StatusRunning || t.Status == store.StatusQueued
 }
 
-// reserveInFlight atomically reserves taskID so concurrent RunTask/ReworkTask/CleanupTask
+// reserveInFlight atomically reserves taskID so concurrent RunTask/ReworkTask
 // calls cannot race through slow I/O before launching.
 func (o *Orchestrator) reserveInFlight(ctx context.Context, taskID string) bool {
 	o.mu.Lock()
@@ -807,6 +831,9 @@ func (o *Orchestrator) reserveInFlight(ctx context.Context, taskID string) bool 
 		return false
 	}
 	if _, queued := o.inFlight[taskID]; queued {
+		return false
+	}
+	if _, cleaning := o.cleaning[taskID]; cleaning {
 		return false
 	}
 	if t, err := o.store.GetTask(ctx, taskID); err == nil {
@@ -818,9 +845,40 @@ func (o *Orchestrator) reserveInFlight(ctx context.Context, taskID string) bool 
 	return true
 }
 
+func (o *Orchestrator) reserveCleaning(ctx context.Context, taskID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, active := o.active[taskID]; active {
+		return false
+	}
+	if _, queued := o.inFlight[taskID]; queued {
+		return false
+	}
+	if _, cleaning := o.cleaning[taskID]; cleaning {
+		return false
+	}
+	if t, err := o.store.GetTask(ctx, taskID); err == nil {
+		if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
+			return false
+		}
+	}
+	if o.cleaning == nil {
+		o.cleaning = make(map[string]struct{})
+	}
+	o.cleaning[taskID] = struct{}{}
+	return true
+}
+
+func (o *Orchestrator) releaseCleaning(taskID string) {
+	o.mu.Lock()
+	delete(o.cleaning, taskID)
+	o.mu.Unlock()
+}
+
 func (o *Orchestrator) releaseInFlight(taskID string) {
 	o.mu.Lock()
 	delete(o.inFlight, taskID)
+	delete(o.pendingRepos, taskID)
 	delete(o.queuedStop, taskID)
 	o.mu.Unlock()
 }
@@ -901,12 +959,35 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 
 // HandleMatrixMessage parses and executes a single Matrix ops command.
 func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
-	cmd, ok := matrix.ParseCommand(msg.Body)
+	ref, err := o.matrixReplyRef(ctx, msg.ReplyToEventID)
+	if err != nil {
+		o.notifyMatrix(ctx, "❌ Reply lookup failed: "+err.Error(), "")
+		return
+	}
+	cmd, ok := matrix.ParseCommandWithReply(msg.Body, ref != nil && (ref.Kind == "task" || ref.Kind == "issue"))
 	if !ok {
 		return
 	}
 
+	if err := o.applyMatrixReply(ctx, &cmd, ref); err != nil {
+		o.notifyMatrix(ctx, "❌ "+err.Error(), "")
+		return
+	}
 	switch cmd.Kind {
+	case matrix.CmdIssue:
+		if err := o.handleMatrixIssue(ctx, msg, cmd); err != nil {
+			o.notifyMatrix(ctx, "❌ Issue: "+err.Error(), "")
+		}
+	case matrix.CmdRepo:
+		if err := o.handleMatrixRepo(ctx, msg, cmd, ref); err != nil {
+			o.notifyMatrix(ctx, "❌ Repo: "+err.Error(), "")
+		}
+	case matrix.CmdTemplate:
+		reply, err := o.handleMatrixTemplate(ctx, cmd)
+		if err != nil {
+			reply = "❌ Template: " + err.Error()
+		}
+		o.notifyMatrix(ctx, reply, matrix.FormatPre(reply))
 	case matrix.CmdConfig:
 		reply, err := o.handleMatrixConfig(ctx, cmd)
 		if err != nil {
@@ -941,7 +1022,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			return
 		}
 		plain, html := formatTaskDetailMessage(det)
-		o.notifyMatrix(ctx, plain, html)
+		o.notifyMatrixRef(ctx, plain, html, "task", det.Task.ID)
 
 	case matrix.CmdLogs:
 		logsResp, err := o.TaskLogs(ctx, cmd.Target, cmd.Lines)
@@ -955,35 +1036,31 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		}
 		plain := fmt.Sprintf("Logs for %s (last %d lines):\n%s", logsResp.TaskID, len(logsResp.Lines), body)
 		html := fmt.Sprintf("%s (last %d lines):%s", matrix.FormatBold("Logs for "+logsResp.TaskID), len(logsResp.Lines), matrix.FormatPre(body))
-		o.notifyMatrix(ctx, plain, html)
+		o.notifyMatrixRef(ctx, plain, html, "task", logsResp.TaskID)
 
 	case matrix.CmdRun:
 		ctx := o.pinRuntime(ctx)
-		templateSpec, err := o.matrixPromptSpec(o.runtime(ctx).Config, cmd.Template)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Run failed: "+err.Error(), "")
-			return
-		}
 		parsed, err := forgejo.ParseIssueTarget(cmd.Target)
 		if err != nil {
 			o.notifyMatrix(ctx, "❌ Invalid target: "+err.Error(), "")
 			return
 		}
-		resp, err := o.RunTask(ctx, ipc.RunTaskRequest{
+		resp, err := o.runTask(ctx, ipc.RunTaskRequest{
 			Repo:         parsed.Repo,
 			IssueNumber:  parsed.IssueNumber,
 			CommentID:    parsed.CommentID,
 			Agent:        cmd.Agent,
 			Model:        cmd.Model,
-			Template:     templateSpec,
+			Template:     cmd.Template,
+			Note:         cmd.Note,
 			AllComments:  cmd.AllComments,
 			AutoShutdown: cmd.AutoShutdown,
-		})
+		}, dispatchOptions{matrix: true, allowTitleOnly: ref != nil && ref.Kind == "issue" && ref.Target == cmd.Target})
 		if err != nil {
 			o.notifyMatrix(ctx, "❌ Run failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "📥 "+resp.Message, "📥 "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "📥 "+resp.Message, "📥 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdRework:
 		resp, err := o.ReworkTask(ctx, cmd.Target, ipc.ReworkRequest{
@@ -996,7 +1073,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			o.notifyMatrix(ctx, "❌ Rework failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "🔁 "+resp.Message, "🔁 "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "🔁 "+resp.Message, "🔁 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdAppend:
 		resp, err := o.AppendTask(ctx, cmd.Target, ipc.SupplementRequest{
@@ -1007,7 +1084,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			o.notifyMatrix(ctx, "❌ Append failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "➕ "+resp.Message, "➕ "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "➕ "+resp.Message, "➕ "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdSteer:
 		resp, err := o.SteerTask(ctx, cmd.Target, cmd.Note)
@@ -1015,7 +1092,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			o.notifyMatrix(ctx, "❌ Steer failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "🧭 "+resp.Message, "🧭 "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "🧭 "+resp.Message, "🧭 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdStop:
 		resp, err := o.StopTask(ctx, cmd.Target)
@@ -1023,7 +1100,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			o.notifyMatrix(ctx, "❌ Stop failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "🛑 "+resp.Message, "🛑 "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "🛑 "+resp.Message, "🛑 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdCleanup:
 		resp, err := o.CleanupTask(ctx, cmd.Target)
@@ -1031,7 +1108,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			o.notifyMatrix(ctx, "❌ Cleanup failed: "+err.Error(), "")
 			return
 		}
-		o.notifyMatrix(ctx, "🧹 "+resp.Message, "🧹 "+matrix.EscapeHTML(resp.Message))
+		o.notifyMatrixRef(ctx, "🧹 "+resp.Message, "🧹 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
 
 	case matrix.CmdShutdown:
 		req := ipc.ShutdownRequest{
@@ -1131,6 +1208,15 @@ func (o *Orchestrator) TaskLogs(ctx context.Context, taskID string, lines int) (
 }
 
 func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ipc.ActionResponse, error) {
+	return o.runTask(ctx, req, dispatchOptions{})
+}
+
+type dispatchOptions struct {
+	matrix         bool
+	allowTitleOnly bool
+}
+
+func (o *Orchestrator) runTask(ctx context.Context, req ipc.RunTaskRequest, opts dispatchOptions) (*ipc.ActionResponse, error) {
 	ctx = o.pinRuntime(ctx)
 	state := o.runtime(ctx)
 	if o.forgejo == nil {
@@ -1156,6 +1242,11 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
 	}
 
+	templateSpec, err := o.resolveInitialTemplate(ctx, req.Template, repoCfg, opts.matrix)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+	}
+
 	existing, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, req.IssueNumber)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -1164,7 +1255,7 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 	if existing != nil {
 		taskID = existing.ID
 	}
-	if !o.reserveInFlight(ctx, taskID) {
+	if !o.reserveRepoTask(ctx, taskID, repoCfg.Name) {
 		return nil, fmt.Errorf("%w: task %s is already queued or running", ipc.ErrBadRequest, taskID)
 	}
 	launched := false
@@ -1201,15 +1292,10 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 		}
 	}
 
-	templateSpec, err := state.Config.ResolvePromptTemplate(req.Template, repoCfg.PromptTemplate, state.Config.Prompts.Initial)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
-	}
-
 	autoShutdown := req.AutoShutdown || repoCfg.AutoShutdown
 	taskDir := state.Config.TaskDir(taskID)
 	docsDir := filepath.Join(taskDir, "docs")
-	snap, err := o.prepareIssueSnapshot(ctx, owner, repo, issue, req.CommentID, req.AllComments, docsDir, branch, baseBranch, wtPath, templateSpec, autoShutdown || state.Config.Power.AllowAgentShutdown)
+	snap, err := o.prepareIssueSnapshot(ctx, owner, repo, issue, req.CommentID, req.AllComments, docsDir, branch, baseBranch, wtPath, templateSpec, req.Note, opts.allowTitleOnly, autoShutdown || state.Config.Power.AllowAgentShutdown)
 	if err != nil {
 		return nil, err
 	}
@@ -1229,6 +1315,7 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 		AutoShutdown:    autoShutdown,
 		SourceCommentID: req.CommentID,
 		AllComments:     req.AllComments,
+		DispatchNote:    req.Note,
 	}
 	if existing != nil {
 		task.CreatedAt = existing.CreatedAt
@@ -1259,7 +1346,7 @@ func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.Re
 	if err != nil {
 		return nil, err
 	}
-	if !o.reserveInFlight(ctx, t.ID) {
+	if !o.reserveRepoTask(ctx, t.ID, t.Repo) {
 		return nil, fmt.Errorf("%w: task %s is currently active; use append, steer, or stop first", ipc.ErrBadRequest, t.ID)
 	}
 	launched := false
@@ -1334,11 +1421,11 @@ func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.Re
 		o.ensureDocsLinked(ctx, t.WorktreePath, docsDir)
 	}
 
-	reworkTmpl, err := state.Config.ResolvePromptTemplate("", "", state.Config.Prompts.Rework)
+	reworkTmpl, err := o.resolveTemplate(ctx, "rework", state.Config.Prompts.Rework)
 	if err != nil {
 		return nil, err
 	}
-	prompt, err := runner.RenderReworkPrompt(reworkTmpl, t.Branch, t.BaseBranch, t.WorktreePath, reviewContexts, req.Note, newDocFiles)
+	prompt, err := runner.RenderReworkPromptSource(reworkTmpl, t.Branch, t.BaseBranch, t.WorktreePath, reviewContexts, req.Note, newDocFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -1421,8 +1508,14 @@ func (o *Orchestrator) SteerTask(ctx context.Context, taskID string, content str
 }
 
 func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content string, interrupt bool) (*ipc.ActionResponse, error) {
+	o.configMu.Lock()
+	defer o.configMu.Unlock()
 	state := o.runtime(ctx)
 	o.mu.Lock()
+	if _, cleaning := o.cleaning[id]; cleaning {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w: task %s is currently being cleaned up", ipc.ErrBadRequest, id)
+	}
 	ex := o.active[id]
 	_, busy := o.inFlight[id]
 	if busy {
@@ -1456,6 +1549,10 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
 		o.mu.Unlock()
 		return nil, fmt.Errorf("%w: task %s is already queued or running", ipc.ErrBadRequest, id)
+	}
+	if _, ok := o.state.Load().Config.ResolveRepo(t.Repo); !ok {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
 	repoCfg, ok := state.Config.ResolveRepo(t.Repo)
 	if !ok {
@@ -1536,10 +1633,10 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	if err != nil {
 		return nil, err
 	}
-	if !o.reserveInFlight(ctx, t.ID) {
+	if !o.reserveCleaning(ctx, t.ID) {
 		return nil, fmt.Errorf("%w: cannot cleanup active task %s; stop it first", ipc.ErrBadRequest, t.ID)
 	}
-	defer o.releaseInFlight(t.ID)
+	defer o.releaseCleaning(t.ID)
 
 	repoCfg, ok := state.Config.ResolveRepo(t.Repo)
 	if !ok {
@@ -1677,7 +1774,9 @@ func (o *Orchestrator) prepareIssueSnapshot(
 	branch string,
 	baseBranch string,
 	worktreePath string,
-	templateSpec string,
+	templateSpec runner.TemplateSpec,
+	note string,
+	allowTitleOnly bool,
 	autoShutdownHint bool,
 ) (*issueSnapshot, error) {
 	state := o.runtime(ctx)
@@ -1796,7 +1895,7 @@ func (o *Orchestrator) prepareIssueSnapshot(
 	downloaded = append(downloaded, attDocs...)
 
 	// Empty-context safety guard.
-	if strings.TrimSpace(strippedBody) == "" && len(solutionComments) == 0 && len(discussionComments) == 0 && len(downloaded) == 0 {
+	if !(allowTitleOnly && strings.TrimSpace(issue.Title) != "") && strings.TrimSpace(note) == "" && strings.TrimSpace(strippedBody) == "" && len(solutionComments) == 0 && len(discussionComments) == 0 && len(downloaded) == 0 {
 		return nil, fmt.Errorf("%w: issue #%d has empty body, no selected/pinned solution comment, and no attachments; pass a comment link or react with :%s: on a solution comment",
 			ipc.ErrBadRequest, issue.Number, state.Config.Forgejo.SolutionReaction)
 	}
@@ -1819,7 +1918,8 @@ func (o *Orchestrator) prepareIssueSnapshot(
 		_ = os.RemoveAll(docsDir)
 	}
 
-	prompt, err := runner.RenderInitialPrompt(templateSpec, runner.InitialPromptInput{
+	prompt, err := runner.RenderInitialPromptSource(templateSpec, runner.InitialPromptInput{
+		Note:             note,
 		Repo:             owner + "/" + repo,
 		IssueNumber:      issue.Number,
 		IssueTitle:       issue.Title,
@@ -2068,6 +2168,7 @@ func (o *Orchestrator) executeTask(
 			o.mu.Lock()
 			delete(o.active, t.ID)
 			delete(o.inFlight, t.ID)
+			delete(o.pendingRepos, t.ID)
 			delete(o.queuedStop, t.ID)
 			o.mu.Unlock()
 		}
@@ -2338,6 +2439,7 @@ func (o *Orchestrator) executeTask(
 				if err == nil {
 					delete(o.active, t.ID)
 					delete(o.inFlight, t.ID)
+					delete(o.pendingRepos, t.ID)
 					released = true
 				}
 			}
@@ -2366,9 +2468,10 @@ func (o *Orchestrator) markStopped(t *store.Task, reason string) {
 	t.FinishedAt = &now
 	_ = o.store.UpsertTask(context.Background(), t)
 	tag := taskTag(t)
-	o.notifyMatrix(context.Background(),
+	o.notifyMatrixRef(context.Background(),
 		fmt.Sprintf("🛑 [%s] Stopped (%s; worktree & session preserved)", tag, reason),
 		fmt.Sprintf("🛑 %s Stopped (%s; worktree & session preserved)", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(reason)),
+		"task", t.ID,
 	)
 	o.power.TickWhenIdle(context.Background())
 }
@@ -2396,11 +2499,11 @@ func (o *Orchestrator) buildSupplementTurnPrompt(ctx context.Context, kind strin
 			return "", fmt.Errorf("link supplement docs: %w", err)
 		}
 	}
-	supTmpl, err := state.Config.ResolvePromptTemplate("", "", state.Config.Prompts.Supplement)
+	supTmpl, err := o.resolveTemplate(ctx, "supplement", state.Config.Prompts.Supplement)
 	if err != nil {
 		return "", err
 	}
-	return runner.RenderSupplementPrompt(supTmpl, kind, contents, newDocFiles)
+	return runner.RenderSupplementPromptSource(supTmpl, kind, contents, newDocFiles)
 }
 
 func (o *Orchestrator) ensureDocsLinked(ctx context.Context, worktreePath, docsDir string) {
@@ -2537,9 +2640,10 @@ func (o *Orchestrator) failTask(ctx context.Context, t *store.Task, err error) {
 
 	o.logger.Printf("task %s failed: %v", t.ID, err)
 	tag := taskTag(t)
-	o.notifyMatrix(context.Background(),
+	o.notifyMatrixRef(context.Background(),
 		fmt.Sprintf("❌ [%s] Failed: %s", tag, err.Error()),
 		fmt.Sprintf("❌ %s Failed: %s", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(err.Error())),
+		"task", t.ID,
 	)
 	o.power.TickWhenIdle(context.Background())
 }
@@ -2631,7 +2735,7 @@ func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kin
 	if docCount > 0 {
 		html += fmt.Sprintf(" — %d docs attached", docCount)
 	}
-	o.notifyMatrix(ctx, plain, html)
+	o.notifyMatrixRef(ctx, plain, html, "task", t.ID)
 }
 
 func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, elapsed time.Duration) {
@@ -2665,7 +2769,7 @@ func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, e
 	}
 	htmlParts = append(htmlParts, fmt.Sprintf("Remaining active: %d", len(remaining)))
 
-	o.notifyMatrix(ctx, strings.Join(plainParts, " | "), strings.Join(htmlParts, " | "))
+	o.notifyMatrixRef(ctx, strings.Join(plainParts, " | "), strings.Join(htmlParts, " | "), "task", t.ID)
 }
 
 func formatStatusMessage(st *ipc.StatusResponse) (string, string) {

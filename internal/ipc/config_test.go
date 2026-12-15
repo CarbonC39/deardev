@@ -70,3 +70,47 @@ func TestConfigAndRepoIPCRoundTrip(t *testing.T) {
 		t.Fatalf("repo list after removal = %+v, %v", list, err)
 	}
 }
+
+func TestTemplateIPCRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "ipc.sock")
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &config.Config{DataDir: dir, SocketPath: socket}
+	cfg.Prompts.Presets = map[string]string{"style": "TOML {{.Goal}}"}
+	o, err := orchestrator.New(orchestrator.Options{Config: cfg, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := ipc.NewServer(socket, o)
+	if err := server.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client := ipc.NewClient(socket)
+	if _, err := client.TemplateSave(ctx, ipc.TemplateSaveRequest{Name: "style", Body: "README.md"}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := client.TemplateList(ctx)
+	if err != nil || len(list.Templates) != 1 || list.Templates[0].Source != "db" || list.Templates[0].Kind != "initial" {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	entry, err := client.TemplateGet(ctx, "STYLE")
+	if err != nil || entry.Body != "README.md" || entry.Source != "db" {
+		t.Fatalf("entry = %+v, %v", entry, err)
+	}
+	if _, err := client.TemplateSave(ctx, ipc.TemplateSaveRequest{Name: "style", Kind: "supplement", Body: "{{.IssueBody}}"}); !errors.Is(err, ipc.ErrBadRequest) {
+		t.Fatalf("validation = %v", err)
+	}
+	if _, err := client.TemplateRemove(ctx, ipc.TemplateRemoveRequest{Name: "style"}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = client.TemplateGet(ctx, "style")
+	if err != nil || entry.Body != "TOML {{.Goal}}" || entry.Source != "toml" {
+		t.Fatalf("fallback = %+v, %v", entry, err)
+	}
+}

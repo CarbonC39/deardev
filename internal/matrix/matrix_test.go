@@ -3,6 +3,7 @@ package matrix
 import (
 	"context"
 	"encoding/json"
+	"maunium.net/go/mautrix/event"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -48,10 +49,10 @@ func TestWhoAmIAndSend(t *testing.T) {
 		t.Fatalf("WhoAmI = %q, want @bot:example.com", uid)
 	}
 
-	if err := c.SendText(context.Background(), "hello"); err != nil {
+	if id, err := c.SendText(context.Background(), "hello"); err != nil || id != "$ev1" {
 		t.Fatalf("SendText failed: %v", err)
 	}
-	if err := c.SendHTML(context.Background(), "hello", "<strong>hello</strong>"); err != nil {
+	if id, err := c.SendHTML(context.Background(), "hello", "<strong>hello</strong>"); err != nil || id != "$ev1" {
 		t.Fatalf("SendHTML failed: %v", err)
 	}
 
@@ -145,7 +146,7 @@ func TestRunSyncLoopColdStartAndFiltering(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(received) != 1 || received[0].EventID != "$ok" || received[0].Body != "!status" {
+	if len(received) != 1 || received[0].EventID != "$ok" || received[0].Body != "  !status  " {
 		t.Fatalf("unexpected received messages: %+v", received)
 	}
 	if received[0].Timestamp.IsZero() {
@@ -375,5 +376,65 @@ func TestEmptyAllowedUsersDenyCommands(t *testing.T) {
 	c := NewClient("https://matrix.example", "token", "!ops:example", []string{" ", "\t"})
 	if c.isAllowedSender("@user:example") {
 		t.Fatal("blank allowlist accepted a sender")
+	}
+}
+
+func TestWorkflowCommandBodiesAndReplies(t *testing.T) {
+	for _, tc := range []struct {
+		text         string
+		reply        bool
+		kind         CommandKind
+		target, note string
+		lines        int
+	}{
+		{"  !run demo#42 codex -- keep it small\n    keep this indentation\n  \n", false, CmdRun, "demo#42", "keep it small\n    keep this indentation", 0},
+		{"!run codex -t release -- keep it small", true, CmdRun, "", "keep it small", 0},
+		{"!run codex gpt-5 -- keep it small", true, CmdRun, "", "keep it small", 0},
+		{"!run demo#42\n    preserve code\n\n", false, CmdRun, "demo#42", "    preserve code", 0},
+		{"!logs 100", true, CmdLogs, "", "", 100},
+		{"!logs 100", false, CmdLogs, "100", "", 20},
+		{"!logs #23 50", true, CmdLogs, "#23", "", 50},
+		{"!logs 0", true, CmdUnknown, "", "", 0},
+		{"!task", true, CmdTask, "", "", 0},
+		{"!append --after-turn -- update tests", true, CmdAppend, "", "update tests", 0},
+		{"!steer\n    review this", true, CmdSteer, "", "    review this", 0},
+		{"!rework --fresh codex -- fix tests", true, CmdRework, "", "fix tests", 0},
+		{"!issue demo --run Upgrade dependencies -- Update the lockfile", false, CmdIssue, "demo", "Update the lockfile", 0},
+		{"!issue demo Upgrade dependencies\nUpdate the lockfile", false, CmdIssue, "demo", "Update the lockfile", 0},
+		{"!template save check --kind rework -- {{.Reviews}}", false, CmdTemplate, "check", "{{.Reviews}}", 0},
+		{"!template save check\n{{.Note}}", false, CmdTemplate, "check", "{{.Note}}", 0},
+		{"!repo add 2 1", true, CmdRepo, "", "", 0},
+		{"!shutdown\nnow", false, CmdUnknown, "", "", 0},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			c, ok := ParseCommandWithReply(tc.text, tc.reply)
+			if !ok || c.Kind != tc.kind || c.Target != tc.target || c.Note != tc.note || c.Lines != tc.lines {
+				t.Fatalf("command = %+v, %t", c, ok)
+			}
+			if c.Kind == CmdIssue && (c.Title != "Upgrade dependencies" || c.RunIssue != strings.Contains(tc.text, "--run")) {
+				t.Fatalf("issue = %+v", c)
+			}
+			if tc.text == "!run codex gpt-5 -- keep it small" && (c.Agent != "codex" || c.Model != "gpt-5") {
+				t.Fatalf("reply run positional model = %+v", c)
+			}
+		})
+	}
+}
+
+func TestReplyFallbackAndEditFiltering(t *testing.T) {
+	body := "> <@bot:example.com> previous\n> reply\n\n  !append\n    indented\n"
+	content := event.MessageEventContent{Body: body}
+	if _, _, ok := commandMessage(&content); ok {
+		t.Fatal("plain quote was accepted as a command")
+	}
+	content.RelatesTo = &event.RelatesTo{InReplyTo: &event.InReplyTo{EventID: "$ref"}}
+	got, reply, ok := commandMessage(&content)
+	if !ok || reply != "$ref" || got != "  !append\n    indented\n" {
+		t.Fatalf("message = %q, %q, %t", got, reply, ok)
+	}
+	content.Body = "!run demo#42"
+	content.RelatesTo.Type = event.RelReplace
+	if _, _, ok := commandMessage(&content); ok {
+		t.Fatal("edit was accepted as a command")
 	}
 }

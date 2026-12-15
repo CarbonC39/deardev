@@ -314,3 +314,62 @@ func TestRejectForeignAndOrphanedWorktrees(t *testing.T) {
 		t.Fatalf("orphaned worktree file = %q, %v", got, err)
 	}
 }
+
+func TestSyncMergedBaseProtectsCheckoutAndLocalCommits(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	origin, seed, local := filepath.Join(dir, "origin.git"), filepath.Join(dir, "seed"), filepath.Join(dir, "local")
+	runGitCmd(t, dir, "init", "--bare", "-b", "trunk", origin)
+	runGitCmd(t, dir, "clone", origin, seed)
+	configureGitUser(t, seed)
+	runGitCmd(t, seed, "commit", "--allow-empty", "-m", "initial")
+	runGitCmd(t, seed, "push", "origin", "trunk")
+	runGitCmd(t, dir, "clone", origin, local)
+	configureGitUser(t, local)
+	manager := NewManager()
+	check := func(want string) {
+		t.Helper()
+		got, err := manager.SyncMergedBase(ctx, local, "trunk")
+		if err != nil || got != want {
+			t.Fatalf("sync = %q, %v; want %q", got, err, want)
+		}
+	}
+	advance := func() string {
+		t.Helper()
+		runGitCmd(t, seed, "commit", "--allow-empty", "-m", "merge")
+		runGitCmd(t, seed, "push", "origin", "trunk")
+		return runGitCmd(t, seed, "rev-parse", "HEAD")
+	}
+	want := advance()
+	dirty := filepath.Join(local, "untracked")
+	if err := os.WriteFile(dirty, []byte("user work"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("skipped (local repo has uncommitted changes)")
+	if got := runGitCmd(t, local, "rev-parse", "HEAD"); got == want {
+		t.Fatal("dirty checkout moved")
+	}
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	check("synced")
+	if got := runGitCmd(t, local, "rev-parse", "HEAD"); got != want {
+		t.Fatal("checked-out base did not advance")
+	}
+	runGitCmd(t, local, "switch", "--detach")
+	detached := want
+	want = advance()
+	check("fast-forwarded local ref")
+	if got := runGitCmd(t, local, "rev-parse", "trunk"); got != want {
+		t.Fatalf("trunk = %s", got)
+	}
+	if got := runGitCmd(t, local, "rev-parse", "HEAD"); got != detached {
+		t.Fatal("detached HEAD moved")
+	}
+	runGitCmd(t, local, "switch", "trunk")
+	runGitCmd(t, local, "commit", "--allow-empty", "-m", "local")
+	advance()
+	check("skipped (cannot fast-forward)")
+	runGitCmd(t, local, "switch", "--detach")
+	check("skipped (cannot fast-forward)")
+}

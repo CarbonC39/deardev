@@ -316,7 +316,7 @@ func TestMatrixPromptPermissionsAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, spec := range []string{good, "trusted", "Issue {{.Title}}", "Issue\nsecond line"} {
-		if _, err := o.matrixPromptSpec(cfg, spec); err != nil {
+		if _, err := o.matrixPromptSpec(ctx, cfg, spec); err != nil {
 			t.Errorf("Matrix rejected %q: %v", spec, err)
 		}
 	}

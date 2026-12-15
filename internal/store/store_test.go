@@ -541,3 +541,51 @@ func TestListReviewTasksByRepoIncludesOlderTasks(t *testing.T) {
 		t.Fatalf("review tasks = %v, %v", got, err)
 	}
 }
+
+func TestWorkflowPersistence(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &Task{Repo: "owner/repo", IssueNumber: 7, Status: StatusReview, DispatchNote: "  dispatch\n    guidance"}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMatrixRef(ctx, "!room", "$note", "task", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertTemplate(ctx, Template{Name: "Sample", Body: "README.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertTemplate(ctx, Template{Name: "sample", Kind: "rework", Body: "{{.Goal}}"}); err == nil {
+		t.Fatal("saved an invalid rework template")
+	}
+	if claimed, err := st.ClaimKV(ctx, "matrix:issue_ev:$event", "pending"); err != nil || !claimed {
+		t.Fatalf("claim = %t, %v", claimed, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if got, err := st.GetTask(ctx, task.ID); err != nil || got.DispatchNote != task.DispatchNote {
+		t.Fatalf("task = %+v, %v", got, err)
+	}
+	if ref, err := st.GetMatrixRef(ctx, "!room", "$note"); err != nil || ref.Target != task.ID || ref.Kind != "task" {
+		t.Fatalf("ref = %+v, %v", ref, err)
+	}
+	if _, err := st.GetMatrixRef(ctx, "!other", "$note"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-room lookup: %v", err)
+	}
+	if tmpl, err := st.GetTemplate(ctx, "sAMPLE"); err != nil || tmpl.Body != "README.md" || tmpl.Kind != "initial" {
+		t.Fatalf("template = %+v, %v", tmpl, err)
+	}
+	if claimed, err := st.ClaimKV(ctx, "matrix:issue_ev:$event", "pending"); err != nil || claimed {
+		t.Fatalf("duplicate claim = %t, %v", claimed, err)
+	}
+}

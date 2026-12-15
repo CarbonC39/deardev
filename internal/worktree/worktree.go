@@ -414,6 +414,36 @@ func (m *Manager) HasUncommittedChanges(ctx context.Context, worktreePath string
 	return strings.TrimSpace(out) != "", nil
 }
 
+// HasProtectedChanges reports whether worktreePath has uncommitted changes or ignored
+// files other than daemon-managed symlinks (".deardev-docs").
+func (m *Manager) HasProtectedChanges(ctx context.Context, worktreePath string) (uncommitted bool, ignored bool, err error) {
+	out, err := m.runGit(ctx, worktreePath, "status", "--porcelain=v1", "--ignored=matching", "-z")
+	if err != nil {
+		return false, false, fmt.Errorf("check git status in %s: %w", worktreePath, err)
+	}
+	entries := strings.Split(out, "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 4 {
+			continue
+		}
+		code := entry[:2]
+		name := strings.TrimSuffix(entry[3:], "/")
+		if code == "!!" {
+			if name == ".deardev-docs" {
+				continue
+			}
+			ignored = true
+			continue
+		}
+		uncommitted = true
+		if code[0] == 'R' || code[0] == 'C' {
+			i++
+		}
+	}
+	return uncommitted, ignored, nil
+}
+
 // PushBranch pushes branch in worktreePath to origin and sets upstream tracking.
 func (m *Manager) PushBranch(ctx context.Context, worktreePath, branch string) error {
 	if _, err := m.runGit(ctx, worktreePath, "push", "-u", "origin", branch); err != nil {
@@ -447,7 +477,7 @@ func (m *Manager) RemoveWorktree(ctx context.Context, repoPath, worktreePath str
 func (m *Manager) runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -459,4 +489,53 @@ func (m *Manager) runGit(ctx context.Context, dir string, args ...string) (strin
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return stdout.String(), nil
+}
+
+// SyncMergedBase fetches origin and fast-forwards only the requested local branch.
+func (m *Manager) SyncMergedBase(ctx context.Context, repoPath, baseBranch string) (string, error) {
+	unlock := m.lockRepo(repoPath)
+	defer unlock()
+
+	if _, err := m.runGit(ctx, repoPath, "fetch", "origin"); err != nil {
+		return "", err
+	}
+	local := "refs/heads/" + baseBranch
+	if _, err := m.runGit(ctx, repoPath, "check-ref-format", local); err != nil {
+		return "", err
+	}
+	head, err := m.runGit(ctx, repoPath, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil && !gitExitCode(err, 1) {
+		return "", err
+	}
+	onBase := strings.TrimSpace(head) == baseBranch
+	if onBase {
+		dirty, err := m.HasUncommittedChanges(ctx, repoPath)
+		if dirty || err != nil {
+			return "skipped (local repo has uncommitted changes)", nil
+		}
+		_, err = m.runGit(ctx, repoPath, "merge", "--ff-only", "--no-overwrite-ignore", "refs/remotes/origin/"+baseBranch)
+		if err != nil {
+			if strings.Contains(err.Error(), "Not possible to fast-forward") {
+				return "skipped (cannot fast-forward)", nil
+			}
+			if strings.Contains(err.Error(), "would be overwritten by merge") {
+				return "skipped (ignored files would be overwritten)", nil
+			}
+			return "", err
+		}
+		return "synced", nil
+	}
+	_, err = m.runGit(ctx, repoPath, "fetch", "origin", local+":"+local)
+	if err != nil {
+		if strings.Contains(err.Error(), "(non-fast-forward)") {
+			return "skipped (cannot fast-forward)", nil
+		}
+		return "", err
+	}
+	return "fast-forwarded local ref", nil
+}
+
+func gitExitCode(err error, code int) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == code
 }

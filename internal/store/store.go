@@ -28,6 +28,7 @@ const timeFormat = "2006-01-02T15:04:05.000000000Z"
 
 // Task represents an issue-driven coding task managed by deardev.
 type Task struct {
+	DispatchNote    string     `json:"dispatch_note,omitempty"`
 	ID              string     `json:"id"`
 	ShortID         int64      `json:"short_id"`
 	Repo            string     `json:"repo"`
@@ -221,35 +222,53 @@ CREATE TABLE IF NOT EXISTS kv (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.db.Exec(schema + templatesSchema + matrixRefsSchema); err != nil {
+		return err
+	}
+	if err := s.addTaskColumns(); err != nil {
 		return err
 	}
 	return s.migrateShortIDs()
 }
 
-func (s *Store) migrateShortIDs() error {
+func (s *Store) addTaskColumns() error {
 	// Add short_id column on existing databases created before short_id existed.
 	rows, err := s.db.Query(`PRAGMA table_info(tasks)`)
 	if err != nil {
 		return fmt.Errorf("inspect tasks schema: %w", err)
 	}
-	hasShortID := false
+	columns := map[string]bool{}
 	for rows.Next() {
 		var cid int
 		var name, ctype string
 		var notnull, pk int
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "short_id" {
-			hasShortID = true
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
 		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
 	rows.Close()
-	if !hasShortID {
+	if !columns["dispatch_note"] {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN dispatch_note TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !columns["short_id"] {
 		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN short_id INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add tasks.short_id column: %w", err)
 		}
 	}
 
+	return nil
+}
+
+func (s *Store) migrateShortIDs() error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_short_id ON tasks(short_id) WHERE short_id > 0`); err != nil {
 		return fmt.Errorf("create idx_tasks_short_id: %w", err)
 	}
@@ -348,13 +367,13 @@ INSERT INTO tasks (
 	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
-	last_error, last_summary, diff_stat, source_comment_id, all_comments,
+	last_error, last_summary, diff_stat, source_comment_id, all_comments, dispatch_note,
 	created_at, updated_at, started_at, finished_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?
 )
 ON CONFLICT(id) DO UPDATE SET
@@ -378,6 +397,7 @@ ON CONFLICT(id) DO UPDATE SET
 	diff_stat = excluded.diff_stat,
 	source_comment_id = excluded.source_comment_id,
 	all_comments = excluded.all_comments,
+ dispatch_note = excluded.dispatch_note,
 	updated_at = excluded.updated_at,
 	started_at = excluded.started_at,
 	finished_at = excluded.finished_at;
@@ -386,7 +406,7 @@ ON CONFLICT(id) DO UPDATE SET
 		t.ID, t.ShortID, t.Repo, t.IssueNumber, t.IssueTitle, t.IssueURL,
 		t.PRNumber, t.PRURL, t.Branch, t.BaseBranch, t.WorktreePath,
 		t.Agent, t.Model, t.SessionID, t.Status, boolToInt(t.AutoShutdown),
-		t.LastError, t.LastSummary, t.DiffStat, t.SourceCommentID, boolToInt(t.AllComments),
+		t.LastError, t.LastSummary, t.DiffStat, t.SourceCommentID, boolToInt(t.AllComments), t.DispatchNote,
 		formatTime(t.CreatedAt), formatTime(t.UpdatedAt), formatNullTime(t.StartedAt), formatNullTime(t.FinishedAt),
 	); err != nil {
 		return fmt.Errorf("upsert task %s: %w", t.ID, err)
@@ -401,7 +421,7 @@ const taskSelectCols = `
 	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
-	last_error, last_summary, diff_stat, source_comment_id, all_comments,
+	last_error, last_summary, diff_stat, source_comment_id, all_comments, dispatch_note,
 	created_at, updated_at, started_at, finished_at
 `
 
@@ -752,7 +772,7 @@ func scanTask(row rowScanner) (*Task, error) {
 		&t.ID, &t.ShortID, &t.Repo, &t.IssueNumber, &t.IssueTitle, &t.IssueURL,
 		&t.PRNumber, &t.PRURL, &t.Branch, &t.BaseBranch, &t.WorktreePath,
 		&t.Agent, &t.Model, &t.SessionID, &t.Status, &autoShutdown,
-		&t.LastError, &t.LastSummary, &t.DiffStat, &t.SourceCommentID, &allComments,
+		&t.LastError, &t.LastSummary, &t.DiffStat, &t.SourceCommentID, &allComments, &t.DispatchNote,
 		&createdStr, &updatedStr, &startedStr, &finishedStr,
 	)
 	if err != nil {

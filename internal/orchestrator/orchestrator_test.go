@@ -281,7 +281,7 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 	}
 
 	// 2. Dispatch issue #42 (blank body except ## 备忘 + 🚀 reaction on comment #101 with Google Doc URL).
-	resp, err := orch.RunTask(ctx, ipc.RunTaskRequest{Repo: "demo", IssueNumber: 42})
+	resp, err := orch.RunTask(ctx, ipc.RunTaskRequest{Repo: "demo", IssueNumber: 42, Note: "Keep the patch small"})
 	if err != nil {
 		t.Fatalf("RunTask #42 failed: %v", err)
 	}
@@ -310,6 +310,9 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 	}
 	promptBytes, _ := os.ReadFile(prompts[0])
 	promptStr := string(promptBytes)
+	if task.DispatchNote != "Keep the patch small" || !strings.Contains(promptStr, "Keep the patch small\n\n## Instructions") {
+		t.Fatalf("dispatch note not persisted and rendered: %q, %q", task.DispatchNote, promptStr)
+	}
 	if strings.Contains(promptStr, "private scratchpad note") || strings.Contains(promptStr, "random memo comment") {
 		t.Fatalf("memo content leaked into prompt:\n%s", promptStr)
 	}
