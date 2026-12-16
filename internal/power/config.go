@@ -1,6 +1,6 @@
 package power
 
-import "forge.lomia.uk/CarbonC/deardev/internal/config"
+import "craft.lomia.uk/CarbonC/deardev/internal/config"
 
 // OptionsFromConfig converts effective configuration into guard options.
 func OptionsFromConfig(cfg config.PowerConfig) Options {

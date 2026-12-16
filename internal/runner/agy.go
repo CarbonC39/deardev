@@ -157,3 +157,34 @@ func (r *AgyRunner) exec(ctx context.Context, args []string, req RunRequest, spi
 	}
 	return proc, err
 }
+
+func init() {
+	RegisterDriver(DriverSpec{
+		Name:       "agy",
+		DefaultBin: DefaultAgyOptions().Bin,
+		OverrideFields: []OverrideField{
+			{"model", "string", "Agy model"},
+			{"effort", "string", "Agy effort"},
+			{"agent", "string", "Agy agent"},
+		},
+		DefaultOptions: func() map[string]any {
+			d := DefaultAgyOptions()
+			return map[string]any{
+				"mode":   d.Mode,
+				"model":  "",
+				"effort": "",
+				"agent":  "",
+			}
+		},
+		Build: func(opts map[string]any) (Runner, error) {
+			return NewAgyRunner(AgyOptions{
+				Bin:       opts["bin"].(string),
+				ExtraArgs: opts["extra_args"].([]string),
+				Mode:      opts["mode"].(string),
+				Model:     opts["model"].(string),
+				Effort:    opts["effort"].(string),
+				Agent:     opts["agent"].(string),
+			}), nil
+		},
+	})
+}

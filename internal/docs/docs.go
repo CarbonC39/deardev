@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // RefKind identifies the source type of an extracted document reference.
@@ -48,15 +51,84 @@ type CmdRunner interface {
 	Run(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
 }
 
+var ErrLimitExceeded = errors.New("document download limit exceeded")
+
+const maxCmdOutputBytes = 1 << 20
+
+type boundedOutput struct {
+	bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if remaining := b.limit - b.Len(); n > remaining {
+		p = p[:remaining]
+		b.truncated = true
+	}
+	_, err := b.Buffer.Write(p)
+	return n, err
+}
+
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+	stdout := &boundedOutput{limit: maxCmdOutputBytes}
+	stderr := &boundedOutput{limit: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err == nil && stdout.truncated && len(args) > 0 && args[0] == "lsjson" {
+		err = fmt.Errorf("%w: rclone listing exceeds %d bytes", ErrLimitExceeded, maxCmdOutputBytes)
+	}
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+type summarizedFetchError struct {
+	cause   error
+	message string
+}
+
+func (e summarizedFetchError) Error() string { return e.message }
+func (e summarizedFetchError) Unwrap() error { return e.cause }
+
+// SummarizeFetchError describes common rclone failures while retaining their details.
+func SummarizeFetchError(err error) string {
+	if err == nil {
+		return ""
+	}
+	detail := err.Error()
+	var summarized summarizedFetchError
+	if errors.As(err, &summarized) {
+		return detail
+	}
+	lower := strings.ToLower(detail)
+	switch {
+	case errors.Is(err, ErrLimitExceeded):
+		return detail
+	case errors.Is(err, context.DeadlineExceeded):
+		return "document download timed out: " + detail
+	case errors.Is(err, exec.ErrNotFound), strings.Contains(lower, "didn't find section in config file"):
+		return "rclone is missing or its remote is not configured: " + detail
+	case strings.Contains(lower, "403"), strings.Contains(lower, "permission denied"):
+		return "document access denied: " + detail
+	case strings.Contains(lower, "404"), strings.Contains(lower, "not found"):
+		return "document not found: " + detail
+	}
+	return detail
 }
 
 var (
@@ -185,7 +257,21 @@ func trimTrailingPunct(s string) string {
 }
 
 // Fetcher downloads Google Docs, Drive files, and rclone paths via rclone.
+// FetcherOptions configures the rclone export and download limits.
+type FetcherOptions struct {
+	RcloneBin, GDriveRemote, ExportFormat string
+	MaxFileBytes, MaxTotalBytes           int64
+	MaxFiles                              int
+	FetchTimeout                          time.Duration
+}
+
+// DefaultFetcherOptions returns the standard size, count, and timeout limits.
+func DefaultFetcherOptions() FetcherOptions {
+	return FetcherOptions{MaxFileBytes: 50 << 20, MaxTotalBytes: 200 << 20, MaxFiles: 50, FetchTimeout: 2 * time.Minute}
+}
+
 type Fetcher struct {
+	options      FetcherOptions
 	rcloneBin    string
 	gdriveRemote string
 	exportFormat string
@@ -194,6 +280,14 @@ type Fetcher struct {
 
 // NewFetcher constructs a Fetcher with defaults ("rclone", "gdrive", "md") for empty arguments.
 func NewFetcher(rcloneBin, gdriveRemote, exportFormat string) *Fetcher {
+	opts := DefaultFetcherOptions()
+	opts.RcloneBin, opts.GDriveRemote, opts.ExportFormat = rcloneBin, gdriveRemote, exportFormat
+	return NewFetcherWithOptions(opts)
+}
+
+// NewFetcherWithOptions accepts explicit limits. Zero disables the corresponding limit.
+func NewFetcherWithOptions(opts FetcherOptions) *Fetcher {
+	rcloneBin, gdriveRemote, exportFormat := opts.RcloneBin, opts.GDriveRemote, opts.ExportFormat
 	if strings.TrimSpace(rcloneBin) == "" {
 		rcloneBin = "rclone"
 	}
@@ -205,6 +299,7 @@ func NewFetcher(rcloneBin, gdriveRemote, exportFormat string) *Fetcher {
 		exportFormat = "md,xlsx,pptx,svg"
 	}
 	return &Fetcher{
+		options:      opts,
 		rcloneBin:    rcloneBin,
 		gdriveRemote: gdriveRemote,
 		exportFormat: exportFormat,
@@ -221,25 +316,75 @@ func (f *Fetcher) SetRunner(r CmdRunner) {
 
 // FetchAll downloads all refs into destDir, returning metadata for each local file.
 func (f *Fetcher) FetchAll(ctx context.Context, refs []DocRef, destDir string) ([]DownloadedDoc, error) {
+	if f.options.MaxFileBytes < 0 || f.options.MaxTotalBytes < 0 || f.options.MaxFiles < 0 {
+		return nil, errors.New("document download limits must be non-negative")
+	}
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create docs destination directory %s: %w", destDir, err)
 	}
 
 	var downloaded []DownloadedDoc
+	var total int64
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("fetch cancelled: %w", err)
 		}
-		docs, err := f.fetchOne(ctx, ref, destDir)
+		if max := f.options.MaxFiles; max > 0 && len(downloaded) >= max {
+			return nil, fmt.Errorf("%w: file budget of %d exhausted", ErrLimitExceeded, max)
+		}
+		docs, err := f.fetchOne(ctx, ref, destDir, len(downloaded), total)
 		if err != nil {
 			return nil, err
 		}
 		downloaded = append(downloaded, docs...)
+		for _, doc := range docs {
+			total += doc.SizeBytes
+		}
 	}
 	return downloaded, nil
 }
 
-func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]DownloadedDoc, error) {
+type listingEntry struct {
+	Path  string `json:"Path"`
+	Size  *int64 `json:"Size"`
+	IsDir bool   `json:"IsDir"`
+}
+
+func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string, count int, total int64) ([]DownloadedDoc, error) {
+	if f.options.FetchTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, f.options.FetchTimeout)
+		defer cancel()
+	}
+	check := func(name string, size int64, count int, total *int64) error {
+		if max := f.options.MaxFiles; max > 0 && count > max {
+			return fmt.Errorf("%w: %d files exceeds limit of %d", ErrLimitExceeded, count, max)
+		}
+		if max := f.options.MaxFileBytes; max > 0 && size > max {
+			return fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrLimitExceeded, name, size, max)
+		}
+		if size >= 0 {
+			if max := f.options.MaxTotalBytes; max > 0 && size > max-*total {
+				return fmt.Errorf("%w: %s is %d bytes with %d bytes remaining in total budget", ErrLimitExceeded, name, size, max-*total)
+			}
+			*total += size
+		}
+		return nil
+	}
+	run := func(ctx context.Context, args ...string) ([]byte, error) {
+		stdout, stderr, err := f.runner.Run(ctx, f.rcloneBin, args...)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			failure := fmt.Errorf("%s %s: %w", f.rcloneBin, args[0], err)
+			if detail := strings.TrimSpace(string(stderr)); detail != "" {
+				failure = fmt.Errorf("%w: %s", failure, detail)
+			}
+			return nil, summarizedFetchError{cause: failure, message: SummarizeFetchError(failure)}
+		}
+		return stdout, nil
+	}
 	tempSubDir, err := os.MkdirTemp(destDir, ".fetch-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp fetch dir in %s: %w", destDir, err)
@@ -270,6 +415,30 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		if source == "" {
 			source = ref.RemotePath
 		}
+		listing, err := run(ctx, "lsjson", "--recursive", "--files-only", "--drive-export-formats", f.exportFormat, "--", ref.RemotePath)
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", source, err)
+		}
+		var entries []listingEntry
+		if err := json.Unmarshal(listing, &entries); err != nil {
+			return nil, fmt.Errorf("decode listing for %s: %w", source, err)
+		}
+		if entries == nil {
+			return nil, fmt.Errorf("invalid listing for %s: expected an array", source)
+		}
+		if max := f.options.MaxFiles; max > 0 && len(entries) > max-count {
+			return nil, fmt.Errorf("list %s: %w: more than %d files", source, ErrLimitExceeded, max)
+		}
+		known := total
+		for i, entry := range entries {
+			if strings.TrimSpace(entry.Path) == "" || entry.IsDir || entry.Size == nil {
+				return nil, fmt.Errorf("invalid listing for %s: entry %d must have a path and size and be a file", source, i)
+			}
+			if err := check(entry.Path, *entry.Size, count+len(entries), &known); err != nil {
+				return nil, fmt.Errorf("list %s: %w", source, err)
+			}
+		}
+
 		args = []string{
 			"copy",
 			"--drive-export-formats", f.exportFormat,
@@ -281,13 +450,47 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		return nil, fmt.Errorf("unsupported doc ref kind %q", ref.Kind)
 	}
 
-	_, stderr, err := f.runner.Run(ctx, f.rcloneBin, args...)
-	if err != nil {
-		errMsg := strings.TrimSpace(string(stderr))
-		if errMsg != "" {
-			return nil, fmt.Errorf("fetch %s via %s: %w: %s", source, f.rcloneBin, err, errMsg)
+	downloadCtx, cancelDownload := context.WithCancel(ctx)
+	defer cancelDownload()
+	var monitored <-chan error
+	if f.options.MaxFileBytes > 0 || f.options.MaxTotalBytes > 0 || f.options.MaxFiles > 0 {
+		monitored = monitorStaging(downloadCtx, cancelDownload, func() error {
+			stagedCount, stagedTotal := count, total
+			return filepath.WalkDir(tempSubDir, func(path string, entry os.DirEntry, err error) error {
+				if errors.Is(err, os.ErrNotExist) && path != tempSubDir {
+					// rclone can rename a partial file while the scan is in progress.
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if downloadCtx.Err() != nil {
+					return filepath.SkipAll
+				}
+				if entry.IsDir() {
+					return nil
+				}
+				info, err := entry.Info()
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				stagedCount++
+				return check(path, info.Size(), stagedCount, &stagedTotal)
+			})
+		})
+	}
+	_, err = run(downloadCtx, args...)
+	cancelDownload()
+	if monitored != nil {
+		if monitorErr := <-monitored; monitorErr != nil {
+			return nil, fmt.Errorf("monitor staging for %s: %w", source, monitorErr)
 		}
-		return nil, fmt.Errorf("fetch %s via %s: %w", source, f.rcloneBin, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("fetch %s: %w", source, err)
 	}
 
 	var files []string
@@ -297,6 +500,12 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		}
 		if d.IsDir() {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if max := f.options.MaxFiles; max > 0 && count+len(files) >= max {
+			return fmt.Errorf("%w: more than %d files", ErrLimitExceeded, max)
 		}
 		files = append(files, path)
 		return nil
@@ -310,9 +519,26 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 		return nil, fmt.Errorf("fetch %s: no files produced", source)
 	}
 
+	sizes := make([]int64, len(files))
+	for i, path := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("validate %s: %w", source, err)
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, fmt.Errorf("stat downloaded file %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("downloaded file %s is not a regular file", path)
+		}
+		sizes[i] = info.Size()
+		if err := check(filepath.Base(path), sizes[i], count+len(files), &total); err != nil {
+			return nil, fmt.Errorf("fetch %s: %w", source, err)
+		}
+	}
 	prefix := collisionPrefix(ref)
 	var results []DownloadedDoc
-	for _, srcPath := range files {
+	for i, srcPath := range files {
 		rel, err := filepath.Rel(tempSubDir, srcPath)
 		if err != nil {
 			return nil, fmt.Errorf("compute relative path for %s: %w", srcPath, err)
@@ -331,11 +557,6 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 			return nil, fmt.Errorf("move fetched file to %s: %w", dstPath, err)
 		}
 
-		info, err := os.Stat(dstPath)
-		if err != nil {
-			return nil, fmt.Errorf("stat downloaded file %s: %w", dstPath, err)
-		}
-
 		finalRel, err := filepath.Rel(destDir, dstPath)
 		if err != nil {
 			finalRel = filepath.Base(dstPath)
@@ -346,11 +567,33 @@ func (f *Fetcher) fetchOne(ctx context.Context, ref DocRef, destDir string) ([]D
 			Kind:      string(ref.Kind),
 			LocalPath: dstPath,
 			RelName:   filepath.ToSlash(finalRel),
-			SizeBytes: info.Size(),
+			SizeBytes: sizes[i],
 		})
 	}
 
 	return results, nil
+}
+
+func monitorStaging(ctx context.Context, cancel context.CancelFunc, scan func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := scan(); err != nil {
+					done <- err
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return done
 }
 
 func collisionPrefix(ref DocRef) string {

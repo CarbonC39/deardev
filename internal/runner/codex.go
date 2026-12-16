@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // CodexOptions configures the codex CLI adapter.
@@ -185,4 +185,34 @@ func (r *CodexRunner) exec(ctx context.Context, args []string, req RunRequest) (
 		return nil
 	}
 	return startProcess(ctx, r.opts.Bin, args, req, req.Prompt, true, parser, finalizer)
+}
+
+func init() {
+	RegisterDriver(DriverSpec{
+		Name:       "codex",
+		DefaultBin: DefaultCodexOptions().Bin,
+		OverrideFields: []OverrideField{
+			{"model", "string", "Codex model"},
+			{"reasoning_effort", "string", "Codex reasoning effort"},
+		},
+		DefaultOptions: func() map[string]any {
+			d := DefaultCodexOptions()
+			return map[string]any{
+				"model":            "",
+				"approve_for_me":   d.ApproveForMe,
+				"sandbox":          d.Sandbox,
+				"reasoning_effort": "",
+			}
+		},
+		Build: func(opts map[string]any) (Runner, error) {
+			return NewCodexRunner(CodexOptions{
+				Bin:             opts["bin"].(string),
+				ExtraArgs:       opts["extra_args"].([]string),
+				Model:           opts["model"].(string),
+				ApproveForMe:    opts["approve_for_me"].(bool),
+				Sandbox:         opts["sandbox"].(string),
+				ReasoningEffort: opts["reasoning_effort"].(string),
+			}), nil
+		},
+	})
 }

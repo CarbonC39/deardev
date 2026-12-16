@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -792,6 +793,10 @@ func repoBasePath(owner, repo string) string {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
+	return c.doJSONWithHeaders(ctx, method, path, reqBody, dst, nil)
+}
+
+func (c *Client) doJSONWithHeaders(ctx context.Context, method, path string, reqBody any, dst any, headers *http.Header) error {
 	if c.baseURL == "" {
 		return errors.New("forgejo base URL is empty")
 	}
@@ -835,6 +840,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, d
 		}
 	}
 
+	if headers != nil {
+		*headers = resp.Header
+	}
 	if dst != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 			return fmt.Errorf("decode response for %s %s: %w", method, path, err)
@@ -852,11 +860,61 @@ func readErrorSnippet(r io.Reader) string {
 	return strings.TrimSpace(string(b))
 }
 
+type RepoPermissions struct {
+	Admin bool `json:"admin"`
+	Push  bool `json:"push"`
+	Pull  bool `json:"pull"`
+}
+
+type Repository struct {
+	FullName        string          `json:"full_name"`
+	DefaultBranch   string          `json:"default_branch"`
+	Archived        bool            `json:"archived"`
+	HasPullRequests bool            `json:"has_pull_requests"`
+	Permissions     RepoPermissions `json:"permissions"`
+	OAuthScopes     string          `json:"-"`
+}
+
+func (c *Client) GetRepo(ctx context.Context, owner, repo string) (*Repository, error) {
+	var result Repository
+	var headers http.Header
+	if err := c.doJSONWithHeaders(ctx, http.MethodGet, repoBasePath(owner, repo), nil, &result, &headers); err != nil {
+		return nil, err
+	}
+	result.OAuthScopes = strings.Join(headers.Values("X-OAuth-Scopes"), ",")
+	return &result, nil
+}
+
 // RepoDefaultBranch returns the default branch advertised by Forgejo.
 func (c *Client) RepoDefaultBranch(ctx context.Context, owner, repo string) (string, error) {
-	var result struct {
-		DefaultBranch string `json:"default_branch"`
+	r, err := c.GetRepo(ctx, owner, repo)
+	if err != nil {
+		return "", err
 	}
-	err := c.doJSON(ctx, http.MethodGet, repoBasePath(owner, repo), nil, &result)
-	return result.DefaultBranch, err
+	return r.DefaultBranch, nil
+}
+
+func (c *Client) CheckPRCapability(ctx context.Context, owner, repo string) error {
+	r, err := c.GetRepo(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	switch {
+	case r.Archived:
+		return fmt.Errorf("repository %s/%s is archived and cannot accept PRs", owner, repo)
+	case !r.HasPullRequests:
+		return fmt.Errorf("repository %s/%s has pull requests disabled", owner, repo)
+	case !r.Permissions.Push:
+		return fmt.Errorf("Forgejo token/account lacks push permission on %s/%s (required for auto_create_pr; grant write access or set auto_create_pr = false)", owner, repo)
+	}
+	if r.OAuthScopes != "" {
+		for _, scope := range strings.FieldsFunc(r.OAuthScopes, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+			switch scope {
+			case "all", "write:repository", "repo":
+				return nil
+			}
+		}
+		return fmt.Errorf("Forgejo token scopes (%s) lack write:repository permission for %s/%s", r.OAuthScopes, owner, repo)
+	}
+	return nil
 }

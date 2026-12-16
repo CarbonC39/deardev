@@ -13,16 +13,18 @@ A single-binary Go CLI and daemon that connects **Forgejo** (clean project archi
 go build -o ~/.local/bin/deardev ./cmd/deardev
 mkdir -p ~/.config/deardev
 cp docs/config.example.toml ~/.config/deardev/config.toml
-# Edit ~/.config/deardev/config.toml, then verify:
+# Edit ~/.config/deardev/config.toml (or $XDG_CONFIG_HOME/deardev/config.toml), then verify:
 deardev doctor
 deardev daemon
 ```
 
+> Defaults follow the XDG Base Directory specification (ignoring non-absolute env paths): `$XDG_CONFIG_HOME` / `$XDG_CONFIG_DIRS` for `config.toml`, `$XDG_DATA_HOME/deardev` for `data_dir`, and `$XDG_RUNTIME_DIR/deardev.sock` for `socket_path`.
+
 ## Core Workflow
 
-1. **Keep Forgejo clean**: Write normal Issues with Google Docs links or attachments. Editing an Issue body never triggers a run; regular comments are ignored unless you react with 🚀 (`rocket`) on a chosen solution comment or paste that comment's URL into Matrix `!run`.
-2. **Custom Prompt Templates**: Define your own Go `text/template` foreman prompts in `[prompts]` / `[prompts.presets]` (using `{{.Goal}}`, `{{.Docs}}`, `{{.Branch}}`, `{{.WorktreePath}}`, etc.), selectable via global/repo defaults, Forgejo `[forgejo.label_templates]` (e.g. `ai:foreman`), or Matrix `-t <preset>`.
-3. **Rework & Merge Cleanup**: Leave native Forgejo PR Review comments and click **Request Changes** — `deardev` resumes the agent in the same worktree and pushes updates to the PR. Once a PR merges, `deardev` automatically fast-forwards the local base branch, removes clean worktrees, and notifies Matrix.
+1. **Keep Forgejo clean**: Write normal Issues with Google Docs links or attachments. Google Docs / Drive / `rclone` fetches enforce `[docs]` limits (`max_file_bytes` 50 MiB, `max_total_bytes` 200 MiB, `max_files` 50, `fetch_timeout` 2m) via `lsjson` pre-check, live staging monitor, and post-fetch validation with transactional `.docs-stage-*` rollback across initial, rework, and supplement fetches; Forgejo issue/comment attachment downloads use a separate fixed 256 MiB per-attachment limit and 2m timeout (not sharing `[docs]` Drive/rclone budgets). Editing an Issue body never triggers a run; regular comments are ignored unless you react with 🚀 (`rocket`) on a chosen solution comment or paste that comment's URL into Matrix `!run`. When `auto_create_pr` is enabled, `run`, `rework`, `doctor`, and `!repo add` run PR permission preflight (`archived`, `has_pull_requests`, `permissions.push`, OAuth scopes) before launching agents, and poll failures use automatic backoff with deduplicated alerts.
+2. **Custom Prompt Templates & Extensible Runners**: Define Go `text/template` foreman prompts in `[prompts]` / `[prompts.presets]` (using `{{.Goal}}`, `{{.Comments}}`, `{{.Docs}}`, `{{.Branch}}`, `{{.WorktreePath}}`, etc.; default prompts unify comments under `## Comments` with `(approved)` / `(selected)` labels and pass `!append` / `!steer` verbatim). Runners are backed by a driver registry (`[runners.<driver>]`), and `deardev doctor` validates each driver's configured `bin`.
+3. **Completion, Rework & Cleanup/GC**: Completion cards attach the agent's final reply in a collapsible `<details>` block (zero-commit runs show `⚠️ No new commits`, preserve trigger labels, and do not arm auto-shutdown). Leave native Forgejo PR Review comments and click **Request Changes** to resume in the same worktree. Once a PR merges, `deardev` fast-forwards the local base branch, removes clean worktrees and `tasks/<id>/docs/` (keeping logs until `docs.retention` expires), and notifies Matrix. Manual `cleanup <id>` removes the worktree and entire `tasks/<id>/` directory (preserving SQLite metadata). Retention GC (`deardev gc` / hourly daemon ticker, default `168h`) cleans abandoned `.docs-stage-*` directories in non-busy tasks (rejecting symlinked artifact roots/ancestors via `os.OpenRoot`), and collects expired `cleaned`/`failed`/`stopped` tasks plus `review` tasks whose PR is confirmed merged or closed (reconfirming closed PRs against Forgejo so reopened, open, or PR-less `review` tasks are preserved; when a worktree still exists on disk, GC deletes only `docs/` and any dangling `.deardev-docs` symlink rather than the worktree or remaining logs, removing all of `tasks/<id>/` once the worktree is gone or `cleaned`).
 4. **Ops & Sleep**: Use Matrix for creating issues (`!issue`), live status, logs, immediate follow-ups (`!append`), steering (`!steer`), emergency stop (`!stop`), or arming safe shutdown (`!shutdown` / `!shutdown after <id>`).
 
 ## Matrix Ops Commands (Unencrypted Private Room)
@@ -38,7 +40,7 @@ deardev daemon
 | `!steer <id> [-- <note>]` | Gracefully interrupt the current step and resume with new guidance |
 | `!rework <id> [--fresh] [agent] [--model <m>] [-- <note>]` | Rework in existing worktree (loads new PR review comments) |
 | `!stop <id>` | Stop a running or queued task (preserves worktree and session) |
-| `!cleanup <id>` | Remove the local git worktree (refuses if uncommitted changes exist) |
+| `!cleanup <id>` | Remove the local worktree and task artifacts (refuses if uncommitted changes exist) |
 | `!shutdown [after <id> \| when-idle \| now \| cancel] [--force]` | Safe activity-checked shutdown or post-task / when-idle latch |
 | `!repo [list \| add [target] \| rm <target>]` | List, scan/add under `workspace_root`, or unlink managed repositories |
 | `!template [list \| show <name> \| save <name> [--kind k] -- <body> \| rm <name>]` | Manage SQLite/TOML prompt templates |
@@ -58,11 +60,12 @@ deardev rework <task-id> [--fresh] [--agent ...] [note]                     # Tr
 deardev append <task-id> [--after-turn] <message...>                        # Inject or defer follow-up
 deardev steer <task-id> <message...>                                        # Interrupt and steer
 deardev stop <task-id>                                                      # Stop running/queued task
-deardev cleanup <task-id>                                                   # Remove local worktree
+deardev cleanup <task-id>                                                   # Remove local worktree and task artifacts
+deardev gc [--dry-run]                                                      # Collect expired task artifacts
 deardev doc pull <google-doc-url | gdrive:path> [-o out]                    # Export Google Doc to Markdown via rclone
-deardev issue new --repo <repo> [--ai]                                      # Draft a clean Forgejo issue in nvim
+deardev issue new --repo <repo> [--ai]                                      # Draft a clean Forgejo issue in $VISUAL / $EDITOR
 deardev shutdown [--after <id>] [--when-idle] [--cancel] [--dry-run] [--from-task <id>]
-deardev doctor                                                              # Verify tools, templates, tokens, and power setup
+deardev doctor                                                              # Verify tools, runner bins, templates, PR preflight, tokens, and power setup
 ```
 
 ## Runtime Configuration

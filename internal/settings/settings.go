@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 type Effective struct {

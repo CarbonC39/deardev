@@ -39,24 +39,106 @@ func TestDurationTextCodec(t *testing.T) {
 }
 
 func TestDefaultConfigPath(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", "/tmp/custom-xdg")
-	want := "/tmp/custom-xdg/deardev/config.toml"
-	if got := DefaultConfigPath(); got != want {
-		t.Fatalf("DefaultConfigPath() = %q, want %q", got, want)
+	home := t.TempDir()
+	userConfig := t.TempDir()
+	missingSystemConfig := t.TempDir()
+	systemConfig := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_DIRS", missingSystemConfig)
+	for _, base := range []string{userConfig, "relative", ""} {
+		t.Setenv("XDG_CONFIG_HOME", base)
+		wantBase := userConfig
+		if base != userConfig {
+			wantBase = filepath.Join(home, ".config")
+		}
+		want := filepath.Join(wantBase, "deardev", "config.toml")
+		if got := DefaultConfigPath(); got != want {
+			t.Fatalf("DefaultConfigPath() with XDG_CONFIG_HOME=%q = %q, want %q", base, got, want)
+		}
 	}
 
-	t.Setenv("XDG_CONFIG_HOME", "")
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("UserHomeDir: %v", err)
+	writeConfig := func(base string) string {
+		t.Helper()
+		dir := filepath.Join(base, "deardev")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "config.toml")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
 	}
-	wantHome := filepath.Join(home, ".config", "deardev", "config.toml")
-	if got := DefaultConfigPath(); got != wantHome {
-		t.Fatalf("DefaultConfigPath() = %q, want %q", got, wantHome)
+	t.Chdir(t.TempDir())
+	writeConfig("relative")
+	fallback := writeConfig(systemConfig)
+	laterSystemConfig := t.TempDir()
+	writeConfig(laterSystemConfig)
+	t.Setenv("XDG_CONFIG_HOME", userConfig)
+	t.Setenv("XDG_CONFIG_DIRS", strings.Join([]string{"relative", missingSystemConfig, systemConfig, laterSystemConfig}, string(os.PathListSeparator)))
+	if got := DefaultConfigPath(); got != fallback {
+		t.Fatalf("DefaultConfigPath() without primary = %q, want %q", got, fallback)
+	}
+	primary := writeConfig(userConfig)
+	if got := DefaultConfigPath(); got != primary {
+		t.Fatalf("DefaultConfigPath() with primary = %q, want %q", got, primary)
+	}
+}
+
+func TestDefaultDataDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	absolute := t.TempDir()
+	for _, value := range []string{"", "relative", absolute} {
+		t.Setenv("XDG_DATA_HOME", value)
+		base := filepath.Join(home, ".local", "share")
+		if value == absolute {
+			base = absolute
+		}
+		want := filepath.Join(base, "deardev")
+		if got := DefaultDataDir(); got != want {
+			t.Errorf("DefaultDataDir() with XDG_DATA_HOME=%q = %q, want %q", value, got, want)
+		}
+	}
+}
+
+func TestDefaultSocketPath(t *testing.T) {
+	absolute := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+	for _, value := range []string{"", "relative", absolute} {
+		t.Setenv("XDG_RUNTIME_DIR", value)
+		want := filepath.Join(os.TempDir(), fmt.Sprintf("deardev-%d.sock", os.Getuid()))
+		if value == absolute {
+			want = filepath.Join(absolute, "deardev.sock")
+		}
+		if got := DefaultSocketPath(); got != want {
+			t.Errorf("DefaultSocketPath() with XDG_RUNTIME_DIR=%q = %q, want %q", value, got, want)
+		}
+	}
+}
+
+func TestExpandAbsPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, want string }{
+		{"", ""},
+		{"   ", ""},
+		{"~", home},
+		{"~/repo", filepath.Join(home, "repo")},
+		{"repo", filepath.Join(cwd, "repo")},
+	} {
+		if got := ExpandAbsPath(tc.input); got != tc.want {
+			t.Errorf("ExpandAbsPath(%q) = %q, want %q", tc.input, got, tc.want)
+		}
 	}
 }
 
 func TestLoadDefaults(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", "")
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.toml")
 	content := `
@@ -130,14 +212,14 @@ local_path = "~/src/deardev"
 		t.Errorf("unexpected Docs defaults: %+v", cfg.Docs)
 	}
 
-	if cfg.Runners.Agy.Bin != "agy" || cfg.Runners.Agy.Mode != "auto" {
-		t.Errorf("unexpected Agy defaults: %+v", cfg.Runners.Agy)
+	if cfg.Runners["agy"]["bin"] != "agy" || cfg.Runners["agy"]["mode"] != "auto" {
+		t.Errorf("unexpected Agy defaults: %+v", cfg.Runners["agy"])
 	}
-	if cfg.Runners.Codex.Bin != "codex" || !BoolVal(cfg.Runners.Codex.ApproveForMe, false) || cfg.Runners.Codex.Sandbox != "workspace-write" {
-		t.Errorf("unexpected Codex defaults: %+v", cfg.Runners.Codex)
+	if cfg.Runners["codex"]["bin"] != "codex" || !cfg.Runners["codex"]["approve_for_me"].(bool) || cfg.Runners["codex"]["sandbox"] != "workspace-write" {
+		t.Errorf("unexpected Codex defaults: %+v", cfg.Runners["codex"])
 	}
-	if cfg.Runners.Opencode.Bin != "opencode" || !BoolVal(cfg.Runners.Opencode.Auto, false) {
-		t.Errorf("unexpected Opencode defaults: %+v", cfg.Runners.Opencode)
+	if cfg.Runners["opencode"]["bin"] != "opencode" || !cfg.Runners["opencode"]["auto"].(bool) {
+		t.Errorf("unexpected Opencode defaults: %+v", cfg.Runners["opencode"])
 	}
 
 	if !BoolVal(cfg.Power.Enabled, false) {
@@ -152,7 +234,7 @@ local_path = "~/src/deardev"
 	if !BoolVal(cfg.Power.CheckSSH, false) || !BoolVal(cfg.Power.CheckDesktopIdle, false) || !BoolVal(cfg.Power.NotifyDesktop, false) {
 		t.Errorf("Power bool defaults mismatch: %+v", cfg.Power)
 	}
-	wantWatch := []string{"agy", "codex", "opencode", "nvim", "rclone", "nix"}
+	wantWatch := []string{"agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone"}
 	if !reflect.DeepEqual(cfg.Power.WatchProcesses, wantWatch) {
 		t.Errorf("Power.WatchProcesses = %v, want %v", cfg.Power.WatchProcesses, wantWatch)
 	}
@@ -235,7 +317,7 @@ auto_create_pr = false
 		t.Fatalf("Load: %v", err)
 	}
 
-	wantSock := fmt.Sprintf("/tmp/deardev-%d.sock", os.Getuid())
+	wantSock := filepath.Join(os.TempDir(), fmt.Sprintf("deardev-%d.sock", os.Getuid()))
 	if cfg.SocketPath != wantSock {
 		t.Errorf("SocketPath = %q, want %q", cfg.SocketPath, wantSock)
 	}
@@ -248,11 +330,11 @@ auto_create_pr = false
 	if cfg.Matrix.HomeserverURL != "https://matrix.example.com" {
 		t.Errorf("Matrix.HomeserverURL = %q", cfg.Matrix.HomeserverURL)
 	}
-	if BoolVal(cfg.Runners.Codex.ApproveForMe, true) {
+	if cfg.Runners["codex"]["approve_for_me"].(bool) {
 		t.Errorf("expected Codex.ApproveForMe=false")
 	}
-	if BoolVal(cfg.Runners.Opencode.Auto, true) || !BoolVal(cfg.Runners.Opencode.Standalone, false) {
-		t.Errorf("unexpected Opencode overrides: %+v", cfg.Runners.Opencode)
+	if cfg.Runners["opencode"]["auto"].(bool) || !cfg.Runners["opencode"]["standalone"].(bool) {
+		t.Errorf("unexpected Opencode overrides: %+v", cfg.Runners["opencode"])
 	}
 	if BoolVal(cfg.Power.Enabled, true) || BoolVal(cfg.Power.CheckSSH, true) || BoolVal(cfg.Power.CheckDesktopIdle, true) || BoolVal(cfg.Power.NotifyDesktop, true) {
 		t.Errorf("expected power bool overrides to be false: %+v", cfg.Power)
@@ -482,7 +564,7 @@ func TestTriggerLabelsOrderAndTemplatePresetValidation(t *testing.T) {
 }
 
 func TestRepositoryPathsAndNames(t *testing.T) {
-	cfg := &Config{DataDir: t.TempDir(), MaxConcurrentTasks: 1, DefaultAgent: "agy"}
+	cfg := &Config{DataDir: t.TempDir(), SocketPath: filepath.Join(t.TempDir(), "daemon.sock"), MaxConcurrentTasks: 1, DefaultAgent: "agy"}
 	for _, pair := range [][2]string{{"a-b/c", "a/b-c"}, {"a_b/c", "a/b_c"}} {
 		if cfg.WorktreeDir(pair[0], 1) == cfg.WorktreeDir(pair[1], 1) {
 			t.Fatalf("worktree path collision for %v", pair)
@@ -501,7 +583,7 @@ func TestRepositoryPathsAndNames(t *testing.T) {
 }
 
 func TestMatrixRequiresNonEmptyAllowedUsers(t *testing.T) {
-	cfg := &Config{MaxConcurrentTasks: 1, DefaultAgent: "agy", Matrix: MatrixConfig{
+	cfg := &Config{DataDir: t.TempDir(), SocketPath: filepath.Join(t.TempDir(), "daemon.sock"), MaxConcurrentTasks: 1, DefaultAgent: "agy", Matrix: MatrixConfig{
 		Enabled: true, HomeserverURL: "https://matrix.example", RoomID: "!ops:example", AccessToken: "token",
 		AllowedUsers: []string{" ", "\t"},
 	}}
@@ -511,5 +593,111 @@ func TestMatrixRequiresNonEmptyAllowedUsers(t *testing.T) {
 	cfg.Matrix.AllowedUsers = append(cfg.Matrix.AllowedUsers, " @admin:example ")
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadBaseRejectsInvalidRunnerOptions(t *testing.T) {
+	for _, tc := range []struct{ toml, want string }{
+		{"[runners.missing]\n", `unknown runner driver "missing"`},
+		{"[runners.agy]\nreasoning_effort = 'high'\n", "runners.agy.reasoning_effort"},
+		{"[runners.codex]\napprove_for_me = 'false'\n", "expected bool, got string"},
+		{"[runners.opencode]\nextra_args = [42]\n", "runners.opencode.extra_args[0]"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(tc.toml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadBase(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadBase error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDocsLimitsDefaultsAndExplicitZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadBase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := cfg.Docs.FetcherOptions()
+	if opts.MaxFileBytes != 50<<20 || opts.MaxTotalBytes != 200<<20 || opts.MaxFiles != 50 || opts.FetchTimeout != 2*time.Minute || cfg.Docs.Retention.Std() != 7*24*time.Hour {
+		t.Fatalf("unexpected docs defaults %+v, retention %v", opts, cfg.Docs.Retention)
+	}
+	zero := []byte("[docs]\nmax_file_bytes=0\nmax_total_bytes=0\nmax_files=0\nfetch_timeout='0s'\nretention='0s'\n")
+	if err := os.WriteFile(path, zero, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadBase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effective, _, err := ApplyOverrides(cfg, map[string]string{"docs.max_file_bytes": "4294967296", "docs.max_total_bytes": "0", "docs.max_files": "1", "docs.fetch_timeout": "3s", "docs.retention": "1h"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts = effective.Docs.FetcherOptions()
+	if opts.MaxFileBytes != 1<<32 || opts.MaxTotalBytes != 0 || opts.MaxFiles != 1 || opts.FetchTimeout != 3*time.Second || effective.Docs.Retention.Std() != time.Hour {
+		t.Fatalf("unexpected override result %+v, retention %v", opts, effective.Docs.Retention)
+	}
+	*effective.Docs.MaxTotalBytes = 12
+	opts = cfg.Docs.FetcherOptions()
+	if opts.MaxFileBytes != 0 || opts.MaxTotalBytes != 0 || opts.MaxFiles != 0 || opts.FetchTimeout != 0 || cfg.Docs.Retention != 0 {
+		t.Fatalf("explicit zero values changed: %+v, retention %v", opts, cfg.Docs.Retention)
+	}
+	for _, key := range []string{"docs.max_file_bytes", "docs.max_total_bytes", "docs.max_files", "docs.fetch_timeout", "docs.retention"} {
+		value := "-1"
+		if key == "docs.fetch_timeout" || key == "docs.retention" {
+			value = "-1s"
+		}
+		if _, err := NormalizeOverrideValue(key, value); err == nil {
+			t.Errorf("%s accepted negative override", key)
+		}
+	}
+}
+
+func TestMissingHomeRejectsUnresolvedPaths(t *testing.T) {
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	explicit := fmt.Sprintf("data_dir = %q\nsocket_path = %q\n", dir, filepath.Join(dir, "daemon.sock"))
+	for _, tc := range []struct{ name, body, want string }{
+		{"default data", "", "data_dir"},
+		{"repo shortcut", explicit + "[[repos]]\nname = 'owner/repo'\nlocal_path = '~/repo'\n", "repos[0].local_path"},
+		{"binary shortcut", explicit + "[runners.agy]\nbin = '~/agy'\n", "runners.agy.bin"},
+		{"template shortcut", explicit + "[prompts]\ninitial = '~/initial.md'\n", "prompts.initial"},
+		{"absolute paths", explicit + fmt.Sprintf("[[repos]]\nname = 'owner/repo'\nlocal_path = %q\n", dir), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("Load = %v, want error containing %q (empty means success)", err, tc.want)
+			}
+		})
+	}
+	if _, err := LoadBase("~/config.toml"); err == nil || !strings.Contains(err.Error(), "config path") {
+		t.Fatalf("LoadBase with home-relative config = %v", err)
+	}
+}
+
+func TestBlankConfiguredRunnerBinaryRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[runners.agy]\nbin = '  '\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadBase(path); err == nil || !strings.Contains(err.Error(), "runners.agy.bin must not be blank") {
+		t.Fatalf("LoadBase = %v", err)
 	}
 }

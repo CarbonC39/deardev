@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
 )
 
 const templatesSchema = `

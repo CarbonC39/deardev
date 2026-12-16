@@ -3,7 +3,9 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,14 +17,14 @@ import (
 	"testing"
 	"time"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/docs"
-	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/power"
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/docs"
+	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 type mockRclone struct{}
@@ -114,6 +116,8 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo":
+			_, _ = io.WriteString(w, testWritableRepo)
 		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/42":
 			// Blank issue body except a ## 备忘 memo section!
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -316,8 +320,11 @@ func TestOrchestratorEndToEnd_RocketReaction_PRFallback_And_RequestChangesRework
 	if strings.Contains(promptStr, "private scratchpad note") || strings.Contains(promptStr, "random memo comment") {
 		t.Fatalf("memo content leaked into prompt:\n%s", promptStr)
 	}
-	if !strings.Contains(promptStr, "## Approved Plan") || !strings.Contains(promptStr, ".deardev-docs/plan.md") {
-		t.Fatalf("expected approved plan and plan.md in prompt:\n%s", promptStr)
+	if !strings.Contains(promptStr, "## Comments") || !strings.Contains(promptStr, "### @other (approved)") || !strings.Contains(promptStr, ".deardev-docs/plan.md") {
+		t.Fatalf("expected approved comment and plan.md in prompt:\n%s", promptStr)
+	}
+	if strings.Contains(promptStr, "## Approved Plan") {
+		t.Fatalf("did not expect split ## Approved Plan section in prompt:\n%s", promptStr)
 	}
 
 	// 3. Simulate Forgejo native PR REQUEST_CHANGES review -> PollForgejoOnce triggers automatic rework resuming conv-123!
@@ -407,6 +414,8 @@ git commit -m "ok" >/dev/null
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo":
+			_, _ = io.WriteString(w, testWritableRepo)
 		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues":
 			var list []map[string]any
 			for _, num := range labeledIssues {
@@ -588,6 +597,8 @@ git commit -m "done" >/dev/null
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo":
+			_, _ = io.WriteString(w, testWritableRepo)
 		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues":
 			lbl := r.URL.Query().Get("labels")
 			if lbl == "ai:foreman" && hasForemanLabel {
@@ -775,6 +786,8 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"step done
 
 	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo":
+			_, _ = io.WriteString(w, testWritableRepo)
 		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/77":
 			_ = json.NewEncoder(w).Encode(forgejo.Issue{
 				Number:  77,
@@ -984,7 +997,31 @@ func TestSupplementsArrivingWhileFinishing(t *testing.T) {
 	defer cancel()
 	finishing, proceed := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte(`#!/usr/bin/env sh
+set -eu
+printf '%s\n' "$@"
+echo change >> delivery.txt
+git add delivery.txt
+git -c user.name=Agent -c user.email=agent@example.com commit -qm delivery
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	no := false
+	cfg := &config.Config{DataDir: dir, MaxConcurrentTasks: 1,
+		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo, AutoCreatePR: &no}},
+		Runners: config.RunnersConfig{"agy": {"bin": bin, "model": "original"}},
+	}
+	o, err := New(Options{Config: cfg, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.beforePrepareSuccess = func() {
 		once.Do(func() {
 			close(finishing)
 			select {
@@ -992,33 +1029,13 @@ func TestSupplementsArrivingWhileFinishing(t *testing.T) {
 			case <-ctx.Done():
 			}
 		})
-		_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
-	}))
-	defer forge.Close()
-	st, err := store.Open(filepath.Join(dir, "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	bin := filepath.Join(dir, "agy")
-	if err := os.WriteFile(bin, []byte("#!/usr/bin/env sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	no := false
-	cfg := &config.Config{DataDir: dir, MaxConcurrentTasks: 1, Forgejo: config.ForgejoConfig{URL: forge.URL},
-		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo, AutoCreatePR: &no}},
-		Runners: config.RunnersConfig{Agy: config.AgyConfig{Bin: bin, Model: "original"}},
-	}
-	o, err := New(Options{Config: cfg, Store: st, Forgejo: forgejo.NewClient(forge.URL, "")})
-	if err != nil {
-		t.Fatal(err)
 	}
 	defer o.wg.Wait()
 	state := o.runtime(ctx)
 	repoCfg, _ := state.Config.ResolveRepo("owner/repo")
 	task := &store.Task{ID: store.MakeTaskID(repoCfg.Name, 1), Repo: repoCfg.Name, IssueNumber: 1, Agent: "agy",
 		Branch: "issue-1", BaseBranch: "main", WorktreePath: state.Config.WorktreeDir(repoCfg.Name, 1), Status: store.StatusQueued}
-	if !o.reserveInFlight(ctx, task.ID) {
+	if !o.tracker.ReserveRun(task.ID, task.Repo) {
 		t.Fatal("reserve task")
 	}
 	if err := st.UpsertTask(ctx, task); err != nil {
@@ -1042,7 +1059,7 @@ func TestSupplementsArrivingWhileFinishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(proceed)
-	waitForStatus(t, st, task.ID, store.StatusReview, 5*time.Second)
+	o.wg.Wait()
 	run, err := st.LatestRun(ctx, task.ID)
 	if err != nil || run.Kind != "append" {
 		t.Fatalf("late supplement run = %+v, %v", run, err)
@@ -1050,7 +1067,7 @@ func TestSupplementsArrivingWhileFinishing(t *testing.T) {
 	if raw, err := os.ReadFile(run.LogPath); err != nil || !strings.Contains(string(raw), "--model\noriginal\n") {
 		t.Fatalf("queued task lost its runner config snapshot: %q, %v", raw, err)
 	}
-	if raw, err := os.ReadFile(run.PromptPath); err != nil || !strings.Contains(string(raw), "added during finalization") {
+	if raw, err := os.ReadFile(run.PromptPath); err != nil || strings.TrimSpace(string(raw)) != "added during finalization" {
 		t.Fatalf("supplement prompt = %q, %v", raw, err)
 	}
 }
@@ -1066,7 +1083,7 @@ func TestFailedSupplementLaunchReleasesClaim(t *testing.T) {
 	defer st.Close()
 	cfg := &config.Config{DataDir: dir,
 		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo}},
-		Runners: config.RunnersConfig{Agy: config.AgyConfig{Bin: filepath.Join(dir, "missing-runner")}},
+		Runners: config.RunnersConfig{"agy": {"bin": filepath.Join(dir, "missing-runner")}},
 	}
 	o, err := New(Options{Config: cfg, Store: st})
 	if err != nil {
@@ -1131,5 +1148,391 @@ func TestPRClosedCacheExpires(t *testing.T) {
 		if calls.Load() != want {
 			t.Fatalf("PR fetch count for age %s = %d, want %d", age, calls.Load(), want)
 		}
+	}
+}
+
+func TestPrepareIssueSnapshotUnifiedComments(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var failReaction atomic.Bool
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo":
+			_, _ = io.WriteString(w, testWritableRepo)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/10/assets":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/10/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 200, "body": "Initial discussion note", "user": map[string]any{"username": "bob"}, "created_at": time.Now().UTC()},
+				{"id": 201, "body": "Approved implementation plan", "user": map[string]any{"username": "alice"}, "created_at": time.Now().UTC()},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/201":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 201, "body": "Approved implementation plan", "user": map[string]any{"username": "alice"}, "created_at": time.Now().UTC(),
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/200/reactions":
+			if failReaction.Load() {
+				http.Error(w, "reactions boom", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/201/reactions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"user": map[string]any{"username": "cc"}, "content": "rocket"},
+			})
+		case r.Method == "GET" && (r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/200/assets" || r.URL.Path == "/api/v1/repos/cc/demo/issues/comments/201/assets"):
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer forge.Close()
+
+	cfg := &config.Config{
+		DataDir: dir,
+		Forgejo: config.ForgejoConfig{
+			URL:              forge.URL,
+			AllowedAuthors:   []string{"cc"},
+			SolutionReaction: "rocket",
+		},
+		Repos: []config.RepoConfig{{Name: "cc/demo"}},
+	}
+	o, err := New(Options{Config: cfg, Store: st, Forgejo: forgejo.NewClient(forge.URL, "tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	iss := &forgejo.Issue{Number: 10, Title: "Unified comments", Body: "Issue description", HTMLURL: "https://forge.test/cc/demo/issues/10"}
+	docsDir := filepath.Join(cfg.TaskDir("snapshot"), "docs")
+
+	// --all-comments preserves (approved) role and does not duplicate comments in Goal.
+	snap, err := o.prepareIssueSnapshot(ctx, "cc", "demo", iss, 0, true, docsDir, "work", "main", "/tmp/wt", runner.TemplateSpec{Body: "{{.Goal}}\n---\n{{.ApprovedPlan}}\n---\n{{.DefaultPrompt}}", Literal: true}, "", false, false)
+	if err != nil {
+		t.Fatalf("prepareIssueSnapshot(allComments): %v", err)
+	}
+	parts := strings.Split(snap.prompt, "\n---\n")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected template output:\n%s", snap.prompt)
+	}
+	goal, approvedPlan, defaultPrompt := parts[0], parts[1], parts[2]
+	if strings.Count(goal, "Approved implementation plan") != 1 || strings.Count(goal, "Initial discussion note") != 1 {
+		t.Fatalf("Goal duplicated or missed comments:\n%s", goal)
+	}
+	if !strings.Contains(approvedPlan, "### @alice (approved)") || strings.Contains(approvedPlan, "Initial discussion note") {
+		t.Fatalf("unexpected ApprovedPlan:\n%s", approvedPlan)
+	}
+	if !strings.Contains(defaultPrompt, "## Comments") || !strings.Contains(defaultPrompt, "### @alice (approved)") || !strings.Contains(defaultPrompt, "### @bob\nInitial discussion note") || strings.Contains(defaultPrompt, "## Approved Plan") {
+		t.Fatalf("unexpected DefaultPrompt:\n%s", defaultPrompt)
+	}
+
+	// Explicit comment ID marks the comment as (selected).
+	selSnap, err := o.prepareIssueSnapshot(ctx, "cc", "demo", iss, 201, false, docsDir, "work", "main", "/tmp/wt", runner.TemplateSpec{}, "", false, false)
+	if err != nil {
+		t.Fatalf("prepareIssueSnapshot(explicitCommentID): %v", err)
+	}
+	if !strings.Contains(selSnap.prompt, "## Comments") || !strings.Contains(selSnap.prompt, "### @alice (selected)") {
+		t.Fatalf("expected (selected) comment in prompt:\n%s", selSnap.prompt)
+	}
+
+	// Reaction lookup error during --all-comments must be returned, not swallowed.
+	failReaction.Store(true)
+	if _, err := o.prepareIssueSnapshot(ctx, "cc", "demo", iss, 0, true, docsDir, "work", "main", "/tmp/wt", runner.TemplateSpec{}, "", false, false); err == nil {
+		t.Fatal("expected reaction lookup failure to propagate in allComments mode")
+	}
+}
+
+func TestConcurrentTaskActionsAndReload(t *testing.T) {
+	_, repo := initTestGitRepo(t)
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/issues/1") {
+			_, _ = w.Write([]byte(`{"number":1,"title":"Concurrent actions","body":"Run the concurrency fixture","state":"open"}`))
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer forge.Close()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	no := false
+	cfg := &config.Config{
+		DataDir: dir, DefaultAgent: "agy", MaxConcurrentTasks: 1,
+		Forgejo: config.ForgejoConfig{URL: forge.URL},
+		Repos:   []config.RepoConfig{{Name: "owner/repo", LocalPath: repo, AutoCreatePR: &no}},
+		Runners: config.RunnersConfig{"agy": {"bin": writeFakeAgyScript(t, filepath.Join(dir, "args"))}},
+	}
+	o, err := New(Options{Config: cfg, Store: st, Forgejo: forgejo.NewClient(forge.URL, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.power.Close()
+	defer o.wg.Wait()
+
+	req := ipc.RunTaskRequest{Repo: "owner/repo", IssueNumber: 1}
+	if err := o.sem.Acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := o.RunTask(ctx, req)
+	if err != nil {
+		o.sem.Release()
+		t.Fatal(err)
+	}
+	id := initial.TaskID
+	actions := []func() error{
+		func() error { _, err := o.RunTask(ctx, req); return err },
+		func() error {
+			_, err := o.AppendTask(ctx, id, ipc.SupplementRequest{Content: "append", AfterTurn: true})
+			return err
+		},
+		func() error { _, err := o.SteerTask(ctx, id, "steer"); return err },
+		func() error { _, err := o.StopTask(ctx, id); return err },
+		func() error { _, err := o.CleanupTask(ctx, id); return err },
+		func() error { return o.ReloadConfig(ctx) },
+	}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for _, action := range actions {
+		workers.Go(func() {
+			<-start
+			for range 15 {
+				if err := action(); err != nil && !errors.Is(err, ipc.ErrBadRequest) {
+					t.Errorf("concurrent task action: %v", err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+	if _, err := o.StopTask(ctx, id); err != nil {
+		t.Error(err)
+	}
+	o.wg.Wait()
+	o.sem.Release()
+	if o.tracker.busy(id) {
+		t.Fatal("task reservation leaked")
+	}
+	task, err := st.GetTask(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status == store.StatusQueued || task.Status == store.StatusRunning {
+		t.Fatalf("task left in active status %s", task.Status)
+	}
+}
+
+const testWritableRepo = `{"default_branch":"main","has_pull_requests":true,"archived":false,"permissions":{"push":true,"pull":true}}`
+
+func TestInitialDeliveryGuardAndPRPreflight(t *testing.T) {
+	for _, mode := range []string{"no commits", "commit", "no push permission"} {
+		t.Run(mode, func(t *testing.T) {
+			_, localRepo := initTestGitRepo(t)
+			dir := t.TempDir()
+			capture := filepath.Join(dir, "agent-started")
+			bin := writeFakeAgyScript(t, capture)
+			if mode == "no commits" {
+				if err := os.WriteFile(bin, []byte("#!/bin/sh\necho '{\"conversation_id\":\"no-changes\"}'\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var created, removed atomic.Int32
+			forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/repos/cc/demo":
+					body := testWritableRepo
+					if mode == "no push permission" {
+						body = strings.Replace(body, `"push":true`, `"push":false`, 1)
+					}
+					_, _ = io.WriteString(w, body)
+				case "GET /api/v1/repos/cc/demo/issues/1":
+					_, _ = io.WriteString(w, `{"number":1,"title":"Delivery","body":"Implement delivery","state":"open","labels":[{"id":77,"name":"ai"}]}`)
+				case "POST /api/v1/repos/cc/demo/pulls":
+					created.Add(1)
+					_, _ = io.WriteString(w, `{"number":2,"html_url":"https://forge.test/cc/demo/pulls/2"}`)
+				case "DELETE /api/v1/repos/cc/demo/issues/1/labels/77":
+					removed.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case "GET /api/v1/repos/cc/demo/pulls", "GET /api/v1/repos/cc/demo/pulls/2/reviews",
+					"GET /api/v1/repos/cc/demo/issues/1/assets", "GET /api/v1/repos/cc/demo/issues/1/comments":
+					_, _ = io.WriteString(w, "[]")
+				default:
+					t.Errorf("unexpected Forgejo request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer forge.Close()
+
+			var noCommitNotice atomic.Bool
+			mx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct{ Body string }
+				if json.NewDecoder(r.Body).Decode(&payload) == nil && strings.Contains(payload.Body, "No new commits") {
+					noCommitNotice.Store(true)
+				}
+				_, _ = io.WriteString(w, `{"event_id":"$delivery"}`)
+			}))
+			defer mx.Close()
+
+			st, err := store.Open(filepath.Join(dir, "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			guard := power.NewGuard(power.Options{Enabled: true, GracePeriod: time.Hour}, nil, nil)
+			defer guard.Close()
+			cfg := &config.Config{
+				DataDir: dir, DefaultAgent: "agy", MaxConcurrentTasks: 1,
+				Forgejo: config.ForgejoConfig{URL: forge.URL, TriggerLabel: "ai"},
+				Repos:   []config.RepoConfig{{Name: "cc/demo", LocalPath: localRepo, DefaultBase: "main"}},
+				Runners: config.RunnersConfig{"agy": {"bin": bin}},
+			}
+			o, err := New(Options{Config: cfg, Store: st, Power: guard,
+				Forgejo: forgejo.NewClient(forge.URL, "token"),
+				Matrix:  matrix.NewClient(mx.URL, "token", "!ops:test", nil),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer o.wg.Wait()
+
+			ctx := context.Background()
+			resp, err := o.RunTask(ctx, ipc.RunTaskRequest{Repo: "cc/demo", IssueNumber: 1, AutoShutdown: true})
+			o.wg.Wait()
+			if mode == "no push permission" {
+				if err == nil || !strings.Contains(err.Error(), "lacks push permission") {
+					t.Fatalf("want push permission error, got %v", err)
+				}
+				if _, err := os.Stat(capture); !os.IsNotExist(err) {
+					t.Fatalf("agent launch marker: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := st.GetTask(ctx, resp.TaskID)
+			if err != nil || task.Status != store.StatusReview {
+				t.Fatalf("expected review, got %+v, %v", task, err)
+			}
+			wantDelivery := mode == "commit"
+			var wantCount int32
+			if wantDelivery {
+				wantCount = 1
+			}
+			if created.Load() != wantCount || removed.Load() != wantCount || (task.PRNumber > 0) != wantDelivery ||
+				guard.State().WhenIdleArmed != wantDelivery || noCommitNotice.Load() == wantDelivery {
+				t.Fatalf("PR=%d created=%d labels removed=%d shutdown=%v no-commit notice=%v",
+					task.PRNumber, created.Load(), removed.Load(), guard.State().WhenIdleArmed, noCommitNotice.Load())
+			}
+		})
+	}
+}
+
+type deniedDocsRunner struct {
+	attempts int
+}
+
+func (r *deniedDocsRunner) Run(context.Context, string, ...string) ([]byte, []byte, error) {
+	r.attempts++
+	return nil, []byte("403 permission denied"), errors.New("exit status 1")
+}
+
+func TestPollDocsFailuresNotifyAndBackOff(t *testing.T) {
+	for _, rework := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rework=%t", rework), func(t *testing.T) {
+			ctx := context.Background()
+			_, repo := initTestGitRepo(t)
+			var labeled atomic.Bool
+			const docURL = "https://docs.google.com/document/d/testPlan/edit"
+			fj := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/repos/owner/repo/issues":
+					if labeled.Load() {
+						fmt.Fprintf(w, `[{"number":1,"title":"Issue","body":%q}]`, docURL)
+					} else {
+						fmt.Fprint(w, "[]")
+					}
+				case "/api/v1/repos/owner/repo/issues/1":
+					fmt.Fprintf(w, `{"number":1,"title":"Issue","body":%q}`, docURL)
+				case "/api/v1/repos/owner/repo/pulls/8":
+					fmt.Fprint(w, `{"number":8,"state":"open"}`)
+				case "/api/v1/repos/owner/repo/pulls/8/reviews":
+					fmt.Fprintf(w, `[{"id":2,"state":"REQUEST_CHANGES","body":%q}]`, docURL)
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer fj.Close()
+			var sends atomic.Int32
+			mx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Body string }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Body, "document access denied") {
+					t.Errorf("Matrix message = %q, %v", body.Body, err)
+				}
+				sends.Add(1)
+				fmt.Fprint(w, `{"event_id":"$failure"}`)
+			}))
+			defer mx.Close()
+			cfg := &config.Config{DefaultAgent: "agy", Forgejo: config.ForgejoConfig{TriggerLabel: "ai"}, Repos: []config.RepoConfig{{Name: "owner/repo", LocalPath: repo, DefaultBase: "main", AutoCreatePR: new(false)}}}
+			o := workflowOrchestrator(t, cfg, forgejo.NewClient(fj.URL, "token"), matrix.NewClient(mx.URL, "token", "!room:test", nil))
+			denied := &deniedDocsRunner{}
+			o.runtime(ctx).docs.SetRunner(denied)
+			if rework {
+				task := &store.Task{Repo: "owner/repo", IssueNumber: 1, PRNumber: 8, Agent: "agy", Status: store.StatusReview}
+				if err := o.store.UpsertTask(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				o.pollPRReviewsForRepo(ctx, cfg.Repos[0], "owner", "repo")
+				o.pollPRReviewsForRepo(ctx, cfg.Repos[0], "owner", "repo")
+			} else {
+				o.pollTriggerLabelForRepo(ctx, cfg.Repos[0], "owner", "repo", "ai")
+				labeled.Store(true)
+				o.pollTriggerLabelForRepo(ctx, cfg.Repos[0], "owner", "repo", "ai")
+				o.pollTriggerLabelForRepo(ctx, cfg.Repos[0], "owner", "repo", "ai")
+			}
+			if denied.attempts != 1 || sends.Load() != 1 {
+				t.Fatalf("downloads=%d notifications=%d; want one each", denied.attempts, sends.Load())
+			}
+		})
+	}
+}
+
+type appendTestInjector struct {
+	runner.Runner
+	injected bool
+}
+
+func (r *appendTestInjector) Inject(context.Context, string, string, string) error {
+	r.injected = true
+	return nil
+}
+
+func TestLiveAppendReturnsDocumentDownloadFailure(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{Repos: []config.RepoConfig{{Name: "owner/repo"}}}
+	o := workflowOrchestrator(t, cfg, nil, nil)
+	task := &store.Task{Repo: "owner/repo", IssueNumber: 1, Status: store.StatusRunning, SessionID: "session"}
+	if err := o.store.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	state := o.runtime(ctx)
+	state.docs.SetRunner(&deniedDocsRunner{})
+	injector := &appendTestInjector{}
+	ex := o.tracker.reserve(task.ID, task.Repo, phaseRunning)
+	ex.state, ex.runner, ex.proc = state, injector, &runner.RunningProcess{}
+	_, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: "Use https://docs.google.com/document/d/testPlan/edit"})
+	if err == nil || !strings.Contains(err.Error(), "403 permission denied") || injector.injected {
+		t.Fatalf("append error=%v, injected=%t", err, injector.injected)
 	}
 }

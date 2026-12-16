@@ -16,15 +16,15 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/docs"
-	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
-	"forge.lomia.uk/CarbonC/deardev/internal/power"
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/docs"
+	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/orchestrator"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 var (
@@ -36,7 +36,7 @@ func main() {
 	rootCmd := &cobra.Command{
 		Use:          "deardev",
 		Short:        "Clean Forgejo-driven AI coding workflow CLI and daemon",
-		Long:         "deardev connects Forgejo issues/PRs, Google Docs (via rclone), isolated git worktrees, agy/codex/opencode runners, Matrix ops notifications/commands, and activity-aware safe shutdown.",
+		Long:         "deardev connects Forgejo issues/PRs, Google Docs (via rclone), isolated git worktrees, " + runner.FormatDriverList("/") + " runners, Matrix ops notifications/commands, and activity-aware safe shutdown.",
 		Version:      version,
 		SilenceUsage: true,
 	}
@@ -53,6 +53,7 @@ func main() {
 		newSteerCmd(),
 		newStopCmd(),
 		newCleanupCmd(),
+		newGCCmd(),
 		newDocCmd(),
 		newIssueCmd(),
 		newShutdownCmd(),
@@ -84,7 +85,11 @@ func newDaemonCmd() *cobra.Command {
 		Use:   "daemon",
 		Short: "Start the background deardev daemon",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.LoadBase(cfgPath)
+			path, err := config.ResolveConfigPathStrict(cfgPath)
+			if err != nil {
+				return fmt.Errorf("config path: %w", err)
+			}
+			cfg, err := config.LoadBase(path)
 			if err != nil {
 				return err
 			}
@@ -121,7 +126,7 @@ func newDaemonCmd() *cobra.Command {
 				logger := log.New(os.Stderr, "[deardev] ", log.LstdFlags)
 				orch, err := orchestrator.New(orchestrator.Options{
 					Config:     cfg,
-					ConfigPath: config.ResolveConfigPath(cfgPath),
+					ConfigPath: path,
 					Store:      st,
 					Forgejo:    fjClient,
 					Matrix:     mxClient,
@@ -325,7 +330,7 @@ func newRunCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner (agy|codex|opencode)")
+	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner ("+runner.FormatDriverList("|")+")")
 	cmd.Flags().StringVar(&model, "model", "", "override model name")
 	cmd.Flags().StringVarP(&tmpl, "template", "t", "", "prompt template preset name, file path, or inline template")
 	cmd.Flags().BoolVar(&allComments, "all-comments", false, "include the full issue comment thread")
@@ -366,7 +371,7 @@ func newReworkCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&fresh, "fresh", false, "start a fresh agent session in the existing worktree")
-	cmd.Flags().StringVar(&agent, "agent", "", "switch agent runner for rework (agy|codex|opencode)")
+	cmd.Flags().StringVar(&agent, "agent", "", "switch agent runner for rework ("+runner.FormatDriverList("|")+")")
 	cmd.Flags().StringVar(&model, "model", "", "override model name")
 	return cmd
 }
@@ -446,7 +451,7 @@ func newStopCmd() *cobra.Command {
 func newCleanupCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "cleanup <task-id>",
-		Short: "Remove the local git worktree for a finished task",
+		Short: "Remove the local worktree and artifacts for a finished task",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
@@ -478,23 +483,17 @@ func newDocCmd() *cobra.Command {
 		Short: "Export a Google Doc or Drive file as Markdown via rclone",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			rcloneBin := "rclone"
-			gdriveRemote := "gdrive"
-			exportFmt := "md,xlsx,pptx,svg"
+			opts := docs.DefaultFetcherOptions()
 			if cfg, err := loadOperationConfig(cmd.Context()); err == nil {
-				rcloneBin = cfg.Docs.RcloneBin
-				gdriveRemote = cfg.Docs.GDriveRemote
-				exportFmt = cfg.Docs.ExportFormat
+				opts = cfg.Docs.FetcherOptions()
 			} else if cmd.Flags().Changed("config") || !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("load config %s: %w", cfgPath, err)
 			}
 			if remote != "" {
-				gdriveRemote = remote
+				opts.GDriveRemote = remote
 			}
-
-			fetcher := docs.NewFetcher(rcloneBin, gdriveRemote, exportFmt)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+			fetcher := docs.NewFetcherWithOptions(opts)
+			ctx := cmd.Context()
 
 			finalPath, err := fetcher.PullSingle(ctx, args[0], outPath)
 			if err != nil {
@@ -520,7 +519,7 @@ func newIssueCmd() *cobra.Command {
 	var withAI bool
 	newCmd := &cobra.Command{
 		Use:   "new",
-		Short: "Draft a clean Forgejo issue in $EDITOR (nvim) and submit it",
+		Short: "Draft a clean Forgejo issue in $EDITOR and submit it",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadOperationConfig(cmd.Context())
 			if err != nil {
@@ -546,7 +545,7 @@ func newIssueCmd() *cobra.Command {
 				return fmt.Errorf("resolve forgejo token: %w", err)
 			}
 
-			draftTitle, draftBody, err := editIssueInEditor(title)
+			draftTitle, draftBody, err := editIssueInEditor(cmd.Context(), title)
 			if err != nil {
 				return err
 			}
@@ -578,15 +577,7 @@ func newIssueCmd() *cobra.Command {
 	return issueCmd
 }
 
-func editIssueInEditor(initialTitle string) (string, string, error) {
-	editor := os.Getenv("VISUAL")
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-	}
-	if editor == "" {
-		editor = "nvim"
-	}
-
+func editIssueInEditor(ctx context.Context, initialTitle string) (string, string, error) {
 	tmp, err := os.CreateTemp("", "deardev-issue-*.md")
 	if err != nil {
 		return "", "", err
@@ -595,18 +586,12 @@ func editIssueInEditor(initialTitle string) (string, string, error) {
 	defer os.Remove(tmpPath)
 
 	template := fmt.Sprintf("# %s\n\n<!-- First line (# Title) becomes the Forgejo issue title. Lines starting with <!-- are stripped. -->\n\n", initialTitle)
-	if _, err := tmp.WriteString(template); err != nil {
-		tmp.Close()
+	_, writeErr := tmp.WriteString(template)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
 		return "", "", err
 	}
-	tmp.Close()
-
-	editorCmd := exec.Command("sh", "-c", editor+` "$1"`, "--", tmpPath)
-	editorCmd.Stdin = os.Stdin
-	editorCmd.Stdout = os.Stdout
-	editorCmd.Stderr = os.Stderr
-	if err := editorCmd.Run(); err != nil {
-		return "", "", fmt.Errorf("editor %q exited with error: %w", editor, err)
+	if err := runEditor(ctx, os.Stdin, os.Stdout, os.Stderr, tmpPath); err != nil {
+		return "", "", err
 	}
 
 	raw, err := os.ReadFile(tmpPath)
@@ -639,11 +624,13 @@ func editIssueInEditor(initialTitle string) (string, string, error) {
 				titleSeen = true
 				continue
 			}
-			if strings.HasPrefix(trimmed, "# ") {
-				title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+
+			if rest, ok := strings.CutPrefix(trimmed, "# "); ok {
+				title = strings.TrimSpace(rest)
 				titleSeen = true
 				continue
 			}
+
 			titleSeen = true
 		}
 		bodyLines = append(bodyLines, line)
@@ -784,7 +771,7 @@ func newDoctorCmd() *cobra.Command {
 				if !ok {
 					badge = "WARN"
 				}
-				fmt.Printf("[%s] %-16s %s\n", badge, name, detail)
+				fmt.Fprintf(cmd.OutOrStdout(), "[%s] %-16s %s\n", badge, name, detail)
 			}
 
 			cfg, cfgErr := loadEffectiveConfig(ctx)
@@ -802,11 +789,15 @@ func newDoctorCmd() *cobra.Command {
 				}
 			}
 
-			for _, bin := range []string{"git", "rclone", "agy", "codex", "opencode"} {
-				if p, err := exec.LookPath(bin); err == nil {
-					check(bin, true, p)
+			rcloneBin := "rclone"
+			if cfgErr == nil {
+				rcloneBin = cfg.Docs.RcloneBin
+			}
+			for _, tool := range []struct{ label, bin string }{{"git", "git"}, {"rclone", rcloneBin}} {
+				if p, err := exec.LookPath(tool.bin); err == nil {
+					check(tool.label, true, p)
 				} else {
-					check(bin, false, "not found in PATH")
+					check(tool.label, false, fmt.Sprintf("%s (%v)", tool.bin, err))
 				}
 			}
 
@@ -818,6 +809,19 @@ func newDoctorCmd() *cobra.Command {
 
 			if cfgErr != nil {
 				return nil
+			}
+
+			for _, name := range runner.DriverNames() {
+				bin, ok := cfg.Runners[name]["bin"].(string)
+				if !ok || strings.TrimSpace(bin) == "" {
+					check(name, false, "configured bin must be a non-blank string")
+					continue
+				}
+				if path, err := exec.LookPath(bin); err == nil {
+					check(name, true, path)
+				} else {
+					check(name, false, fmt.Sprintf("%s (%v)", bin, err))
+				}
 			}
 
 			// Check rclone remote if configured (exact line match).
@@ -873,15 +877,55 @@ func newDoctorCmd() *cobra.Command {
 				}
 			}
 
-			// Check Forgejo connectivity.
+			for _, repo := range cfg.Repos {
+				if repo.LocalPath == "" {
+					continue
+				}
+				label := "git:" + repo.Name
+				info, err := os.Stat(repo.LocalPath)
+				if err != nil {
+					check(label, false, err.Error())
+					continue
+				}
+				if !info.IsDir() {
+					check(label, false, repo.LocalPath+" is not a directory")
+					continue
+				}
+				gitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				output, err := exec.CommandContext(gitCtx, "git", "-C", repo.LocalPath, "ls-remote", "--exit-code", "origin", "HEAD").CombinedOutput()
+				cancel()
+				if err != nil {
+					check(label, false, fmt.Sprintf("git ls-remote origin HEAD: %v %s", err, strings.TrimSpace(string(output))))
+				} else {
+					check(label, true, "origin HEAD reachable")
+				}
+			}
+
 			if cfg.Forgejo.URL != "" {
 				tok, err := cfg.ForgejoToken()
 				if err != nil {
 					check("forgejo", false, err.Error())
-				} else if user, err := forgejo.NewClient(cfg.Forgejo.URL, tok).Ping(ctx); err != nil {
-					check("forgejo", false, err.Error())
 				} else {
-					check("forgejo", true, fmt.Sprintf("authenticated as %s (%s)", user, cfg.Forgejo.URL))
+					client := forgejo.NewClient(cfg.Forgejo.URL, tok)
+					user, err := client.Ping(ctx)
+					if err != nil {
+						check("forgejo", false, err.Error())
+					} else {
+						check("forgejo", true, fmt.Sprintf("authenticated as %s (%s)", user, cfg.Forgejo.URL))
+						for _, repo := range cfg.Repos {
+							label := "forgejo:" + repo.Name
+							if !config.BoolVal(repo.AutoCreatePR, true) {
+								check(label, true, "auto_create_pr disabled")
+								continue
+							}
+							owner, name, _ := strings.Cut(repo.Name, "/")
+							if err := client.CheckPRCapability(ctx, owner, name); err != nil {
+								check(label, false, err.Error())
+							} else {
+								check(label, true, "PR preflight passed")
+							}
+						}
+					}
 				}
 			}
 
@@ -900,4 +944,43 @@ func newDoctorCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newGCCmd() *cobra.Command {
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use: "gc", Short: "Collect expired task artifacts", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.LoadBase(cfgPath)
+			if err != nil {
+				return err
+			}
+			ctx := cmd.Context()
+			result, err := newIPCClient(cfg).GC(ctx, dryRun)
+			if ipc.IsDaemonUnavailable(err) {
+				err = orchestrator.WithDaemonLock(ctx, cfg.DataDir, func(ctx context.Context) error {
+					st, err := store.Open(stateDBPath(cfg))
+					if err != nil {
+						return err
+					}
+					defer st.Close()
+					o, err := orchestrator.New(orchestrator.Options{BaseConfig: cfg, Store: st})
+					if err != nil {
+						return err
+					}
+					result, err = o.GC(ctx, dryRun)
+					return err
+				})
+			}
+			if result != nil {
+				for _, path := range result.Removed {
+					fmt.Fprintln(cmd.OutOrStdout(), path)
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), result.Message)
+			}
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be removed")
+	return cmd
 }

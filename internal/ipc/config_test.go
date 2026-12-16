@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/orchestrator"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 func TestConfigAndRepoIPCRoundTrip(t *testing.T) {

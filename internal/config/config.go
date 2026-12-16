@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/docs"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
 	"github.com/BurntSushi/toml"
 )
 
@@ -77,6 +79,7 @@ type PromptsConfig struct {
 
 // ForgejoConfig configures Forgejo polling and issue/PR interactions.
 type ForgejoConfig struct {
+	HostAliases        []string          `toml:"host_aliases"`
 	AutoSyncMerged     *bool             `toml:"auto_sync_merged"`
 	AutoCleanupMerged  *bool             `toml:"auto_cleanup_merged"`
 	URL                string            `toml:"url"`
@@ -94,9 +97,14 @@ type ForgejoConfig struct {
 
 // DocsConfig configures external documentation export via rclone.
 type DocsConfig struct {
-	RcloneBin    string `toml:"rclone_bin"`
-	GDriveRemote string `toml:"gdrive_remote"`
-	ExportFormat string `toml:"export_format"`
+	MaxFileBytes  *int64   `toml:"max_file_bytes"`
+	MaxTotalBytes *int64   `toml:"max_total_bytes"`
+	MaxFiles      *int     `toml:"max_files"`
+	FetchTimeout  Duration `toml:"fetch_timeout"`
+	Retention     Duration `toml:"retention"`
+	RcloneBin     string   `toml:"rclone_bin"`
+	GDriveRemote  string   `toml:"gdrive_remote"`
+	ExportFormat  string   `toml:"export_format"`
 }
 
 // MatrixConfig configures the Matrix bot integration.
@@ -111,41 +119,7 @@ type MatrixConfig struct {
 }
 
 // RunnersConfig groups per-agent runner settings.
-type RunnersConfig struct {
-	Agy      AgyConfig      `toml:"agy"`
-	Codex    CodexConfig    `toml:"codex"`
-	Opencode OpencodeConfig `toml:"opencode"`
-}
-
-// AgyConfig configures the agy coding agent CLI.
-type AgyConfig struct {
-	Bin       string   `toml:"bin"`
-	Mode      string   `toml:"mode"`
-	Model     string   `toml:"model"`
-	Effort    string   `toml:"effort"`
-	Agent     string   `toml:"agent"`
-	ExtraArgs []string `toml:"extra_args"`
-}
-
-// CodexConfig configures the codex coding agent CLI.
-type CodexConfig struct {
-	Bin             string   `toml:"bin"`
-	Model           string   `toml:"model"`
-	ApproveForMe    *bool    `toml:"approve_for_me"`
-	Sandbox         string   `toml:"sandbox"`
-	ReasoningEffort string   `toml:"reasoning_effort"`
-	ExtraArgs       []string `toml:"extra_args"`
-}
-
-// OpencodeConfig configures the opencode coding agent CLI.
-type OpencodeConfig struct {
-	Bin        string   `toml:"bin"`
-	Model      string   `toml:"model"`
-	Agent      string   `toml:"agent"`
-	Auto       *bool    `toml:"auto"`
-	Standalone *bool    `toml:"standalone"`
-	ExtraArgs  []string `toml:"extra_args"`
-}
+type RunnersConfig map[string]map[string]any
 
 // PowerConfig configures idle detection and automatic shutdown behavior.
 type PowerConfig struct {
@@ -175,14 +149,6 @@ type RepoConfig struct {
 	AutoCreatePR   *bool  `toml:"auto_create_pr"`
 }
 
-// DefaultConfigPath returns the default configuration file path using XDG_CONFIG_HOME or ~/.config.
-func DefaultConfigPath() string {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(expandHome(xdg), "deardev", "config.toml")
-	}
-	return expandHome("~/.config/deardev/config.toml")
-}
-
 // Load reads, parses, applies defaults, expands paths, and validates a TOML configuration file.
 func Load(path string) (*Config, error) {
 	cfg, err := LoadBase(path)
@@ -197,7 +163,10 @@ func Load(path string) (*Config, error) {
 
 // LoadBase loads TOML and defaults before validation of the merged configuration.
 func LoadBase(path string) (*Config, error) {
-	path = ResolveConfigPath(path)
+	path, err := ResolveConfigPathStrict(path)
+	if err != nil {
+		return nil, fmt.Errorf("config path: %w", err)
+	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -218,48 +187,47 @@ func LoadBase(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: unknown configuration key(s): %s", path, strings.Join(keys, ", "))
 	}
 
+	cfg.Runners, err = runner.ResolveOptions(cfg.Runners)
+	if err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
 	cfg.applyDefaults(&md)
-	cfg.expandPaths()
+	if err := cfg.expandPaths(); err != nil {
+		return nil, err
+	}
 
 	cfg.defined = make(map[string]bool)
 	for _, key := range md.Keys() {
-		cfg.defined[strings.Join(key, ".")] = true
+		if len(key) >= 2 && key[0] == "runners" {
+			spec, _ := runner.LookupDriver(key[1])
+			cfg.defined[strings.Join(append([]string{"runners", spec.Name}, key[2:]...), ".")] = true
+		} else {
+			cfg.defined[strings.Join(key, ".")] = true
+		}
 	}
 	return cfg, nil
 }
 
-// ResolveConfigPath expands the selected config path.
-func ResolveConfigPath(path string) string {
-	if strings.TrimSpace(path) == "" {
-		path = DefaultConfigPath()
-	}
-	return absExpand(path)
-}
-
 func (c *Config) applyDefaults(md *toml.MetaData) {
 	if strings.TrimSpace(c.DataDir) == "" {
-		c.DataDir = "~/.local/share/deardev"
+		c.DataDir = DefaultDataDir()
 	}
 	if strings.TrimSpace(c.SocketPath) == "" {
-		if runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); runtimeDir != "" {
-			c.SocketPath = filepath.Join(runtimeDir, "deardev.sock")
-		} else {
-			c.SocketPath = fmt.Sprintf("/tmp/deardev-%d.sock", os.Getuid())
-		}
+		c.SocketPath = DefaultSocketPath()
 	}
 	if c.MaxConcurrentTasks == 0 {
 		c.MaxConcurrentTasks = 2
 	}
 	if strings.TrimSpace(c.DefaultAgent) == "" {
-		c.DefaultAgent = "agy"
+		c.DefaultAgent = runner.DefaultDriverName()
 	}
 
 	// Forgejo defaults.
 	if c.Forgejo.AutoSyncMerged == nil {
-		c.Forgejo.AutoSyncMerged = boolPtr(true)
+		c.Forgejo.AutoSyncMerged = new(true)
 	}
 	if c.Forgejo.AutoCleanupMerged == nil {
-		c.Forgejo.AutoCleanupMerged = boolPtr(true)
+		c.Forgejo.AutoCleanupMerged = new(true)
 	}
 	c.Forgejo.URL = strings.TrimRight(strings.TrimSpace(c.Forgejo.URL), "/")
 	if c.Forgejo.PollInterval == 0 {
@@ -269,16 +237,34 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 		c.Forgejo.TriggerLabel = "ai"
 	}
 	if c.Forgejo.RemoveTriggerLabel == nil {
-		c.Forgejo.RemoveTriggerLabel = boolPtr(true)
+		c.Forgejo.RemoveTriggerLabel = new(true)
 	}
 	if strings.TrimSpace(c.Forgejo.SolutionReaction) == "" {
 		c.Forgejo.SolutionReaction = "rocket"
+	}
+	if c.Forgejo.HostAliases == nil {
+		c.Forgejo.HostAliases = []string{}
 	}
 	if c.Forgejo.IgnoreSections == nil {
 		c.Forgejo.IgnoreSections = []string{}
 	}
 
 	// Docs defaults.
+	if c.Docs.MaxFileBytes == nil {
+		c.Docs.MaxFileBytes = new(int64(50 << 20))
+	}
+	if c.Docs.MaxTotalBytes == nil {
+		c.Docs.MaxTotalBytes = new(int64(200 << 20))
+	}
+	if c.Docs.MaxFiles == nil {
+		c.Docs.MaxFiles = new(int(50))
+	}
+	if (md == nil || !md.IsDefined("docs", "fetch_timeout")) && c.Docs.FetchTimeout == 0 {
+		c.Docs.FetchTimeout = Duration(2 * time.Minute)
+	}
+	if (md == nil || !md.IsDefined("docs", "retention")) && c.Docs.Retention == 0 {
+		c.Docs.Retention = Duration(7 * 24 * time.Hour)
+	}
 	if strings.TrimSpace(c.Docs.RcloneBin) == "" {
 		c.Docs.RcloneBin = "rclone"
 	}
@@ -293,34 +279,10 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 	c.Matrix.HomeserverURL = strings.TrimRight(strings.TrimSpace(c.Matrix.HomeserverURL), "/")
 
 	// Runners defaults.
-	if strings.TrimSpace(c.Runners.Agy.Bin) == "" {
-		c.Runners.Agy.Bin = "agy"
-	}
-	if strings.TrimSpace(c.Runners.Agy.Mode) == "" {
-		c.Runners.Agy.Mode = "auto"
-	}
-	if strings.TrimSpace(c.Runners.Codex.Bin) == "" {
-		c.Runners.Codex.Bin = "codex"
-	}
-	if c.Runners.Codex.ApproveForMe == nil {
-		c.Runners.Codex.ApproveForMe = boolPtr(true)
-	}
-	if strings.TrimSpace(c.Runners.Codex.Sandbox) == "" {
-		c.Runners.Codex.Sandbox = "workspace-write"
-	}
-	if strings.TrimSpace(c.Runners.Opencode.Bin) == "" {
-		c.Runners.Opencode.Bin = "opencode"
-	}
-	if c.Runners.Opencode.Auto == nil {
-		c.Runners.Opencode.Auto = boolPtr(true)
-	}
-	if c.Runners.Opencode.Standalone == nil {
-		c.Runners.Opencode.Standalone = boolPtr(true)
-	}
 
 	// Power defaults.
 	if c.Power.Enabled == nil {
-		c.Power.Enabled = boolPtr(true)
+		c.Power.Enabled = new(true)
 	}
 	if c.Power.GracePeriod == 0 {
 		c.Power.GracePeriod = Duration(60 * time.Second)
@@ -329,19 +291,19 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 		c.Power.IdleThreshold = Duration(10 * time.Minute)
 	}
 	if c.Power.CheckSSH == nil {
-		c.Power.CheckSSH = boolPtr(true)
+		c.Power.CheckSSH = new(true)
 	}
 	if c.Power.CheckDesktopIdle == nil {
-		c.Power.CheckDesktopIdle = boolPtr(true)
+		c.Power.CheckDesktopIdle = new(true)
 	}
 	if c.Power.WatchProcesses == nil {
-		c.Power.WatchProcesses = []string{"agy", "codex", "opencode", "nvim", "rclone", "nix"}
+		c.Power.WatchProcesses = append(runner.DriverNames(), "vim", "nvim", "nano", "vi", "emacs", "rclone")
 	}
 	if strings.TrimSpace(c.Power.PoweroffCmd) == "" {
 		c.Power.PoweroffCmd = "systemctl poweroff"
 	}
 	if c.Power.NotifyDesktop == nil {
-		c.Power.NotifyDesktop = boolPtr(true)
+		c.Power.NotifyDesktop = new(true)
 	}
 
 	c.applyRepoDefaults()
@@ -356,70 +318,124 @@ func (c *Config) applyRepoDefaults() {
 			c.Repos[i].BranchPrefix = "deardev"
 		}
 		if c.Repos[i].AutoCreatePR == nil {
-			c.Repos[i].AutoCreatePR = boolPtr(true)
+			c.Repos[i].AutoCreatePR = new(true)
 		}
 	}
 }
 
-func (c *Config) expandPaths() {
-	c.WorkspaceRoot = absExpand(c.WorkspaceRoot)
-	c.DataDir = absExpand(c.DataDir)
-	c.SocketPath = absExpand(c.SocketPath)
-	c.Forgejo.TokenFile = absExpand(c.Forgejo.TokenFile)
-	c.Matrix.AccessTokenFile = absExpand(c.Matrix.AccessTokenFile)
-	c.Docs.RcloneBin = expandBinaryPath(c.Docs.RcloneBin)
-	c.Runners.Agy.Bin = expandBinaryPath(c.Runners.Agy.Bin)
-	c.Runners.Codex.Bin = expandBinaryPath(c.Runners.Codex.Bin)
-	c.Runners.Opencode.Bin = expandBinaryPath(c.Runners.Opencode.Bin)
-	c.Prompts.Initial = expandTemplatePath(c.Prompts.Initial)
-	c.Prompts.Rework = expandTemplatePath(c.Prompts.Rework)
-	c.Prompts.Supplement = expandTemplatePath(c.Prompts.Supplement)
-	for k, v := range c.Prompts.Presets {
-		c.Prompts.Presets[k] = expandTemplatePath(v)
-	}
-	for k, v := range c.Forgejo.LabelTemplates {
-		c.Forgejo.LabelTemplates[k] = expandTemplatePath(v)
+type configPath struct {
+	key      string
+	value    *string
+	required bool
+}
+
+func (c *Config) absolutePaths() []configPath {
+	paths := []configPath{
+		{"workspace_root", &c.WorkspaceRoot, false},
+		{"data_dir", &c.DataDir, true},
+		{"socket_path", &c.SocketPath, true},
+		{"forgejo.token_file", &c.Forgejo.TokenFile, false},
+		{"matrix.access_token_file", &c.Matrix.AccessTokenFile, false},
 	}
 	for i := range c.Repos {
-		c.Repos[i].LocalPath = absExpand(c.Repos[i].LocalPath)
-		c.Repos[i].PromptTemplate = expandTemplatePath(c.Repos[i].PromptTemplate)
+		paths = append(paths, configPath{fmt.Sprintf("repos[%d].local_path", i), &c.Repos[i].LocalPath, false})
 	}
+	return paths
 }
 
-func expandTemplatePath(s string) string {
+func (c *Config) expandPaths() error {
+	expand := func(key string, value *string, fn func(string) (string, error)) error {
+		path, err := fn(*value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		*value = path
+		return nil
+	}
+	for _, path := range c.absolutePaths() {
+		if err := expand(path.key, path.value, ExpandAbsPathStrict); err != nil {
+			return err
+		}
+	}
+	if err := expand("docs.rclone_bin", &c.Docs.RcloneBin, expandBinaryPath); err != nil {
+		return err
+	}
+	for name, opts := range c.Runners {
+		key := "runners." + name + ".bin"
+		bin, ok := opts["bin"].(string)
+		if !ok || strings.TrimSpace(bin) == "" {
+			return fmt.Errorf("%s must be a non-blank string", key)
+		}
+		if err := expand(key, &bin, expandBinaryPath); err != nil {
+			return err
+		}
+		opts["bin"] = bin
+	}
+	templates := []configPath{
+		{"prompts.initial", &c.Prompts.Initial, false},
+		{"prompts.rework", &c.Prompts.Rework, false},
+		{"prompts.supplement", &c.Prompts.Supplement, false},
+	}
+	for i := range c.Repos {
+		templates = append(templates, configPath{fmt.Sprintf("repos[%d].prompt_template", i), &c.Repos[i].PromptTemplate, false})
+	}
+	for _, path := range templates {
+		if err := expand(path.key, path.value, expandTemplatePath); err != nil {
+			return err
+		}
+	}
+	for prefix, group := range map[string]map[string]string{
+		"prompts.presets.":         c.Prompts.Presets,
+		"forgejo.label_templates.": c.Forgejo.LabelTemplates,
+	} {
+		for key, value := range group {
+			if err := expand(prefix+key, &value, expandTemplatePath); err != nil {
+				return err
+			}
+			group[key] = value
+		}
+	}
+	return nil
+}
+
+func expandTemplatePath(s string) (string, error) {
 	trimmed := strings.TrimSpace(s)
-	if strings.HasPrefix(trimmed, "~/") {
-		return expandHome(trimmed)
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") || trimmed == "~" {
+		return expandHomeStrict(trimmed)
 	}
-	return s
+	return s, nil
 }
 
-func absExpand(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	p = expandHome(p)
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
-	}
-	return p
-}
-
-func expandBinaryPath(p string) string {
-	p = strings.TrimSpace(p)
-	if strings.HasPrefix(p, "~") {
-		return expandHome(p)
-	}
-	return p
+func expandBinaryPath(p string) (string, error) {
+	return expandHomeStrict(strings.TrimSpace(p))
 }
 
 func (c *Config) validate() error {
+	for _, path := range c.absolutePaths() {
+		if (path.required || *path.value != "") && (!filepath.IsAbs(*path.value) || strings.Contains(*path.value, "~/")) {
+			return fmt.Errorf("%s must be an absolute path without an unexpanded home shortcut", path.key)
+		}
+	}
+	if c.Docs.MaxFileBytes != nil && *c.Docs.MaxFileBytes < 0 {
+		return errors.New("docs.max_file_bytes must be >= 0")
+	}
+	if c.Docs.MaxTotalBytes != nil && *c.Docs.MaxTotalBytes < 0 {
+		return errors.New("docs.max_total_bytes must be >= 0")
+	}
+	if c.Docs.MaxFiles != nil && *c.Docs.MaxFiles < 0 {
+		return errors.New("docs.max_files must be >= 0")
+	}
+	if c.Docs.FetchTimeout < 0 {
+		return errors.New("docs.fetch_timeout must be >= 0")
+	}
+	if c.Docs.Retention < 0 {
+		return errors.New("docs.retention must be >= 0")
+	}
 	if c.MaxConcurrentTasks < 1 {
 		return fmt.Errorf("max_concurrent_tasks must be >= 1, got %d", c.MaxConcurrentTasks)
 	}
 	if !isValidAgentName(c.DefaultAgent) {
-		return fmt.Errorf("default_agent %q must be one of agy, codex, opencode", c.DefaultAgent)
+		return fmt.Errorf("default_agent %q must be one of %s", c.DefaultAgent, runner.FormatDriverList(", "))
 	}
 	if c.Forgejo.PollInterval < 0 {
 		return fmt.Errorf("forgejo.poll_interval must be >= 0, got %s", c.Forgejo.PollInterval)
@@ -482,19 +498,14 @@ func (c *Config) validate() error {
 			seenAliases[lowerAlias] = struct{}{}
 		}
 		if strings.TrimSpace(r.DefaultAgent) != "" && !isValidAgentName(r.DefaultAgent) {
-			return fmt.Errorf("repos[%d].default_agent %q must be one of agy, codex, opencode", i, r.DefaultAgent)
+			return fmt.Errorf("repos[%d].default_agent %q must be one of %s", i, r.DefaultAgent, runner.FormatDriverList(", "))
 		}
 	}
 	return nil
 }
 
 func isValidAgentName(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "agy", "codex", "opencode":
-		return true
-	default:
-		return false
-	}
+	return runner.IsKnownDriver(name)
 }
 
 func validateHTTPURL(raw string) error {
@@ -520,7 +531,10 @@ func ResolveSecret(direct, envVar, filePath string) (string, error) {
 		}
 	}
 	if filePath = strings.TrimSpace(filePath); filePath != "" {
-		expanded := expandHome(filePath)
+		expanded, err := expandHomeStrict(filePath)
+		if err != nil {
+			return "", err
+		}
 		data, err := os.ReadFile(expanded)
 		if err != nil {
 			return "", fmt.Errorf("read secret file %s: %w", expanded, err)
@@ -712,7 +726,7 @@ func looksLikePathOrInlineTemplate(s string) bool {
 		strings.HasSuffix(s, ".txt")
 }
 
-// EffectiveAgent returns the repository's default agent, falling back to globalDefault or "agy".
+// EffectiveAgent returns the repository's default agent, falling back to globalDefault or the registry default.
 func (r *RepoConfig) EffectiveAgent(globalDefault string) string {
 	if r != nil {
 		if a := strings.TrimSpace(r.DefaultAgent); a != "" {
@@ -722,7 +736,7 @@ func (r *RepoConfig) EffectiveAgent(globalDefault string) string {
 	if a := strings.TrimSpace(globalDefault); a != "" {
 		return a
 	}
-	return "agy"
+	return runner.DefaultDriverName()
 }
 
 // BoolVal dereferences ptr if non-nil, otherwise returns fallback.
@@ -733,27 +747,18 @@ func BoolVal(ptr *bool, fallback bool) bool {
 	return *ptr
 }
 
-func boolPtr(b bool) *bool {
-	return &b
-}
-
-func expandHome(p string) string {
-	if p == "" {
-		return ""
+func (c DocsConfig) FetcherOptions() docs.FetcherOptions {
+	opts := docs.DefaultFetcherOptions()
+	opts.RcloneBin, opts.GDriveRemote, opts.ExportFormat = c.RcloneBin, c.GDriveRemote, c.ExportFormat
+	opts.FetchTimeout = time.Duration(c.FetchTimeout)
+	if c.MaxFileBytes != nil {
+		opts.MaxFileBytes = *c.MaxFileBytes
 	}
-	if p == "~" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return p
-		}
-		return home
+	if c.MaxTotalBytes != nil {
+		opts.MaxTotalBytes = *c.MaxTotalBytes
 	}
-	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return p
-		}
-		return filepath.Join(home, p[2:])
+	if c.MaxFiles != nil {
+		opts.MaxFiles = *c.MaxFiles
 	}
-	return p
+	return opts
 }

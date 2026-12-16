@@ -1,19 +1,24 @@
 # deardev configuration example
-# Default path: ~/.config/deardev/config.toml
+# Config lookup follows XDG Base Directory rules (ignoring non-absolute env paths):
+#   $XDG_CONFIG_HOME/deardev/config.toml (default ~/.config/deardev/config.toml),
+#   falling back to $XDG_CONFIG_DIRS (default /etc/xdg).
 # Full usage guide: docs/usage.md
 #
 # Runtime overrides (config keys, tracked repos, and prompt templates) can also be
 # managed dynamically in SQLite (state.db) via:
 #   deardev config | deardev repo | deardev template   (or Matrix !config / !repo / !template)
 
-data_dir = "~/.local/share/deardev"
+# data_dir = "~/.local/share/deardev"  # defaults to $XDG_DATA_HOME/deardev (fallback ~/.local/share/deardev)
 # workspace_root = "~/workspace"  # required for Matrix `!repo add` scanning & boundary checks
-# socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock
+# socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock (fallback <TempDir>/deardev-<uid>.sock)
 max_concurrent_tasks = 2
 default_agent = "agy" # agy | codex | opencode
 
 [forgejo]
 url = "https://forge.example.com"
+# Optional hostnames/aliases (e.g. separate SSH host or port) matched against git `origin`
+# during `!repo add` / workspace scans; SSH remotes also auto-resolve `~/.ssh/config` via `ssh -G`.
+# host_aliases = ["git.forge.example.com", "forge-ssh:2222"]
 # Prefer token_file (e.g. sops-nix/agenix) or token_env over plaintext token.
 token_env = "FORGEJO_TOKEN"
 # token_file = "/run/secrets/forgejo-token"
@@ -27,7 +32,7 @@ remove_trigger_label = true
 solution_reaction = "rocket"
 # Optional Markdown headings in the Issue body to strip before dispatching (empty by default).
 # ignore_sections = ["Memo", "备忘", "备忘录"]
-# Automatically fast-forward local base branch and remove clean worktrees when a PR merges (both default true).
+# Automatically fast-forward local base branch and remove clean worktrees + `tasks/<id>/docs/` when a PR merges (both default true).
 auto_sync_merged = true
 auto_cleanup_merged = true
 
@@ -40,6 +45,12 @@ auto_cleanup_merged = true
 rclone_bin = "rclone"
 gdrive_remote = "gdrive"
 export_format = "md,xlsx,pptx,svg"
+# Safety limits & artifact retention (0 disables the corresponding limit/retention):
+max_file_bytes = 52428800    # 50 MiB per downloaded/exported file
+max_total_bytes = 209715200  # 200 MiB total across all files for a single fetch
+max_files = 50               # maximum files per fetch
+fetch_timeout = "2m"         # per-reference rclone timeout
+retention = "168h"           # 7d task artifact retention for `deardev gc` and hourly daemon GC
 
 [prompts]
 # Optional custom Go text/template prompt templates (preset name, file path, or inline string).
@@ -62,6 +73,8 @@ access_token_env = "MATRIX_ACCESS_TOKEN"
 room_id = "!yourRoomId:matrix.example.com"
 allowed_users = ["@you:matrix.example.com"]
 
+# Runner driver configurations (`[runners.<driver>]`, backed by the driver registry).
+# Every registered driver supports `bin` (validated by `deardev doctor`) and `extra_args = []`.
 [runners.agy]
 bin = "agy"
 mode = "auto" # safe auto mode; never uses --dangerously-skip-permissions unless explicitly configured
@@ -89,9 +102,11 @@ grace_period = "60s"
 idle_threshold = "10m"
 check_ssh = true
 check_desktop_idle = true
-watch_processes = ["agy", "codex", "opencode", "nvim", "rclone", "nix"]
+watch_processes = ["agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone"]
+# Optional example (e.g. include "nix" on NixOS):
+# watch_processes = ["agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone", "nix"]
 # Optional custom check script: exit non-zero to block automatic shutdown.
-# pre_shutdown_check_cmd = "/home/cc/.config/deardev/check-busy.sh"
+# pre_shutdown_check_cmd = "~/.config/deardev/check-busy.sh"
 poweroff_cmd = "systemctl poweroff"
 allow_agent_shutdown = false
 notify_desktop = true
@@ -99,7 +114,7 @@ notify_desktop = true
 [[repos]]
 alias = "deardev"
 name = "CarbonC/deardev"
-local_path = "/home/cc/workspace/deardev"
+local_path = "~/workspace/deardev"
 default_base = "main"
 default_agent = "agy"
 branch_prefix = "deardev"

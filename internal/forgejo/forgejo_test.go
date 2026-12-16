@@ -685,3 +685,48 @@ func TestFindOpenPRSkipsForks(t *testing.T) {
 		t.Fatalf("matching PR = %+v, %v", pr, err)
 	}
 }
+
+func TestCheckPRCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, scopes, want string
+		status                   int
+	}{
+		{"ok", `{"has_pull_requests":true,"permissions":{"push":true}}`, "", "", 200},
+		{"write scope", `{"has_pull_requests":true,"permissions":{"push":true}}`, "read:user, read:issue write:repository", "", 200},
+		{"all scope", `{"has_pull_requests":true,"permissions":{"push":true}}`, "all", "", 200},
+		{"legacy scope", `{"has_pull_requests":true,"permissions":{"push":true}}`, "repo", "", 200},
+		{"archived", `{"archived":true}`, "", "is archived", 200},
+		{"disabled", `{"permissions":{"push":true}}`, "", "pull requests disabled", 200},
+		{"no push", `{"has_pull_requests":true,"permissions":{"pull":true}}`, "", "lacks push permission", 200},
+		{"read scope", `{"has_pull_requests":true,"permissions":{"push":true}}`, "read:repository", "lack write:repository", 200},
+		{"forbidden", "", "", "", 403},
+		{"missing", "", "", "", 404},
+		{"server failure", "", "", "", 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/owner/repo" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("X-OAuth-Scopes", tc.scopes)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			err := NewClient(srv.URL, "").CheckPRCapability(context.Background(), "owner", "repo")
+			switch {
+			case tc.status != 200:
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status {
+					t.Fatalf("want API status %d, got %v", tc.status, err)
+				}
+			case tc.want != "":
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("want %q, got %v", tc.want, err)
+				}
+			case err != nil:
+				t.Fatal(err)
+			}
+		})
+	}
+}

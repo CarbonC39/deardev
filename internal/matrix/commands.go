@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
 )
 
 // CommandKind identifies a parsed ops remote command.
@@ -241,9 +243,9 @@ func parseRun(raw, rest, body string, reply bool) Command {
 			cmd.Template = val
 		case strings.HasPrefix(tok, "-"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !run", tok))
-		case cmd.Target == "" && !(reply && (cmd.Agent != "" || isValidAgent(strings.ToLower(tok)) || !looksLikeRunTarget(tok))):
+		case cmd.Target == "" && !(reply && (cmd.Agent != "" || runner.IsKnownDriver(strings.ToLower(tok)) || !looksLikeRunTarget(tok))):
 			cmd.Target = tok
-		case isValidAgent(strings.ToLower(tok)):
+		case runner.IsKnownDriver(strings.ToLower(tok)):
 			if errMsg := setAgent(&cmd, tok); errMsg != "" {
 				return unknownCmd(raw, errMsg)
 			}
@@ -255,7 +257,7 @@ func parseRun(raw, rest, body string, reply bool) Command {
 	}
 
 	if cmd.Target == "" && !reply {
-		return unknownCmd(raw, "usage: !run <repo#issue | comment-url> [agy|codex|opencode] [model]")
+		return unknownCmd(raw, "usage: !run <repo#issue | comment-url> ["+runner.FormatDriverList("|")+"] [model]")
 	}
 	return cmd
 }
@@ -325,13 +327,13 @@ func parseRework(raw, rest, body string, reply bool) Command {
 			cur = nextCur
 		case strings.HasPrefix(tok, "--"):
 			return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
-		case cmd.Target == "" && !(reply && isValidAgent(strings.ToLower(tok))):
+		case cmd.Target == "" && !(reply && runner.IsKnownDriver(strings.ToLower(tok))):
 			if strings.HasPrefix(tok, "-") {
 				return unknownCmd(raw, fmt.Sprintf("unknown flag %s for !rework", tok))
 			}
 			cmd.Target = tok
 			cur = tail
-		case cmd.Agent == "" && isValidAgent(strings.ToLower(tok)):
+		case cmd.Agent == "" && runner.IsKnownDriver(strings.ToLower(tok)):
 			cmd.Agent = strings.ToLower(tok)
 			cur = tail
 		default:
@@ -342,7 +344,7 @@ func parseRework(raw, rest, body string, reply bool) Command {
 	}
 
 	if cmd.Target == "" && !reply {
-		return unknownCmd(raw, "usage: !rework <task-id> [--fresh] [agy|codex|opencode] [note]")
+		return unknownCmd(raw, "usage: !rework <task-id> [--fresh] ["+runner.FormatDriverList("|")+"] [note]")
 	}
 	return cmd
 }
@@ -444,8 +446,7 @@ func isFlag(tok, name string) bool {
 }
 
 func takeFlagValue(args []string, idx int, name string) (string, int, string) {
-	if strings.HasPrefix(args[idx], name+"=") {
-		v := strings.TrimPrefix(args[idx], name+"=")
+	if v, ok := strings.CutPrefix(args[idx], name+"="); ok {
 		if v == "" {
 			return "", idx, fmt.Sprintf("missing value for %s", name)
 		}
@@ -458,8 +459,7 @@ func takeFlagValue(args []string, idx int, name string) (string, int, string) {
 }
 
 func takeStreamFlagValue(tok, tail, name string) (string, string, string) {
-	if strings.HasPrefix(tok, name+"=") {
-		v := strings.TrimPrefix(tok, name+"=")
+	if v, ok := strings.CutPrefix(tok, name+"="); ok {
 		if v == "" {
 			return "", tail, fmt.Sprintf("missing value for %s", name)
 		}
@@ -473,9 +473,9 @@ func takeStreamFlagValue(tok, tail, name string) (string, string, string) {
 }
 
 func setAgent(cmd *Command, raw string) string {
-	agent := strings.ToLower(raw)
-	if !isValidAgent(agent) {
-		return fmt.Sprintf("invalid agent %q (expected agy, codex, or opencode)", raw)
+	agent := strings.ToLower(strings.TrimSpace(raw))
+	if !runner.IsKnownDriver(agent) {
+		return fmt.Sprintf("invalid agent %q (expected %s)", raw, runner.FormatDriverList(", "))
 	}
 	if cmd.Agent != "" {
 		return "agent specified more than once"
@@ -492,10 +492,6 @@ func setModel(cmd *Command, val string) string {
 	return ""
 }
 
-func isValidAgent(agent string) bool {
-	return agent == "agy" || agent == "codex" || agent == "opencode"
-}
-
 // HelpText returns plain-text and HTML help summaries for all ops commands.
 func HelpText() (plain string, htmlBody string) {
 	items := []struct{ usage, desc string }{
@@ -508,7 +504,7 @@ func HelpText() (plain string, htmlBody string) {
 		{"!steer <id> [-- <note>]", "Interrupt current turn and resume with guidance"},
 		{"!rework <id> [--fresh] [agent] [--model <m>] [-- <note>]", "Rework in existing worktree (--fresh for new session)"},
 		{"!stop <id>", "Stop a running task (preserves worktree and session)"},
-		{"!cleanup <id>", "Remove the local git worktree"},
+		{"!cleanup <id>", "Remove the local worktree and task artifacts"},
 		{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check activity and power off, or arm post-task shutdown"},
 		{"!repo [list|add [target]|rm <target>]", "List, scan/add, or unlink managed repositories"},
 		{"!template [list|show <name>|save <name> [--kind k] -- <body>|rm <name>]", "Manage prompt templates"},

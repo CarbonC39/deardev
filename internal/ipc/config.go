@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"net/url"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
 )
 
 type ConfigShowResponse struct {

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"syscall"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // Slugify converts a title into a lowercase ASCII kebab-case slug.
@@ -86,8 +86,45 @@ func NewManager() *Manager {
 	}
 }
 
-func (m *Manager) lockRepo(repoPath string) func() {
-	key := filepath.Clean(repoPath)
+func canonicalRepoLockKey(ctx context.Context, path string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute repository path %q: %w", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve repository path %q: %w", abs, err)
+	}
+	out, err := runGit(ctx, resolved, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve git common directory for %q: %w", resolved, err)
+	}
+	commonDir := strings.TrimSuffix(out, "\n")
+	if !filepath.IsAbs(commonDir) {
+		return "", fmt.Errorf("git common directory %q for %q is not absolute", commonDir, resolved)
+	}
+	key, err := filepath.EvalSymlinks(commonDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve git common directory %q: %w", commonDir, err)
+	}
+	return key, nil
+}
+
+func (m *Manager) lockRepo(ctx context.Context, repoPath string) (func(), error) {
+	key, err := canonicalRepoLockKey(ctx, repoPath)
+	if err != nil {
+		return nil, err
+	}
+	return m.lockRepoKey(ctx, key)
+}
+
+func (m *Manager) lockRepoKey(ctx context.Context, key string) (func(), error) {
 	m.mu.Lock()
 	if m.repoLocks == nil {
 		m.repoLocks = make(map[string]*sync.Mutex)
@@ -99,7 +136,11 @@ func (m *Manager) lockRepo(repoPath string) func() {
 	}
 	m.mu.Unlock()
 	lk.Lock()
-	return lk.Unlock
+	if err := ctx.Err(); err != nil {
+		lk.Unlock()
+		return nil, err
+	}
+	return lk.Unlock, nil
 }
 
 // EnsureWorktree creates worktreePath on branch if it does not already exist.
@@ -118,7 +159,10 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 		baseBranch = "main"
 	}
 
-	unlock := m.lockRepo(repoPath)
+	unlock, err := m.lockRepo(ctx, repoPath)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
 
 	_, pathErr := os.Lstat(worktreePath)
@@ -135,19 +179,19 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 		return false, err
 	}
 	if hasOrigin {
-		if _, err := m.runGit(ctx, repoPath, "fetch", "--prune", "origin"); err != nil {
+		if _, err := runGit(ctx, repoPath, "fetch", "--prune", "origin"); err != nil {
 			return false, fmt.Errorf("git fetch origin: %w", err)
 		}
 	}
 
 	if pathErr == nil {
 		// Verify HEAD is still on the expected branch when resuming.
-		curBranch, err := m.runGit(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
+		curBranch, err := runGit(ctx, worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
 		if err != nil {
 			return false, err
 		}
 		if strings.TrimSpace(curBranch) != branch {
-			if _, err := m.runGit(ctx, worktreePath, "checkout", branch); err != nil {
+			if _, err := runGit(ctx, worktreePath, "checkout", branch); err != nil {
 				return false, fmt.Errorf("existing worktree %s is on %q instead of %q: %w", worktreePath, strings.TrimSpace(curBranch), branch, err)
 			}
 		}
@@ -155,7 +199,7 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 	}
 
 	// Prune stale worktree registrations before adding.
-	_, _ = m.runGit(ctx, repoPath, "worktree", "prune")
+	_, _ = runGit(ctx, repoPath, "worktree", "prune")
 
 	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o700); err != nil {
 		return false, fmt.Errorf("create worktree parent dir: %w", err)
@@ -163,12 +207,12 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 
 	localBranchExists := m.refExists(ctx, repoPath, "refs/heads/"+branch)
 	if localBranchExists {
-		if _, err := m.runGit(ctx, repoPath, "worktree", "add", worktreePath, branch); err != nil {
+		if _, err := runGit(ctx, repoPath, "worktree", "add", worktreePath, branch); err != nil {
 			return false, fmt.Errorf("add worktree for existing branch %s: %w", branch, err)
 		}
 	} else {
 		startPoint := m.chooseStartPoint(ctx, repoPath, branch, baseBranch, hasOrigin)
-		if _, err := m.runGit(ctx, repoPath, "worktree", "add", "-b", branch, worktreePath, startPoint); err != nil {
+		if _, err := runGit(ctx, repoPath, "worktree", "add", "-b", branch, worktreePath, startPoint); err != nil {
 			return false, fmt.Errorf("add worktree %s from %s: %w", branch, startPoint, err)
 		}
 	}
@@ -176,8 +220,8 @@ func (m *Manager) EnsureWorktree(ctx context.Context, repoPath, worktreePath, br
 	if strings.TrimSpace(bootstrapCmd) != "" {
 		if err := runBootstrap(ctx, worktreePath, bootstrapCmd); err != nil {
 			// Roll back newly created worktree so retry doesn't skip failed bootstrap.
-			_, _ = m.runGit(context.Background(), repoPath, "worktree", "remove", "--force", worktreePath)
-			_, _ = m.runGit(context.Background(), repoPath, "worktree", "prune")
+			_, _ = runGit(context.Background(), repoPath, "worktree", "remove", "--force", worktreePath)
+			_, _ = runGit(context.Background(), repoPath, "worktree", "prune")
 			return false, err
 		}
 	}
@@ -222,7 +266,7 @@ func (m *Manager) verifyOwnership(ctx context.Context, repoPath, worktreePath st
 		return fmt.Errorf("invalid worktree %s", worktreePath)
 	}
 	commonDir := func(path string) (string, error) {
-		dir, err := m.runGit(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		dir, err := runGit(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 		if err != nil {
 			return "", err
 		}
@@ -246,7 +290,7 @@ func (m *Manager) isValidWorktree(ctx context.Context, worktreePath string) bool
 	if _, err := os.Stat(filepath.Join(worktreePath, ".git")); err != nil {
 		return false
 	}
-	out, err := m.runGit(ctx, worktreePath, "rev-parse", "--is-inside-work-tree")
+	out, err := runGit(ctx, worktreePath, "rev-parse", "--is-inside-work-tree")
 	if err != nil {
 		return false
 	}
@@ -254,7 +298,7 @@ func (m *Manager) isValidWorktree(ctx context.Context, worktreePath string) bool
 }
 
 func (m *Manager) hasRemote(ctx context.Context, repoPath, remote string) (bool, error) {
-	out, err := m.runGit(ctx, repoPath, "remote")
+	out, err := runGit(ctx, repoPath, "remote")
 	if err != nil {
 		return false, fmt.Errorf("list git remotes in %s: %w", repoPath, err)
 	}
@@ -267,7 +311,7 @@ func (m *Manager) hasRemote(ctx context.Context, repoPath, remote string) (bool,
 }
 
 func (m *Manager) refExists(ctx context.Context, repoPath, ref string) bool {
-	_, err := m.runGit(ctx, repoPath, "show-ref", "--verify", "--quiet", ref)
+	_, err := runGit(ctx, repoPath, "show-ref", "--verify", "--quiet", ref)
 	return err == nil
 }
 
@@ -292,6 +336,16 @@ func (m *Manager) LinkDocsDir(ctx context.Context, worktreePath, docsDir string)
 		return "", fmt.Errorf("resolve absolute docs path %s: %w", docsDir, err)
 	}
 
+	commonDir, err := canonicalRepoLockKey(ctx, worktreePath)
+	if err != nil {
+		return "", err
+	}
+	unlock, err := m.lockRepoKey(ctx, commonDir)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	linkPath := filepath.Join(worktreePath, ".deardev-docs")
 	if info, err := os.Lstat(linkPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -308,18 +362,6 @@ func (m *Manager) LinkDocsDir(ctx context.Context, worktreePath, docsDir string)
 	if err := os.Symlink(absDocs, linkPath); err != nil {
 		return "", fmt.Errorf("symlink %s -> %s: %w", linkPath, absDocs, err)
 	}
-
-	commonDirOut, err := m.runGit(ctx, worktreePath, "rev-parse", "--git-common-dir")
-	if err != nil {
-		return "", fmt.Errorf("resolve git common dir for %s: %w", worktreePath, err)
-	}
-	commonDir := strings.TrimSpace(commonDirOut)
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(worktreePath, commonDir)
-	}
-
-	unlock := m.lockRepo(commonDir)
-	defer unlock()
 
 	excludePath := filepath.Join(commonDir, "info", "exclude")
 	if err := ensureExcludeEntry(excludePath, ".deardev-docs"); err != nil {
@@ -381,10 +423,19 @@ func (m *Manager) resolveBaseRef(ctx context.Context, worktreePath, baseBranch s
 	return baseBranch
 }
 
+// HeadSHA returns the commit currently checked out in the worktree.
+func (m *Manager) HeadSHA(ctx context.Context, worktreePath string) (string, error) {
+	out, err := runGit(ctx, worktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read worktree HEAD: %w", err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // CommitCountAhead counts commits on HEAD ahead of origin/<baseBranch> (or local <baseBranch>).
 func (m *Manager) CommitCountAhead(ctx context.Context, worktreePath, baseBranch string) (int, error) {
 	baseRef := m.resolveBaseRef(ctx, worktreePath, baseBranch)
-	out, err := m.runGit(ctx, worktreePath, "rev-list", "--count", baseRef+"..HEAD")
+	out, err := runGit(ctx, worktreePath, "rev-list", "--count", baseRef+"..HEAD")
 	if err != nil {
 		return 0, fmt.Errorf("count commits ahead of %s: %w", baseRef, err)
 	}
@@ -398,7 +449,7 @@ func (m *Manager) CommitCountAhead(ctx context.Context, worktreePath, baseBranch
 // DiffStat returns the trimmed git shortstat between baseBranch and HEAD.
 func (m *Manager) DiffStat(ctx context.Context, worktreePath, baseBranch string) (string, error) {
 	baseRef := m.resolveBaseRef(ctx, worktreePath, baseBranch)
-	out, err := m.runGit(ctx, worktreePath, "diff", "--shortstat", baseRef+"...HEAD")
+	out, err := runGit(ctx, worktreePath, "diff", "--shortstat", baseRef+"...HEAD")
 	if err != nil {
 		return "", fmt.Errorf("compute diff shortstat against %s: %w", baseRef, err)
 	}
@@ -407,7 +458,7 @@ func (m *Manager) DiffStat(ctx context.Context, worktreePath, baseBranch string)
 
 // HasUncommittedChanges reports whether worktreePath has staged, unstaged, or untracked changes.
 func (m *Manager) HasUncommittedChanges(ctx context.Context, worktreePath string) (bool, error) {
-	out, err := m.runGit(ctx, worktreePath, "status", "--porcelain")
+	out, err := runGit(ctx, worktreePath, "status", "--porcelain")
 	if err != nil {
 		return false, fmt.Errorf("check git status in %s: %w", worktreePath, err)
 	}
@@ -417,7 +468,7 @@ func (m *Manager) HasUncommittedChanges(ctx context.Context, worktreePath string
 // HasProtectedChanges reports whether worktreePath has uncommitted changes or ignored
 // files other than daemon-managed symlinks (".deardev-docs").
 func (m *Manager) HasProtectedChanges(ctx context.Context, worktreePath string) (uncommitted bool, ignored bool, err error) {
-	out, err := m.runGit(ctx, worktreePath, "status", "--porcelain=v1", "--ignored=matching", "-z")
+	out, err := runGit(ctx, worktreePath, "status", "--porcelain=v1", "--ignored=matching", "-z")
 	if err != nil {
 		return false, false, fmt.Errorf("check git status in %s: %w", worktreePath, err)
 	}
@@ -446,7 +497,7 @@ func (m *Manager) HasProtectedChanges(ctx context.Context, worktreePath string) 
 
 // PushBranch pushes branch in worktreePath to origin and sets upstream tracking.
 func (m *Manager) PushBranch(ctx context.Context, worktreePath, branch string) error {
-	if _, err := m.runGit(ctx, worktreePath, "push", "-u", "origin", branch); err != nil {
+	if _, err := runGit(ctx, worktreePath, "push", "-u", "origin", branch); err != nil {
 		return fmt.Errorf("push branch %s: %w", branch, err)
 	}
 	return nil
@@ -454,27 +505,30 @@ func (m *Manager) PushBranch(ctx context.Context, worktreePath, branch string) e
 
 // RemoveWorktree removes a clean registered git worktree and prunes stale entries.
 func (m *Manager) RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
-	unlock := m.lockRepo(repoPath)
+	unlock, err := m.lockRepo(ctx, repoPath)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	if _, err := os.Lstat(worktreePath); err == nil {
 		if err := m.verifyOwnership(ctx, repoPath, worktreePath); err != nil {
 			return err
 		}
-		if _, err := m.runGit(ctx, repoPath, "worktree", "remove", worktreePath); err != nil {
+		if _, err := runGit(ctx, repoPath, "worktree", "remove", worktreePath); err != nil {
 			return fmt.Errorf("remove worktree %s: %w", worktreePath, err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect worktree %s: %w", worktreePath, err)
 	}
 
-	if _, err := m.runGit(ctx, repoPath, "worktree", "prune"); err != nil {
+	if _, err := runGit(ctx, repoPath, "worktree", "prune"); err != nil {
 		return fmt.Errorf("prune worktrees in %s: %w", repoPath, err)
 	}
 	return nil
 }
 
-func (m *Manager) runGit(ctx context.Context, dir string, args ...string) (string, error) {
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
@@ -493,17 +547,20 @@ func (m *Manager) runGit(ctx context.Context, dir string, args ...string) (strin
 
 // SyncMergedBase fetches origin and fast-forwards only the requested local branch.
 func (m *Manager) SyncMergedBase(ctx context.Context, repoPath, baseBranch string) (string, error) {
-	unlock := m.lockRepo(repoPath)
+	unlock, err := m.lockRepo(ctx, repoPath)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
-	if _, err := m.runGit(ctx, repoPath, "fetch", "origin"); err != nil {
+	if _, err := runGit(ctx, repoPath, "fetch", "origin"); err != nil {
 		return "", err
 	}
 	local := "refs/heads/" + baseBranch
-	if _, err := m.runGit(ctx, repoPath, "check-ref-format", local); err != nil {
+	if _, err := runGit(ctx, repoPath, "check-ref-format", local); err != nil {
 		return "", err
 	}
-	head, err := m.runGit(ctx, repoPath, "symbolic-ref", "--quiet", "--short", "HEAD")
+	head, err := runGit(ctx, repoPath, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil && !gitExitCode(err, 1) {
 		return "", err
 	}
@@ -513,7 +570,7 @@ func (m *Manager) SyncMergedBase(ctx context.Context, repoPath, baseBranch strin
 		if dirty || err != nil {
 			return "skipped (local repo has uncommitted changes)", nil
 		}
-		_, err = m.runGit(ctx, repoPath, "merge", "--ff-only", "--no-overwrite-ignore", "refs/remotes/origin/"+baseBranch)
+		_, err = runGit(ctx, repoPath, "merge", "--ff-only", "--no-overwrite-ignore", "refs/remotes/origin/"+baseBranch)
 		if err != nil {
 			if strings.Contains(err.Error(), "Not possible to fast-forward") {
 				return "skipped (cannot fast-forward)", nil
@@ -525,7 +582,7 @@ func (m *Manager) SyncMergedBase(ctx context.Context, repoPath, baseBranch strin
 		}
 		return "synced", nil
 	}
-	_, err = m.runGit(ctx, repoPath, "fetch", "origin", local+":"+local)
+	_, err = runGit(ctx, repoPath, "fetch", "origin", local+":"+local)
 	if err != nil {
 		if strings.Contains(err.Error(), "(non-fast-forward)") {
 			return "skipped (cannot fast-forward)", nil

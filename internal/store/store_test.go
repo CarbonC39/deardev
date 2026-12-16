@@ -589,3 +589,73 @@ func TestWorkflowPersistence(t *testing.T) {
 		t.Fatalf("duplicate claim = %t, %v", claimed, err)
 	}
 }
+
+func TestUpdateKVTx(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.SetKV(ctx, "history", "previous"); err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(tx *sql.Tx, value string) error {
+		var previous string
+		if err := tx.QueryRowContext(ctx, "SELECT value FROM kv WHERE key = 'history'").Scan(&previous); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE kv SET value = ? WHERE key = 'history'", previous+value)
+		return err
+	}
+	rejected := errors.New("reject mutation")
+	if err := st.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		if err := mutate(tx, " rejected"); err != nil {
+			return err
+		}
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("rollback = %v", err)
+	}
+	if err := st.UpdateKVTx(ctx, func(tx *sql.Tx) error { return mutate(tx, " accepted") }); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := st.GetKV(ctx, "history"); err != nil || !ok || got != "previous accepted" {
+		t.Fatalf("history = %q, %t, %v", got, ok, err)
+	}
+}
+
+func TestListReviewTasksByRepoIncludesPendingMergeReconciliation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	for i, tc := range []struct {
+		status string
+		pr     int
+		marker string
+		want   bool
+	}{
+		{StatusReview, 10, "10", true},
+		{StatusCleaned, 10, "", true},
+		{StatusCleaned, 10, "9", true},
+		{StatusCleaned, 10, "10", false},
+		{StatusCleaned, 0, "", false},
+		{StatusFailed, 10, "", false},
+	} {
+		task := &Task{Repo: "owner/repo", IssueNumber: i + 1, PRNumber: tc.pr, Status: tc.status}
+		if err := st.UpsertTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if tc.marker != "" {
+			if err := st.SetKV(ctx, "forgejo:pr_merged:"+task.ID, tc.marker); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := st.ListReviewTasksByRepo(ctx, "OWNER/REPO")
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range got {
+			found = found || item.ID == task.ID
+		}
+		if found != tc.want {
+			t.Errorf("status %s, PR %d, marker %q: listed = %t, want %t", tc.status, tc.pr, tc.marker, found, tc.want)
+		}
+	}
+}

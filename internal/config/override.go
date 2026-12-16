@@ -10,26 +10,42 @@ import (
 	"time"
 	"unicode"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
 )
 
 // Clone returns a configuration that shares no mutable fields with c.
 func (c *Config) Clone() *Config {
 	out := *c
 	out.defined = maps.Clone(c.defined)
+	out.Forgejo.HostAliases = slices.Clone(c.Forgejo.HostAliases)
 	out.Forgejo.AllowedAuthors = slices.Clone(c.Forgejo.AllowedAuthors)
 	out.Forgejo.IgnoreSections = slices.Clone(c.Forgejo.IgnoreSections)
 	out.Forgejo.LabelTemplates = maps.Clone(c.Forgejo.LabelTemplates)
 	out.Forgejo.AutoSyncMerged = cloneBool(c.Forgejo.AutoSyncMerged)
 	out.Forgejo.AutoCleanupMerged = cloneBool(c.Forgejo.AutoCleanupMerged)
+	if c.Docs.MaxFileBytes != nil {
+		out.Docs.MaxFileBytes = new(*c.Docs.MaxFileBytes)
+	}
+	if c.Docs.MaxTotalBytes != nil {
+		out.Docs.MaxTotalBytes = new(*c.Docs.MaxTotalBytes)
+	}
+	if c.Docs.MaxFiles != nil {
+		out.Docs.MaxFiles = new(*c.Docs.MaxFiles)
+	}
 	out.Forgejo.RemoveTriggerLabel = cloneBool(c.Forgejo.RemoveTriggerLabel)
 	out.Matrix.AllowedUsers = slices.Clone(c.Matrix.AllowedUsers)
-	out.Runners.Agy.ExtraArgs = slices.Clone(c.Runners.Agy.ExtraArgs)
-	out.Runners.Codex.ExtraArgs = slices.Clone(c.Runners.Codex.ExtraArgs)
-	out.Runners.Codex.ApproveForMe = cloneBool(c.Runners.Codex.ApproveForMe)
-	out.Runners.Opencode.ExtraArgs = slices.Clone(c.Runners.Opencode.ExtraArgs)
-	out.Runners.Opencode.Auto = cloneBool(c.Runners.Opencode.Auto)
-	out.Runners.Opencode.Standalone = cloneBool(c.Runners.Opencode.Standalone)
+	out.Runners = maps.Clone(c.Runners)
+	for name, opts := range c.Runners {
+		out.Runners[name] = maps.Clone(opts)
+		for key, value := range opts {
+			switch v := value.(type) {
+			case []string:
+				out.Runners[name][key] = slices.Clone(v)
+			case []any:
+				out.Runners[name][key] = slices.Clone(v)
+			}
+		}
+	}
 	out.Prompts.Presets = maps.Clone(c.Prompts.Presets)
 	out.Power.Enabled = cloneBool(c.Power.Enabled)
 	out.Power.CheckSSH = cloneBool(c.Power.CheckSSH)
@@ -47,7 +63,7 @@ func cloneBool(v *bool) *bool {
 	if v == nil {
 		return nil
 	}
-	return boolPtr(*v)
+	return new(*v)
 }
 
 type KeySpec struct {
@@ -62,15 +78,14 @@ type overrideSpec struct {
 }
 
 var scalarOverrides = []overrideSpec{
+	{KeySpec{"docs.max_file_bytes", "non-negative int64", "Docs max file bytes"}, func(c *Config) any { return &c.Docs.MaxFileBytes }},
+	{KeySpec{"docs.max_total_bytes", "non-negative int64", "Docs max total bytes"}, func(c *Config) any { return &c.Docs.MaxTotalBytes }},
+	{KeySpec{"docs.max_files", "non-negative int", "Docs max files"}, func(c *Config) any { return &c.Docs.MaxFiles }},
+	{KeySpec{"docs.fetch_timeout", "duration", "Docs fetch timeout"}, func(c *Config) any { return &c.Docs.FetchTimeout }},
+	{KeySpec{"docs.retention", "duration", "Docs retention"}, func(c *Config) any { return &c.Docs.Retention }},
+	{KeySpec{"forgejo.host_aliases", "list", "Additional Forgejo hostnames or SSH aliases for remote detection"}, func(c *Config) any { return &c.Forgejo.HostAliases }},
 	{KeySpec{"default_agent", "agent", "Default coding agent"}, func(c *Config) any { return &c.DefaultAgent }},
 	{KeySpec{"max_concurrent_tasks", "int", "Maximum parallel tasks"}, func(c *Config) any { return &c.MaxConcurrentTasks }},
-	{KeySpec{"runners.agy.model", "string", "Agy model"}, func(c *Config) any { return &c.Runners.Agy.Model }},
-	{KeySpec{"runners.agy.effort", "string", "Agy effort"}, func(c *Config) any { return &c.Runners.Agy.Effort }},
-	{KeySpec{"runners.agy.agent", "string", "Agy agent"}, func(c *Config) any { return &c.Runners.Agy.Agent }},
-	{KeySpec{"runners.codex.model", "string", "Codex model"}, func(c *Config) any { return &c.Runners.Codex.Model }},
-	{KeySpec{"runners.codex.reasoning_effort", "string", "Codex reasoning effort"}, func(c *Config) any { return &c.Runners.Codex.ReasoningEffort }},
-	{KeySpec{"runners.opencode.model", "string", "Opencode model"}, func(c *Config) any { return &c.Runners.Opencode.Model }},
-	{KeySpec{"runners.opencode.agent", "string", "Opencode agent"}, func(c *Config) any { return &c.Runners.Opencode.Agent }},
 	{KeySpec{"prompts.initial", "string", "Initial prompt template"}, func(c *Config) any { return &c.Prompts.Initial }},
 	{KeySpec{"prompts.rework", "string", "Rework prompt template"}, func(c *Config) any { return &c.Prompts.Rework }},
 	{KeySpec{"prompts.supplement", "string", "Supplement prompt template"}, func(c *Config) any { return &c.Prompts.Supplement }},
@@ -93,6 +108,19 @@ var scalarOverrides = []overrideSpec{
 	{KeySpec{"power.notify_desktop", "bool", "Send desktop notifications"}, func(c *Config) any { return &c.Power.NotifyDesktop }},
 }
 
+func runnerOverrideSpecs() []overrideSpec {
+	var specs []overrideSpec
+	for _, name := range runner.DriverNames() {
+		driver, _ := runner.LookupDriver(name)
+		for _, field := range driver.OverrideFields {
+			specs = append(specs, overrideSpec{KeySpec: KeySpec{
+				"runners." + name + "." + field.Key, field.Type, field.Description,
+			}})
+		}
+	}
+	return specs
+}
+
 type mapOverrideSpec struct {
 	prefix string
 	spec   KeySpec
@@ -109,6 +137,9 @@ func ListOverrideKeys() []KeySpec {
 	for _, s := range scalarOverrides {
 		out = append(out, s.KeySpec)
 	}
+	for _, s := range runnerOverrideSpecs() {
+		out = append(out, s.KeySpec)
+	}
 	for _, s := range mapOverrides {
 		out = append(out, s.spec)
 	}
@@ -120,6 +151,17 @@ func findOverride(key string) (scalar *overrideSpec, entry *mapOverrideSpec, nam
 		if spec.Key == key {
 			return &scalarOverrides[i], nil, ""
 		}
+	}
+	if path, ok := strings.CutPrefix(key, "runners."); ok {
+		driver, field, _ := strings.Cut(path, ".")
+		if spec, ok := runner.LookupDriver(driver); ok && spec.Name == driver {
+			for _, option := range spec.OverrideFields {
+				if option.Key == field {
+					return &overrideSpec{KeySpec: KeySpec{key, option.Type, option.Description}}, nil, ""
+				}
+			}
+		}
+		return nil, nil, ""
 	}
 	for i, spec := range mapOverrides {
 		name, ok := strings.CutPrefix(key, spec.prefix)
@@ -167,11 +209,20 @@ func parseOverrideValue(key, raw string) (any, error) {
 	case "string":
 		return raw, nil
 	case "agent":
-		if isValidAgentName(value) {
-			return strings.ToLower(value), nil
+		if !isValidAgentName(value) {
+			return nil, fmt.Errorf("invalid agent %q for %s (expected %s)", value, key, runner.FormatDriverList(", "))
 		}
+		return strings.ToLower(value), nil
 	case "int":
 		if n, err := strconv.Atoi(value); err == nil && n >= 1 {
+			return n, nil
+		}
+	case "non-negative int":
+		if n, err := strconv.Atoi(value); err == nil && n >= 0 {
+			return n, nil
+		}
+	case "non-negative int64":
+		if n, err := strconv.ParseInt(value, 10, 64); err == nil && n >= 0 {
 			return n, nil
 		}
 	case "bool":
@@ -251,6 +302,11 @@ func ApplyOverrides(base *Config, overrides map[string]string, repoOverrides []R
 
 func ApplyOverridesWithTemplates(base *Config, overrides map[string]string, repoOverrides []RepoOverrideInput, dbTemplates map[string]string) (*Config, *OverrideMeta, error) {
 	cfg := base.Clone()
+	resolved, err := runner.ResolveOptions(cfg.Runners)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg.Runners = resolved
 	if cfg.defined == nil {
 		cfg.applyDefaults(nil)
 	}
@@ -284,6 +340,10 @@ func ApplyOverridesWithTemplates(base *Config, overrides map[string]string, repo
 				}
 			}
 			(*dest)[mapKey] = value.(string)
+		} else if scalar.field == nil {
+			_, path, _ := strings.Cut(key, ".")
+			driver, field, _ := strings.Cut(path, ".")
+			cfg.Runners[driver][field] = value
 		} else {
 			switch dest := scalar.field(cfg).(type) {
 			case *string:
@@ -292,8 +352,12 @@ func ApplyOverridesWithTemplates(base *Config, overrides map[string]string, repo
 				*dest = value.(int)
 			case *bool:
 				*dest = value.(bool)
+			case **int:
+				*dest = new(value.(int))
+			case **int64:
+				*dest = new(value.(int64))
 			case **bool:
-				*dest = boolPtr(value.(bool))
+				*dest = new(value.(bool))
 			case *Duration:
 				*dest = value.(Duration)
 			case *[]string:
@@ -341,7 +405,9 @@ func ApplyOverridesWithTemplates(base *Config, overrides map[string]string, repo
 	}
 	cfg.Repos = repos
 	cfg.applyRepoDefaults()
-	cfg.expandPaths()
+	if err := cfg.expandPaths(); err != nil {
+		return nil, nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, nil, err
 	}
@@ -525,6 +591,11 @@ func GetEffectiveValue(cfg *Config, key string) (string, bool, error) {
 	if scalar == nil {
 		return "", false, fmt.Errorf("%q is not an overridable configuration key", key)
 	}
+	if scalar.field == nil {
+		_, path, _ := strings.Cut(key, ".")
+		driver, field, _ := strings.Cut(path, ".")
+		return formatOverrideValue(cfg.Runners[driver][field]), true, nil
+	}
 	var value any
 	switch p := scalar.field(cfg).(type) {
 	case *string:
@@ -533,6 +604,18 @@ func GetEffectiveValue(cfg *Config, key string) (string, bool, error) {
 		value = *p
 	case *bool:
 		value = *p
+	case **int:
+		if *p != nil {
+			value = **p
+		} else {
+			value = 50
+		}
+	case **int64:
+		opts := cfg.Docs.FetcherOptions()
+		value = opts.MaxTotalBytes
+		if key == "docs.max_file_bytes" {
+			value = opts.MaxFileBytes
+		}
 	case **bool:
 		value = *p
 	case *Duration:
@@ -546,6 +629,9 @@ func GetEffectiveValue(cfg *Config, key string) (string, bool, error) {
 func EffectiveEntries(cfg *Config, meta *OverrideMeta, onlyOverrides bool) []ConfigEntry {
 	keys := make([]string, 0, len(scalarOverrides))
 	for _, spec := range scalarOverrides {
+		keys = append(keys, spec.Key)
+	}
+	for _, spec := range runnerOverrideSpecs() {
 		keys = append(keys, spec.Key)
 	}
 	for _, spec := range mapOverrides {

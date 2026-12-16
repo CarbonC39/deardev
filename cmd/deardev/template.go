@@ -6,16 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/settings"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/settings"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 func newTemplateCmd() *cobra.Command {
@@ -146,13 +145,6 @@ func templateOperation[T any](ctx context.Context, write bool, online func(*ipc.
 }
 
 func editTemplateBody(cmd *cobra.Command, starter string) (string, error) {
-	editor := os.Getenv("VISUAL")
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-	}
-	if editor == "" {
-		editor = "nvim"
-	}
 	file, err := os.CreateTemp("", "deardev-template-*.tmpl")
 	if err != nil {
 		return "", err
@@ -162,13 +154,10 @@ func editTemplateBody(cmd *cobra.Command, starter string) (string, error) {
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return "", err
 	}
-	process := exec.CommandContext(cmd.Context(), "sh", "-c", editor+` "$1"`, "--", file.Name())
-	process.Stdin = cmd.InOrStdin()
-	process.Stdout = cmd.OutOrStdout()
-	process.Stderr = cmd.ErrOrStderr()
-	if err := process.Run(); err != nil {
-		return "", fmt.Errorf("editor exited: %w", err)
+	if err := runEditor(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), file.Name()); err != nil {
+		return "", err
 	}
+
 	body, err := os.ReadFile(file.Name())
 	return string(body), err
 }

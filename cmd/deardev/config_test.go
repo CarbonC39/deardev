@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/orchestrator"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
+	"github.com/spf13/cobra"
 )
 
 func TestOperationConfigUsesDaemonGeneration(t *testing.T) {
@@ -62,4 +66,39 @@ func TestOperationConfigUsesDaemonGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("offline")
+}
+
+func TestAgentFlagListsRegisteredDrivers(t *testing.T) {
+	for _, build := range []func() *cobra.Command{newRunCmd, newReworkCmd} {
+		cmd := build()
+		usage := cmd.Flags().Lookup("agent").Usage
+		if !strings.Contains(usage, runner.FormatDriverList("|")) {
+			t.Errorf("%s --agent usage = %q", cmd.Name(), usage)
+		}
+	}
+}
+
+func TestDoctorChecksConfiguredRunnerBinary(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "custom-codex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := cfgPath
+	cfgPath = filepath.Join(dir, "config.toml")
+	t.Cleanup(func() { cfgPath = old })
+	config := fmt.Sprintf("data_dir = %q\n[runners.codex]\nbin = %q\n", dir, bin)
+	if err := os.WriteFile(cfgPath, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	cmd := newDoctorCmd()
+	cmd.SetOut(&output)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("[OK  ] %-16s %s", "codex", bin)
+	if !strings.Contains(output.String(), want) {
+		t.Fatalf("doctor output missing %q: %s", want, output.String())
+	}
 }

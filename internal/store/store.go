@@ -327,6 +327,15 @@ func (s *Store) MakeTaskID(repo string, issueNum int) string {
 // UpsertTask inserts or updates a task record, assigning a stable auto-incrementing
 // ShortID on first creation and preserving it on subsequent updates.
 func (s *Store) UpsertTask(ctx context.Context, t *Task) error {
+	return s.upsertTask(ctx, t, nil)
+}
+
+// UpsertTaskAndSetKV commits a task update and its associated cursor together.
+func (s *Store) UpsertTaskAndSetKV(ctx context.Context, t *Task, key, value string) error {
+	return s.upsertTask(ctx, t, func(tx *sql.Tx) error { return setKV(ctx, tx, key, value) })
+}
+
+func (s *Store) upsertTask(ctx context.Context, t *Task, updateKV func(*sql.Tx) error) error {
 	if t == nil {
 		return errors.New("task must not be nil")
 	}
@@ -411,6 +420,11 @@ ON CONFLICT(id) DO UPDATE SET
 	); err != nil {
 		return fmt.Errorf("upsert task %s: %w", t.ID, err)
 	}
+	if updateKV != nil {
+		if err := updateKV(tx); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit upsert task %s: %w", t.ID, err)
 	}
@@ -475,7 +489,11 @@ func (s *Store) GetTaskByRepoIssue(ctx context.Context, repo string, issueNum in
 }
 
 func (s *Store) ListReviewTasksByRepo(ctx context.Context, repo string) ([]*Task, error) {
-	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE AND status = 'review' AND pr_number > 0 ORDER BY updated_at DESC`
+	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE AND pr_number > 0
+		AND (status = 'review' OR (status = 'cleaned' AND NOT EXISTS (
+			SELECT 1 FROM kv WHERE key = 'forgejo:pr_merged:' || tasks.id
+			AND value = CAST(tasks.pr_number AS TEXT)
+		))) ORDER BY updated_at DESC`
 	rows, err := s.db.QueryContext(ctx, q, repo)
 	if err != nil {
 		return nil, err
@@ -711,6 +729,23 @@ ORDER BY id ASC
 	return items, nil
 }
 
+// UpdateKVTx runs a key-value mutation in a single SQLite transaction.
+// The callback must use tx for its reads and writes.
+func (s *Store) UpdateKVTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin KV transaction: %w", err)
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit KV transaction: %w", err)
+	}
+	return nil
+}
+
 // GetKV retrieves a value from the key-value store.
 func (s *Store) GetKV(ctx context.Context, key string) (string, bool, error) {
 	const q = `SELECT value FROM kv WHERE key = ?`
@@ -727,12 +762,17 @@ func (s *Store) GetKV(ctx context.Context, key string) (string, bool, error) {
 
 // SetKV stores or updates a key-value pair.
 func (s *Store) SetKV(ctx context.Context, key, value string) error {
+	return setKV(ctx, s.db, key, value)
+}
+func setKV(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, key, value string) error {
 	now := time.Now().UTC()
 	const q = `
 INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
 `
-	if _, err := s.db.ExecContext(ctx, q, key, value, formatTime(now)); err != nil {
+	if _, err := db.ExecContext(ctx, q, key, value, formatTime(now)); err != nil {
 		return fmt.Errorf("set kv %q: %w", key, err)
 	}
 	return nil
@@ -850,4 +890,10 @@ func parseNullTime(ns sql.NullString) (*time.Time, error) {
 		return nil, err
 	}
 	return &t, nil
+}
+
+// DeleteKV removes the key if it exists.
+func (s *Store) DeleteKV(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM kv WHERE key = ?", key)
+	return err
 }

@@ -19,6 +19,7 @@ type CommentContext struct {
 	Author    string
 	CreatedAt string
 	Body      string
+	Role      string
 }
 
 // ReviewCommentContext represents an inline or summary PR review comment.
@@ -38,6 +39,7 @@ type InitialPromptInput struct {
 	IssueTitle       string
 	IssueURL         string
 	IssueBody        string
+	Comments         []CommentContext
 	SolutionComments []CommentContext
 	AllComments      []CommentContext
 	Branch           string
@@ -130,14 +132,9 @@ func BuildInitialPrompt(in InitialPromptInput) string {
 		b.WriteByte('\n')
 	}
 
-	if len(in.SolutionComments) > 0 {
-		b.WriteString("\n## Approved Plan\n\n")
-		writeComments(&b, in.SolutionComments)
-	}
-
-	if len(in.AllComments) > 0 {
+	if comments := resolveInitialComments(in); len(comments) > 0 {
 		b.WriteString("\n## Comments\n\n")
-		writeComments(&b, in.AllComments)
+		writeComments(&b, comments)
 	}
 
 	writeDocsSection(&b, "## Reference Docs", in.DocsManifestPath, in.DocFiles)
@@ -214,12 +211,21 @@ func RenderInitialPromptSource(spec TemplateSpec, in InitialPromptInput) (string
 }
 
 func buildInitialTemplateData(in InitialPromptInput, defaultPrompt string) InitialTemplateData {
+	resolved := resolveInitialComments(in)
+
+	var approved []CommentContext
+	for _, c := range resolved {
+		if isSpecialCommentRole(c.Role) {
+			approved = append(approved, c)
+		}
+	}
+
 	var planBuf strings.Builder
-	writeComments(&planBuf, in.SolutionComments)
+	writeComments(&planBuf, approved)
 	approvedPlan := strings.TrimSpace(planBuf.String())
 
 	var commBuf strings.Builder
-	writeComments(&commBuf, in.AllComments)
+	writeComments(&commBuf, resolved)
 	comments := strings.TrimSpace(commBuf.String())
 
 	var goalParts []string
@@ -228,9 +234,6 @@ func buildInitialTemplateData(in InitialPromptInput, defaultPrompt string) Initi
 	}
 	if body := strings.TrimSpace(in.IssueBody); body != "" {
 		goalParts = append(goalParts, body)
-	}
-	if approvedPlan != "" {
-		goalParts = append(goalParts, approvedPlan)
 	}
 	if comments != "" {
 		goalParts = append(goalParts, comments)
@@ -321,29 +324,30 @@ func RenderReworkPromptSource(spec TemplateSpec, branch, baseBranch, worktreePat
 	return executePromptTemplate("rework", tmplSrc, data)
 }
 
-// BuildSupplementPrompt wraps a follow-up or steering update in concise English.
+// BuildSupplementPrompt formats a follow-up or steering update verbatim with optional new reference docs.
 func BuildSupplementPrompt(kind string, contents []string, newDocFiles []string) string {
+	cleaned := cleanSupplementContents(contents)
+
 	var b strings.Builder
-
-	if strings.EqualFold(strings.TrimSpace(kind), "steer") {
-		b.WriteString("## Steering Update\n\n")
-	} else {
-		b.WriteString("## Follow-up\n\n")
-	}
-
-	for _, c := range contents {
-		if trimmed := strings.TrimSpace(c); trimmed != "" {
-			b.WriteString(trimmed)
-			b.WriteString("\n\n")
-		}
+	if len(cleaned) > 0 {
+		b.WriteString(strings.Join(cleaned, "\n\n"))
+		b.WriteByte('\n')
 	}
 
 	writeDocsSection(&b, "## New Reference Docs", "", newDocFiles)
 
-	b.WriteString("## Instructions\n\n")
-	b.WriteString("- Incorporate this update, verify your changes, and update the branch/PR.\n")
-
-	return strings.TrimSpace(b.String()) + "\n"
+	if b.Len() == 0 {
+		return ""
+	}
+	out := b.String()
+	if len(cleaned) == 0 {
+		out = strings.TrimLeft(out, "\r\n")
+	}
+	out = strings.TrimRight(out, "\r\n")
+	if out == "" {
+		return ""
+	}
+	return out + "\n"
 }
 
 // RenderSupplementPrompt renders a custom supplement template or falls back to BuildSupplementPrompt.
@@ -361,12 +365,7 @@ func RenderSupplementPromptSource(spec TemplateSpec, kind string, contents []str
 		return defaultPrompt, nil
 	}
 
-	var cleaned []string
-	for _, c := range contents {
-		if t := strings.TrimSpace(c); t != "" {
-			cleaned = append(cleaned, t)
-		}
-	}
+	cleaned := cleanSupplementContents(contents)
 	docFiles := cleanDocFiles(newDocFiles)
 	data := SupplementTemplateData{
 		Kind:          kind,
@@ -662,9 +661,12 @@ func ValidateTemplateForKind(kind, src string, literal bool) error {
 	docs := []string{"reference.md"}
 	switch kind {
 	case "", "initial":
-		comments := []CommentContext{{ID: 1, Author: "reviewer", CreatedAt: "2026-01-01", Body: "Example feedback"}}
+		comments := []CommentContext{
+			{ID: 1, Author: "reviewer", CreatedAt: "2026-01-01", Body: "Approved implementation plan", Role: "approved"},
+			{ID: 2, Author: "author", CreatedAt: "2026-01-02", Body: "Additional discussion context"},
+		}
 		in := InitialPromptInput{Repo: "owner/repo", IssueNumber: 1, IssueTitle: "Example issue", IssueURL: "https://forge.example/owner/repo/issues/1",
-			IssueBody: "Issue details", Note: "Dispatch guidance", SolutionComments: comments, AllComments: comments, Branch: "work", BaseBranch: "trunk",
+			IssueBody: "Issue details", Note: "Dispatch guidance", Comments: comments, Branch: "work", BaseBranch: "trunk",
 			WorktreePath: "/workspace/work", DocsManifestPath: "manifest.md", DocFiles: docs}
 		_, err = executePromptTemplate("initial", body, buildInitialTemplateData(in, BuildInitialPrompt(in)))
 	case "rework":
@@ -713,10 +715,65 @@ func formatReviewFeedback(reviews []ReviewCommentContext) string {
 	return strings.TrimSpace(b.String())
 }
 
+func cleanSupplementContents(contents []string) []string {
+	var cleaned []string
+	for _, c := range contents {
+		if strings.TrimSpace(c) == "" {
+			continue
+		}
+		cleaned = append(cleaned, strings.TrimRight(c, "\r\n"))
+	}
+	return cleaned
+}
+
+func isSpecialCommentRole(role string) bool {
+	role = strings.TrimSpace(role)
+	return role == "approved" || role == "selected"
+}
+
+func resolveInitialComments(in InitialPromptInput) []CommentContext {
+	var raw []CommentContext
+	if len(in.Comments) > 0 {
+		raw = in.Comments
+	} else {
+		for _, c := range in.SolutionComments {
+			if strings.TrimSpace(c.Role) == "" {
+				c.Role = "approved"
+			}
+			raw = append(raw, c)
+		}
+		for _, c := range in.AllComments {
+			c.Role = ""
+			raw = append(raw, c)
+		}
+	}
+	out := make([]CommentContext, 0, len(raw))
+	idxByID := make(map[int64]int, len(raw))
+	for _, c := range raw {
+		if c.ID != 0 {
+			if idx, ok := idxByID[c.ID]; ok {
+				if !isSpecialCommentRole(out[idx].Role) && isSpecialCommentRole(c.Role) {
+					out[idx].Role = strings.TrimSpace(c.Role)
+				}
+				continue
+			}
+			idxByID[c.ID] = len(out)
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func writeComments(b *strings.Builder, comments []CommentContext) {
 	for _, c := range comments {
-		if c.Author != "" {
+		role := strings.TrimSpace(c.Role)
+		switch {
+		case c.Author != "" && role != "":
+			fmt.Fprintf(b, "### @%s (%s)\n", c.Author, role)
+		case c.Author != "":
 			fmt.Fprintf(b, "### @%s\n", c.Author)
+		case role != "":
+			fmt.Fprintf(b, "### (%s)\n", role)
 		}
 		if body := strings.TrimSpace(c.Body); body != "" {
 			b.WriteString(body)

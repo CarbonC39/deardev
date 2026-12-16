@@ -9,14 +9,14 @@ import (
 	"strings"
 	"unicode"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/docs"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/power"
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
-	"forge.lomia.uk/CarbonC/deardev/internal/settings"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/docs"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/settings"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 type runtimeState struct {
@@ -41,36 +41,51 @@ func (o *Orchestrator) pinRuntime(ctx context.Context) context.Context {
 	return context.WithValue(ctx, runtimeContextKey{}, o.state.Load())
 }
 
-func (o *Orchestrator) makeRuntimeState(effective settings.Effective) *runtimeState {
+func (o *Orchestrator) makeRuntimeState(effective settings.Effective) (*runtimeState, error) {
 	cfg := effective.Config
 	registry := o.injectedRunners
 	if registry == nil {
-		registry = buildDefaultRegistry(cfg)
+		var err error
+		registry, err = buildDefaultRegistry(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fetcher := o.injectedDocs
 	if fetcher == nil {
-		fetcher = docs.NewFetcher(cfg.Docs.RcloneBin, cfg.Docs.GDriveRemote, cfg.Docs.ExportFormat)
+		fetcher = docs.NewFetcherWithOptions(cfg.Docs.FetcherOptions())
 	}
-	return &runtimeState{Effective: effective, runners: registry, docs: fetcher}
+	return &runtimeState{Effective: effective, runners: registry, docs: fetcher}, nil
 }
 
-func (o *Orchestrator) publishConfig(effective settings.Effective) {
+func (o *Orchestrator) publishConfig(effective settings.Effective) error {
+	state, err := o.makeRuntimeState(effective)
+	if err != nil {
+		return err
+	}
 	previous := o.state.Load().Config
 	o.sem.SetLimit(effective.Config.MaxConcurrentTasks)
 	if !reflect.DeepEqual(previous.Power, effective.Config.Power) {
 		o.power.UpdateOptions(power.OptionsFromConfig(effective.Config.Power))
 	}
-	o.state.Store(o.makeRuntimeState(effective))
+	o.configMu.Lock()
+	o.state.Store(state)
+	o.configMu.Unlock()
 	select {
 	case o.cfgChangedCh <- struct{}{}:
 	default:
 	}
+	return nil
 }
 
 // ReloadConfig re-reads the baseline (when a path is configured) and SQLite overrides.
 func (o *Orchestrator) ReloadConfig(ctx context.Context) error {
-	o.configMu.Lock()
-	defer o.configMu.Unlock()
+	select {
+	case o.configUpdates <- struct{}{}:
+		defer func() { <-o.configUpdates }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	base := o.baseConfig
 	if o.configPath != "" {
 		var err error
@@ -90,8 +105,10 @@ func (o *Orchestrator) ReloadConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := o.publishConfig(effective); err != nil {
+		return err
+	}
 	o.baseConfig = base
-	o.publishConfig(effective)
 	return nil
 }
 
@@ -122,13 +139,20 @@ func (o *Orchestrator) RepoList(_ context.Context) (*ipc.RepoListResponse, error
 }
 
 func updateConfig[T any](ctx context.Context, o *Orchestrator, req T, change func(context.Context, *config.Config, *store.Store, T) (settings.Effective, error), message string) (*ipc.ActionResponse, error) {
-	o.configMu.Lock()
-	defer o.configMu.Unlock()
+	select {
+	case o.configUpdates <- struct{}{}:
+		defer func() { <-o.configUpdates }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer o.tracker.endRepoRemoval()
 	effective, err := change(ctx, o.baseConfig, o.store, req)
 	if err != nil {
 		return nil, err
 	}
-	o.publishConfig(effective)
+	if err := o.publishConfig(effective); err != nil {
+		return nil, err
+	}
 	return &ipc.ActionResponse{OK: true, Message: message}, nil
 }
 
@@ -151,6 +175,9 @@ func (o *Orchestrator) RepoSet(ctx context.Context, req ipc.RepoSetRequest) (*ip
 func (o *Orchestrator) RepoRemove(ctx context.Context, req ipc.RepoTargetRequest) (*ipc.ActionResponse, error) {
 	return updateConfig(ctx, o, req, func(ctx context.Context, base *config.Config, st *store.Store, req ipc.RepoTargetRequest) (settings.Effective, error) {
 		if repo, ok := o.state.Load().Config.ResolveRepo(req.Target); ok {
+			if !o.tracker.beginRepoRemoval(repo.Name) {
+				return settings.Effective{}, fmt.Errorf("%w: repository %s has active or queued tasks", ipc.ErrBadRequest, repo.Name)
+			}
 			busy, err := o.repoHasActiveTasks(ctx, repo.Name)
 			if err != nil {
 				return settings.Effective{}, err

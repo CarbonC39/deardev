@@ -114,3 +114,33 @@ func (r *OpencodeRunner) exec(ctx context.Context, args []string, req RunRequest
 	}
 	return startProcess(ctx, r.opts.Bin, args, req, req.Prompt, true, parser, finalizer)
 }
+
+func init() {
+	RegisterDriver(DriverSpec{
+		Name:       "opencode",
+		DefaultBin: DefaultOpencodeOptions().Bin,
+		OverrideFields: []OverrideField{
+			{"model", "string", "Opencode model"},
+			{"agent", "string", "Opencode agent"},
+		},
+		DefaultOptions: func() map[string]any {
+			d := DefaultOpencodeOptions()
+			return map[string]any{
+				"model":      "",
+				"agent":      "",
+				"auto":       d.Auto,
+				"standalone": d.Standalone,
+			}
+		},
+		Build: func(opts map[string]any) (Runner, error) {
+			return NewOpencodeRunner(OpencodeOptions{
+				Bin:        opts["bin"].(string),
+				ExtraArgs:  opts["extra_args"].([]string),
+				Model:      opts["model"].(string),
+				Agent:      opts["agent"].(string),
+				Auto:       opts["auto"].(bool),
+				Standalone: opts["standalone"].(bool),
+			}), nil
+		},
+	})
+}

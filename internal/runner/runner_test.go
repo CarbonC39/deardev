@@ -2,9 +2,9 @@ package runner
 
 import (
 	"context"
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 	"encoding/json"
 	"fmt"
-	"forge.lomia.uk/CarbonC/deardev/internal/childenv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -589,10 +589,8 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		IssueTitle:  "Add runner package",
 		IssueURL:    "https://github.com/CarbonC/deardev/issues/12",
 		IssueBody:   "Please implement internal/runner cleanly.",
-		SolutionComments: []CommentContext{
-			{ID: 101, Author: "alice", CreatedAt: "2026-12-01T00:00:00Z", Body: "Use Process Group SIGINT->SIGTERM->SIGKILL."},
-		},
-		AllComments: []CommentContext{
+		Comments: []CommentContext{
+			{ID: 101, Author: "alice", CreatedAt: "2026-12-01T00:00:00Z", Body: "Use Process Group SIGINT->SIGTERM->SIGKILL.", Role: "approved"},
 			{ID: 100, Author: "bob", CreatedAt: "2026-11-30T23:00:00Z", Body: "Any constraints?"},
 		},
 		Branch:           "deardev/issue-12",
@@ -606,8 +604,9 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		"CarbonC/deardev",
 		"#12 Add runner package",
 		"## Issue",
-		"## Approved Plan",
 		"## Comments",
+		"### @alice (approved)",
+		"### @bob",
 		"## Reference Docs",
 		".deardev-docs/CONTEXT_MANIFEST.md",
 		".deardev-docs/spec.md",
@@ -620,6 +619,9 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		if !strings.Contains(full, want) {
 			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, full)
 		}
+	}
+	if strings.Contains(full, "## Approved Plan") {
+		t.Errorf("BuildInitialPrompt should not split ## Approved Plan:\n%s", full)
 	}
 	if strings.Contains(full, "deardev shutdown") {
 		t.Errorf("BuildInitialPrompt should not nudge agent to run shutdown:\n%s", full)
@@ -666,17 +668,152 @@ func TestPromptBuildersEnglish(t *testing.T) {
 		}
 	}
 
-	sup := BuildSupplementPrompt("steer", []string{"Focus on unit tests first.", "Avoid extra deps."}, []string{".deardev-docs/extra.txt"})
-	for _, want := range []string{
-		"## Steering Update",
-		"Focus on unit tests first.",
-		"Avoid extra deps.",
-		"## New Reference Docs",
-		".deardev-docs/extra.txt",
-	} {
-		if !strings.Contains(sup, want) {
-			t.Errorf("BuildSupplementPrompt missing %q in:\n%s", want, sup)
+	supWithDocs := BuildSupplementPrompt("steer", []string{"  Focus on unit tests first. ", "", "Avoid extra deps."}, []string{".deardev-docs/extra.txt"})
+	wantWithDocs := "  Focus on unit tests first. \n\nAvoid extra deps.\n\n## New Reference Docs\n\n- `.deardev-docs/extra.txt`\n\nDo not commit `.deardev-docs`.\n"
+	if supWithDocs != wantWithDocs {
+		t.Errorf("BuildSupplementPrompt(steer, withDocs) =\n%q\nwant:\n%q", supWithDocs, wantWithDocs)
+	}
+	for _, kind := range []string{"append", "steer"} {
+		supPlain := BuildSupplementPrompt(kind, []string{"  Keep changes minimal. ", "  ", "Add regression test.\n"}, nil)
+		wantPlain := "  Keep changes minimal. \n\nAdd regression test.\n"
+		if supPlain != wantPlain {
+			t.Errorf("BuildSupplementPrompt(%s, noDocs) = %q, want %q", kind, supPlain, wantPlain)
 		}
+		for _, unwanted := range []string{"## Steering Update", "## Follow-up", "## Instructions", "## New Reference Docs"} {
+			if strings.Contains(supPlain, unwanted) {
+				t.Errorf("BuildSupplementPrompt(%s) should omit %q in:\n%s", kind, unwanted, supPlain)
+			}
+		}
+	}
+}
+
+func TestBuildSupplementPromptVerbatim(t *testing.T) {
+	codeBlock := "    func helper() int {\n        return 42\n    }\r\n\n"
+	bulletList := "  - nested bullet\n    - deeper bullet\n"
+
+	got := BuildSupplementPrompt("steer", []string{"", "   \t\r\n  ", codeBlock, " \n ", bulletList}, nil)
+	want := "    func helper() int {\n        return 42\n    }\n\n  - nested bullet\n    - deeper bullet\n"
+	if got != want {
+		t.Fatalf("BuildSupplementPrompt verbatim =\n%q\nwant:\n%q", got, want)
+	}
+
+	if empty := BuildSupplementPrompt("append", []string{"", "   ", "\t\r\n"}, []string{"  "}); empty != "" {
+		t.Fatalf("BuildSupplementPrompt(all whitespace) = %q, want empty", empty)
+	}
+
+	docsOnly := BuildSupplementPrompt("append", []string{"  \t\n"}, []string{".deardev-docs/spec.md"})
+	wantDocsOnly := "## New Reference Docs\n\n- `.deardev-docs/spec.md`\n\nDo not commit `.deardev-docs`.\n"
+	if docsOnly != wantDocsOnly {
+		t.Fatalf("BuildSupplementPrompt(docsOnly) =\n%q\nwant:\n%q", docsOnly, wantDocsOnly)
+	}
+
+	fallback, err := RenderSupplementPromptSource(TemplateSpec{Body: "", Literal: true}, "steer", []string{codeBlock}, nil)
+	if err != nil {
+		t.Fatalf("RenderSupplementPromptSource(empty template): %v", err)
+	}
+	wantFallback := "    func helper() int {\n        return 42\n    }\n"
+	if fallback != wantFallback {
+		t.Fatalf("RenderSupplementPromptSource(empty template) =\n%q\nwant:\n%q", fallback, wantFallback)
+	}
+
+	custom, err := RenderSupplementPromptSource(TemplateSpec{Body: "Update ({{.Kind}}):\n{{.Content}}\nItem0:\n{{index .Contents 0}}", Literal: true}, "steer", []string{codeBlock, bulletList}, nil)
+	if err != nil {
+		t.Fatalf("RenderSupplementPromptSource(custom): %v", err)
+	}
+	wantCustom := "Update (steer):\n    func helper() int {\n        return 42\n    }\n\n  - nested bullet\n    - deeper bullet\nItem0:\n    func helper() int {\n        return 42\n    }\n"
+	if custom != wantCustom {
+		t.Fatalf("RenderSupplementPromptSource(custom) =\n%q\nwant:\n%q", custom, wantCustom)
+	}
+}
+
+func TestUnifiedCommentsTemplatesAndFallback(t *testing.T) {
+	in := InitialPromptInput{
+		IssueTitle: "Unify comments",
+		IssueBody:  "Handle all comment roles cleanly.",
+		Comments: []CommentContext{
+			{ID: 1, Author: "alice", Body: "Approved plan body", Role: "approved"},
+			{ID: 2, Author: "bob", Body: "Regular discussion body"},
+			{ID: 3, Author: "carol", Body: "Selected comment body", Role: "selected"},
+			{ID: 4, Author: "", Body: "Anon selected body", Role: "selected"},
+		},
+	}
+
+	out := BuildInitialPrompt(in)
+	for _, want := range []string{
+		"## Comments",
+		"### @alice (approved)\nApproved plan body",
+		"### @bob\nRegular discussion body",
+		"### @carol (selected)\nSelected comment body",
+		"### (selected)\nAnon selected body",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "## Approved Plan") {
+		t.Errorf("unexpected ## Approved Plan in:\n%s", out)
+	}
+
+	renderedPlan, err := RenderInitialPromptSource(TemplateSpec{Body: "PLAN:\n{{.ApprovedPlan}}", Literal: true}, in)
+	if err != nil {
+		t.Fatalf("render ApprovedPlan: %v", err)
+	}
+	for _, want := range []string{"### @alice (approved)", "Approved plan body", "### @carol (selected)", "Selected comment body", "### (selected)", "Anon selected body"} {
+		if !strings.Contains(renderedPlan, want) {
+			t.Errorf("ApprovedPlan missing %q in:\n%s", want, renderedPlan)
+		}
+	}
+	if strings.Contains(renderedPlan, "Regular discussion body") {
+		t.Errorf("ApprovedPlan should exclude regular comments:\n%s", renderedPlan)
+	}
+
+	renderedGoal, err := RenderInitialPromptSource(TemplateSpec{Body: "{{.Goal}}", Literal: true}, in)
+	if err != nil {
+		t.Fatalf("render Goal: %v", err)
+	}
+	for _, body := range []string{"Approved plan body", "Regular discussion body", "Selected comment body", "Anon selected body"} {
+		if count := strings.Count(renderedGoal, body); count != 1 {
+			t.Errorf("Goal should contain %q once, got %d in:\n%s", body, count, renderedGoal)
+		}
+	}
+
+	// Backwards-compatible fallback when Comments is empty: deduplicates by non-zero ID
+	// and preserves approved role without duplicating in Goal or BuildInitialPrompt.
+	legacy := InitialPromptInput{
+		IssueTitle: "Legacy fallback",
+		IssueBody:  "Body",
+		SolutionComments: []CommentContext{
+			{ID: 10, Author: "alice", Body: "Pinned solution"},
+		},
+		AllComments: []CommentContext{
+			{ID: 10, Author: "alice", Body: "Pinned solution"},
+			{ID: 11, Author: "bob", Body: "Extra note"},
+			{ID: 0, Author: "anon", Body: "Zero ID one"},
+			{ID: 0, Author: "anon", Body: "Zero ID two"},
+		},
+	}
+	legacyPrompt := BuildInitialPrompt(legacy)
+	if strings.Count(legacyPrompt, "Pinned solution") != 1 {
+		t.Fatalf("expected Pinned solution once in legacy prompt:\n%s", legacyPrompt)
+	}
+	if !strings.Contains(legacyPrompt, "### @alice (approved)") || !strings.Contains(legacyPrompt, "### @bob\nExtra note") {
+		t.Fatalf("unexpected legacy prompt comments:\n%s", legacyPrompt)
+	}
+	if !strings.Contains(legacyPrompt, "Zero ID one") || !strings.Contains(legacyPrompt, "Zero ID two") {
+		t.Fatalf("zero-ID comments should not be deduplicated:\n%s", legacyPrompt)
+	}
+	legacyGoal, err := RenderInitialPromptSource(TemplateSpec{Body: "{{.Goal}}", Literal: true}, legacy)
+	if err != nil {
+		t.Fatalf("render legacy Goal: %v", err)
+	}
+	if strings.Count(legacyGoal, "Pinned solution") != 1 {
+		t.Fatalf("expected Pinned solution once in legacy Goal:\n%s", legacyGoal)
+	}
+
+	// Custom supplement template still receives Kind.
+	supTmpl, err := RenderSupplementPromptSource(TemplateSpec{Body: "{{.Kind}}: {{.Content}}", Literal: true}, "steer", []string{"Focus"}, nil)
+	if err != nil || supTmpl != "steer: Focus\n" {
+		t.Fatalf("RenderSupplementPromptSource = %q, %v", supTmpl, err)
 	}
 }
 

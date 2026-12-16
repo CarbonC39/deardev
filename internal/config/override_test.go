@@ -11,16 +11,16 @@ import (
 func TestCloneConfig(t *testing.T) {
 	base := &Config{
 		defined: map[string]bool{"default_agent": true},
-		Forgejo: ForgejoConfig{AllowedAuthors: []string{"a"}, IgnoreSections: []string{"b"}, LabelTemplates: map[string]string{"c": "d"}, RemoveTriggerLabel: boolPtr(true)},
+		Forgejo: ForgejoConfig{AllowedAuthors: []string{"a"}, IgnoreSections: []string{"b"}, LabelTemplates: map[string]string{"c": "d"}, RemoveTriggerLabel: new(true)},
 		Matrix:  MatrixConfig{AllowedUsers: []string{"e"}},
 		Runners: RunnersConfig{
-			Agy:      AgyConfig{ExtraArgs: []string{"f"}},
-			Codex:    CodexConfig{ExtraArgs: []string{"g"}, ApproveForMe: boolPtr(true)},
-			Opencode: OpencodeConfig{ExtraArgs: []string{"h"}, Auto: boolPtr(true), Standalone: boolPtr(true)},
+			"agy":      {"extra_args": []string{"f"}},
+			"codex":    {"extra_args": []string{"g"}, "approve_for_me": true},
+			"opencode": {"extra_args": []string{"h"}, "auto": true, "standalone": true},
 		},
 		Prompts: PromptsConfig{Presets: map[string]string{"i": "j"}},
-		Power:   PowerConfig{Enabled: boolPtr(true), CheckSSH: boolPtr(true), CheckDesktopIdle: boolPtr(true), NotifyDesktop: boolPtr(true), WatchProcesses: []string{"k"}},
-		Repos:   []RepoConfig{{Name: "owner/repo", AutoCreatePR: boolPtr(true)}},
+		Power:   PowerConfig{Enabled: new(true), CheckSSH: new(true), CheckDesktopIdle: new(true), NotifyDesktop: new(true), WatchProcesses: []string{"k"}},
+		Repos:   []RepoConfig{{Name: "owner/repo", AutoCreatePR: new(true)}},
 	}
 	original, _ := json.Marshal(base)
 	clone := base.Clone()
@@ -33,12 +33,12 @@ func TestCloneConfig(t *testing.T) {
 	delete(clone.Forgejo.LabelTemplates, "c")
 	*clone.Forgejo.RemoveTriggerLabel = false
 	clone.Matrix.AllowedUsers[0] = ""
-	clone.Runners.Agy.ExtraArgs[0] = ""
-	clone.Runners.Codex.ExtraArgs[0] = ""
-	*clone.Runners.Codex.ApproveForMe = false
-	clone.Runners.Opencode.ExtraArgs[0] = ""
-	*clone.Runners.Opencode.Auto = false
-	*clone.Runners.Opencode.Standalone = false
+	clone.Runners["agy"]["extra_args"].([]string)[0] = ""
+	clone.Runners["codex"]["extra_args"].([]string)[0] = ""
+	clone.Runners["codex"]["approve_for_me"] = false
+	clone.Runners["opencode"]["extra_args"].([]string)[0] = ""
+	clone.Runners["opencode"]["auto"] = false
+	clone.Runners["opencode"]["standalone"] = false
 	delete(clone.Prompts.Presets, "i")
 	*clone.Power.Enabled = false
 	*clone.Power.CheckSSH = false

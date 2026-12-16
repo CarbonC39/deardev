@@ -6,18 +6,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 type repoCandidate struct {
@@ -88,7 +90,7 @@ func (o *Orchestrator) handleMatrixRepo(ctx context.Context, msg matrix.Incoming
 		if _, err := o.RepoAdd(ctx, fields); err != nil {
 			return err
 		}
-		o.notifyMatrix(ctx, "✅ Added "+candidate.name+" (base: "+candidate.base+")", "")
+		o.notifyMatrix(ctx, "✅ Added "+candidate.name+" (base: "+candidate.base+")"+o.repoAddWarning(ctx, candidate.name), "")
 	}
 	return nil
 }
@@ -131,10 +133,8 @@ func workspaceRealRoot(root string) (string, error) {
 var errOutsideWorkspace = errors.New("repository path must stay inside workspace_root")
 
 func workspaceRepoPath(root, target string) (string, error) {
-	for _, part := range strings.Split(target, string(filepath.Separator)) {
-		if part == ".." {
-			return "", errOutsideWorkspace
-		}
+	if slices.Contains(strings.Split(target, string(filepath.Separator)), "..") {
+		return "", errOutsideWorkspace
 	}
 	path := target
 	if !filepath.IsAbs(path) {
@@ -166,7 +166,7 @@ func repoGit(ctx context.Context, path string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func forgejoOriginName(origin, forgejoURL string) string {
+func forgejoOriginName(ctx context.Context, origin, forgejoURL string, hostAliases []string) string {
 	forgeURL, err := url.Parse(forgejoURL)
 	if err != nil || forgeURL.Hostname() == "" {
 		return ""
@@ -181,15 +181,44 @@ func forgejoOriginName(origin, forgejoURL string) string {
 		}
 		remote, err = url.Parse("ssh://" + host + "/" + path)
 	}
-	if err != nil || !strings.EqualFold(remote.Hostname(), forgeURL.Hostname()) {
+	if err != nil {
 		return ""
+	}
+	host, port := remote.Hostname(), remote.Port()
+	if host == "" || strings.HasPrefix(host, "-") {
+		return ""
+	}
+	matches := func(host, port string, ssh bool) bool {
+		if strings.EqualFold(host, forgeURL.Hostname()) && (ssh || port == forgeURL.Port()) {
+			return true
+		}
+		for _, alias := range hostAliases {
+			target, err := url.Parse("ssh://" + strings.TrimSpace(alias))
+			if err == nil && strings.EqualFold(host, target.Hostname()) && (target.Port() == "" || port == target.Port()) {
+				return true
+			}
+		}
+		return false
 	}
 	switch remote.Scheme {
 	case "http", "https":
-		if remote.Port() != forgeURL.Port() {
+		if !matches(host, port, false) {
 			return ""
 		}
 	case "ssh":
+		if !matches(host, port, true) {
+			hostname, resolvedPort, err := resolveSSHHost(ctx, host)
+			if err != nil {
+				log.Printf("resolve SSH host %q: %v", host, err)
+				return ""
+			}
+			if port != "" {
+				resolvedPort = port
+			}
+			if !matches(hostname, resolvedPort, true) {
+				return ""
+			}
+		}
 	default:
 		return ""
 	}
@@ -209,12 +238,58 @@ func forgejoOriginName(origin, forgejoURL string) string {
 	return name
 }
 
+var resolveSSHHost = func(ctx context.Context, host string) (hostname, port string, err error) {
+	if host == "" || strings.HasPrefix(host, "-") {
+		return "", "", fmt.Errorf("invalid SSH host %q", host)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "ssh", "-G", "--", host).Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return "", "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", "", err
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "hostname":
+			hostname = fields[1]
+		case "port":
+			port = fields[1]
+		}
+	}
+	if hostname == "" || port == "" {
+		return "", "", errors.New("ssh -G did not report a hostname and port")
+	}
+	return hostname, port, nil
+}
+
+func (o *Orchestrator) repoAddWarning(ctx context.Context, name string) string {
+	if o.forgejo != nil {
+		if owner, repo, ok := splitOwnerRepo(name); ok {
+			if err := o.forgejo.CheckPRCapability(ctx, owner, repo); err != nil {
+				return fmt.Sprintf("\n⚠️ Warning: %s: %v", name, err)
+			}
+		}
+	}
+	return ""
+}
+
 func pathInsideRoot(root, p string) bool {
 	rel, err := filepath.Rel(root, p)
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func inspectRepo(ctx context.Context, root, path, forgejoURL string) (string, error) {
+func inspectRepo(ctx context.Context, root, path, forgejoURL string, hostAliases []string) (string, error) {
 	top, err := repoGit(ctx, path, "rev-parse", "--show-toplevel")
 	if err == nil {
 		top, err = filepath.EvalSymlinks(top)
@@ -248,7 +323,7 @@ func inspectRepo(ctx context.Context, root, path, forgejoURL string) (string, er
 		return "", errOutsideWorkspace
 	}
 	origin, _ := repoGit(ctx, path, "remote", "get-url", "origin")
-	return forgejoOriginName(origin, forgejoURL), nil
+	return forgejoOriginName(ctx, origin, forgejoURL, hostAliases), nil
 }
 
 func (o *Orchestrator) defaultRepoBase(ctx context.Context, path, name string, override *string) (string, error) {
@@ -292,7 +367,7 @@ func (o *Orchestrator) findRepoCandidate(ctx context.Context, root string, cfg *
 				if pathErr != nil {
 					continue
 				}
-				origin, inspectErr := inspectRepo(ctx, root, candidate, cfg.Forgejo.URL)
+				origin, inspectErr := inspectRepo(ctx, root, candidate, cfg.Forgejo.URL, cfg.Forgejo.HostAliases)
 				if inspectErr == nil && strings.EqualFold(origin, target) {
 					if path != "" && path != candidate {
 						return repoCandidate{}, fmt.Errorf("multiple local directories match %q", target)
@@ -305,7 +380,7 @@ func (o *Orchestrator) findRepoCandidate(ctx context.Context, root string, cfg *
 	if err != nil {
 		return repoCandidate{}, err
 	}
-	origin, err := inspectRepo(ctx, root, path, cfg.Forgejo.URL)
+	origin, err := inspectRepo(ctx, root, path, cfg.Forgejo.URL, cfg.Forgejo.HostAliases)
 	if err != nil {
 		return repoCandidate{}, err
 	}
@@ -347,7 +422,7 @@ func (o *Orchestrator) sendRepoScan(ctx context.Context, root string, cfg *confi
 		if err != nil {
 			continue
 		}
-		name, err := inspectRepo(ctx, root, path, cfg.Forgejo.URL)
+		name, err := inspectRepo(ctx, root, path, cfg.Forgejo.URL, cfg.Forgejo.HostAliases)
 		if err != nil || name == "" || managedRepo(cfg, path, name) != "" {
 			continue
 		}
@@ -425,7 +500,7 @@ func (o *Orchestrator) addRepoScanEntries(ctx context.Context, root string, cfg 
 			lines = append(lines, fmt.Sprintf("%d: repository path changed", index))
 			continue
 		}
-		if name, err := inspectRepo(ctx, root, entry.path, cfg.Forgejo.URL); err != nil || !strings.EqualFold(name, entry.name) {
+		if name, err := inspectRepo(ctx, root, entry.path, cfg.Forgejo.URL, cfg.Forgejo.HostAliases); err != nil || !strings.EqualFold(name, entry.name) {
 			lines = append(lines, fmt.Sprintf("%d: repository origin changed", index))
 			continue
 		}
@@ -441,7 +516,7 @@ func (o *Orchestrator) addRepoScanEntries(ctx context.Context, root string, cfg 
 		if _, err := o.RepoAdd(ctx, req); err != nil {
 			lines = append(lines, fmt.Sprintf("%d: %v", index, err))
 		} else {
-			lines = append(lines, fmt.Sprintf("%d: added %s", index, entry.name))
+			lines = append(lines, fmt.Sprintf("%d: added %s", index, entry.name)+o.repoAddWarning(ctx, entry.name))
 		}
 	}
 	o.notifyMatrix(ctx, strings.Join(lines, "\n"), "")
@@ -449,28 +524,16 @@ func (o *Orchestrator) addRepoScanEntries(ctx context.Context, root string, cfg 
 }
 
 // reserveRepoTask links a pending dispatch to its repo before a queued row exists.
-func (o *Orchestrator) reserveRepoTask(ctx context.Context, taskID, repo string) bool {
+func (o *Orchestrator) reserveRepoTask(taskID, repo string) bool {
 	o.configMu.Lock()
 	defer o.configMu.Unlock()
-	if _, ok := o.state.Load().Config.ResolveRepo(repo); !ok || !o.reserveInFlight(ctx, taskID) {
-		return false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.pendingRepos == nil {
-		o.pendingRepos = make(map[string]string)
-	}
-	o.pendingRepos[taskID] = repo
-	return true
+	_, ok := o.state.Load().Config.ResolveRepo(repo)
+	return ok && o.tracker.ReserveRun(taskID, repo)
 }
 
 func (o *Orchestrator) repoHasActiveTasks(ctx context.Context, name string) (bool, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, repo := range o.pendingRepos {
-		if strings.EqualFold(repo, name) {
-			return true, nil
-		}
+	if o.tracker.HasRepoTasks(name) {
+		return true, nil
 	}
 	tasks, err := o.store.ListActiveTasks(ctx)
 	if err != nil {

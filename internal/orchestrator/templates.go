@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"strings"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
-	"forge.lomia.uk/CarbonC/deardev/internal/settings"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/settings"
 )
 
 func (o *Orchestrator) TemplateList(ctx context.Context) (*ipc.TemplateListResponse, error) {

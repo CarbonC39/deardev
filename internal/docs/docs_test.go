@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExtractRefs(t *testing.T) {
@@ -131,6 +133,8 @@ func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(outDir, "spec.md"), []byte("content-"+args[6]), 0o644); err != nil {
 					return nil, nil, err
 				}
+			case "lsjson":
+				return []byte(`[{"Path":"notes.txt","Size":12}]`), nil, nil
 			case "copy":
 				// copy --drive-export-formats <fmt> -- <remotePath> <tempSubDir>
 				outDir = args[5]
@@ -201,8 +205,8 @@ func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 	}
 
 	// Verify exact rclone CLI invocations.
-	if len(runner.calls) != 3 {
-		t.Fatalf("calls = %d, want 3", len(runner.calls))
+	if len(runner.calls) != 4 {
+		t.Fatalf("calls = %d, want 4", len(runner.calls))
 	}
 	wantCall0 := []string{"backend", "copyid", "--drive-export-formats", "md,xlsx,pptx,svg", "--", "gdrive:", "1234567890abcdef"}
 	for i, w := range wantCall0 {
@@ -213,8 +217,8 @@ func TestFetcher_FetchAllAndCollisions(t *testing.T) {
 	if !strings.HasSuffix(runner.calls[0].args[7], "/") {
 		t.Errorf("copyid destination must end with '/': %v", runner.calls[0].args)
 	}
-	if runner.calls[2].args[0] != "copy" || runner.calls[2].args[4] != "gdrive:Plans/notes.txt" {
-		t.Errorf("unexpected rclone copy args: %v", runner.calls[2].args)
+	if runner.calls[3].args[0] != "copy" || runner.calls[3].args[4] != "gdrive:Plans/notes.txt" {
+		t.Errorf("unexpected rclone copy args: %v", runner.calls[3].args)
 	}
 }
 
@@ -223,6 +227,9 @@ func TestFetcher_PullSingle(t *testing.T) {
 		f := NewFetcher("rclone", "workdrive", "txt")
 		f.SetRunner(&fakeRunner{
 			fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if args[0] == "lsjson" {
+					return []byte(`[{"Path":"file","Size":-1}]`), nil, nil
+				}
 				var outDir string
 				if args[0] == "backend" {
 					outDir = args[7]
@@ -354,5 +361,142 @@ func TestWriteManifest(t *testing.T) {
 		if !strings.Contains(content, needle) {
 			t.Errorf("manifest missing %q:\n%s", needle, content)
 		}
+	}
+}
+
+func TestDownloadLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		opts      FetcherOptions
+		listing   string
+		kind      RefKind
+		files     []string
+		downloads int
+		exceeded  bool
+	}{
+		{"file", FetcherOptions{MaxFileBytes: 3}, "", RefGoogleDoc, []string{"1234"}, 1, true},
+		{"total", FetcherOptions{MaxTotalBytes: 5}, "", RefGoogleDriveFile, []string{"123", "456"}, 1, true},
+		{"count", FetcherOptions{MaxFiles: 1}, "", RefGoogleDoc, []string{"1", "2"}, 1, true},
+		{"directory file count preflight", FetcherOptions{MaxFiles: 1}, `[{"Path":"one","Size":-1},{"Path":"two","Size":-1}]`, RefRclonePath, nil, 0, true},
+		{"directory preflight", FetcherOptions{MaxFileBytes: 3}, `[{"Path":"large","Size":4}]`, RefRclonePath, nil, 0, true},
+		{"native doc within limit", FetcherOptions{MaxFileBytes: 3}, `[{"Path":"doc","Size":-1}]`, RefRclonePath, []string{"123"}, 1, false},
+		{"native doc exceeds limit", FetcherOptions{MaxFileBytes: 3}, `[{"Path":"doc","Size":-1}]`, RefRclonePath, []string{"1234"}, 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := t.TempDir()
+			fetcher := NewFetcherWithOptions(tt.opts)
+			downloads := 0
+			fetcher.SetRunner(&fakeRunner{fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if args[0] == "lsjson" {
+					return []byte(tt.listing), nil, nil
+				}
+				downloads++
+				for i, content := range tt.files {
+					if err := os.WriteFile(filepath.Join(args[len(args)-1], strconv.Itoa(i)), []byte(content), 0600); err != nil {
+						return nil, nil, err
+					}
+				}
+				return nil, nil, nil
+			}})
+			_, err := fetcher.FetchAll(context.Background(), []DocRef{{Kind: tt.kind, FileID: "doc", RemotePath: "gdrive:folder"}}, dest)
+			if (tt.exceeded && !errors.Is(err, ErrLimitExceeded)) || (!tt.exceeded && err != nil) {
+				t.Fatalf("FetchAll error = %v", err)
+			}
+			if downloads != tt.downloads {
+				t.Fatalf("download commands = %d, want %d", downloads, tt.downloads)
+			}
+			entries, err := os.ReadDir(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.exceeded && len(entries) != 0 {
+				t.Fatalf("rejected fetch published %v", entries)
+			}
+		})
+	}
+}
+
+func TestFetchTimeoutKillsProcessGroup(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "rclone")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30 &\nwait\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewFetcherWithOptions(FetcherOptions{RcloneBin: bin, FetchTimeout: 100 * time.Millisecond})
+	start := time.Now()
+	_, err := fetcher.FetchAll(context.Background(), []DocRef{{Kind: RefGoogleDoc, FileID: "doc"}}, t.TempDir())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("FetchAll = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("child kept command pipes open for %s", elapsed)
+	}
+}
+
+func TestUnknownSizeDownloadIsBounded(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "rclone")
+	script := `#!/bin/sh
+if [ "$1" = lsjson ]; then
+	echo '[{"Path":"file","Size":-1}]'
+	exit
+fi
+for dest do :; done
+while :; do
+	printf '0123456789abcdef' >> "$dest/file"
+	sleep 0.01
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewFetcherWithOptions(FetcherOptions{RcloneBin: bin, MaxFileBytes: 32, FetchTimeout: 5 * time.Second})
+	dest := t.TempDir()
+	_, err := fetcher.FetchAll(context.Background(), []DocRef{{Kind: RefRclonePath, RemotePath: "drive:file"}}, dest)
+	if !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("FetchAll = %v, want staging limit error", err)
+	}
+	files, err := os.ReadDir(dest)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("destination entries = %v, %v", files, err)
+	}
+}
+
+func TestMalformedListingRejectedBeforeDownload(t *testing.T) {
+	for _, listing := range []string{
+		"null", `[{"Path":"file"}]`, `[{"Path":"","Size":1}]`, `[{"Path":"dir","Size":1,"IsDir":true}]`,
+	} {
+		t.Run(listing, func(t *testing.T) {
+			fetcher := NewFetcherWithOptions(FetcherOptions{ExportFormat: "md"})
+			fetcher.SetRunner(&fakeRunner{fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+				if args[0] != "lsjson" {
+					t.Fatalf("unexpected download: %v", args)
+				}
+				if !strings.Contains(strings.Join(args, " "), "--drive-export-formats md") {
+					t.Fatalf("listing lacks export format: %v", args)
+				}
+				return []byte(listing), nil, nil
+			}})
+			if _, err := fetcher.FetchAll(context.Background(), []DocRef{{Kind: RefRclonePath, RemotePath: "drive:file"}}, t.TempDir()); err == nil {
+				t.Fatal("accepted malformed listing")
+			}
+		})
+	}
+}
+
+func TestExhaustedFileBudgetSkipsNextRef(t *testing.T) {
+	fetcher := NewFetcherWithOptions(FetcherOptions{MaxFiles: 1})
+	var calls int
+	fetcher.SetRunner(&fakeRunner{fn: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		calls++
+		if calls != 1 || args[0] != "backend" {
+			t.Fatalf("unexpected rclone command: %v", args)
+		}
+		return nil, nil, os.WriteFile(filepath.Join(args[len(args)-1], "file"), []byte("test"), 0600)
+	}})
+	refs := []DocRef{{Kind: RefGoogleDoc, FileID: "first"}, {Kind: RefRclonePath, RemotePath: "drive:second"}}
+	if _, err := fetcher.FetchAll(context.Background(), refs, t.TempDir()); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("FetchAll = %v, want exhausted file budget", err)
+	}
+	if calls != 1 {
+		t.Fatalf("rclone calls = %d, want 1", calls)
 	}
 }

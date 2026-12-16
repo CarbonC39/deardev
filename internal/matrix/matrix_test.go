@@ -3,7 +3,6 @@ package matrix
 import (
 	"context"
 	"encoding/json"
-	"maunium.net/go/mautrix/event"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,6 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"maunium.net/go/mautrix/event"
 )
 
 func TestWhoAmIAndSend(t *testing.T) {
@@ -436,5 +438,72 @@ func TestReplyFallbackAndEditFiltering(t *testing.T) {
 	content.RelatesTo.Type = event.RelReplace
 	if _, _, ok := commandMessage(&content); ok {
 		t.Fatal("edit was accepted as a command")
+	}
+}
+
+func TestCommandDriverList(t *testing.T) {
+	for _, input := range []string{"!run", "!rework"} {
+		cmd, _ := ParseCommand(input)
+		if !strings.Contains(cmd.Error, runner.FormatDriverList("|")) {
+			t.Errorf("%q error = %q", input, cmd.Error)
+		}
+	}
+	cmd, _ := ParseCommand("!run owner/repo#1 --agent missing")
+	if !strings.Contains(cmd.Error, "expected "+runner.FormatDriverList(", ")) {
+		t.Errorf("unexpected unknown agent error: %q", cmd.Error)
+	}
+}
+
+func TestFormatDetails(t *testing.T) {
+	tests := []struct {
+		name    string
+		summary string
+		body    string
+		want    string
+	}{
+		{
+			name:    "empty body returns empty",
+			summary: "Agent reply",
+			body:    "",
+			want:    "",
+		},
+		{
+			name:    "whitespace body returns empty",
+			summary: "Agent reply",
+			body:    "  \n\t  ",
+			want:    "",
+		},
+		{
+			name:    "empty summary defaults to Details",
+			summary: "",
+			body:    "hello",
+			want:    "<details><summary>Details</summary><pre><code>hello</code></pre></details>",
+		},
+		{
+			name:    "whitespace summary defaults to Details",
+			summary: " \t ",
+			body:    "hello",
+			want:    "<details><summary>Details</summary><pre><code>hello</code></pre></details>",
+		},
+		{
+			name:    "escapes HTML special characters in summary and body",
+			summary: `Summary <script> & "quote"`,
+			body:    `<div class="x">a & b > c</div>`,
+			want:    `<details><summary>Summary &lt;script&gt; &amp; &#34;quote&#34;</summary><pre><code>&lt;div class=&#34;x&#34;&gt;a &amp; b &gt; c&lt;/div&gt;</code></pre></details>`,
+		},
+		{
+			name:    "multiline body preserved",
+			summary: "Agent reply",
+			body:    "line 1\nline 2\n  indented",
+			want:    "<details><summary>Agent reply</summary><pre><code>line 1\nline 2\n  indented</code></pre></details>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatDetails(tc.summary, tc.body); got != tc.want {
+				t.Fatalf("FormatDetails(%q, %q) = %q, want %q", tc.summary, tc.body, got, tc.want)
+			}
+		})
 	}
 }

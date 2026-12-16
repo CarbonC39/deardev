@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 type mockHandler struct {
@@ -213,6 +213,10 @@ func TestServerClientRoundTrip(t *testing.T) {
 		t.Fatalf("StopTask: %v", err)
 	}
 
+	if response, err := cli.GC(ctx, true); err != nil || !response.DryRun {
+		t.Fatalf("GC dry run = %+v, %v", response, err)
+	}
+
 	// CleanupTask
 	if _, err := cli.CleanupTask(ctx, "CarbonC-deardev-1"); err != nil {
 		t.Fatalf("CleanupTask: %v", err)
@@ -305,4 +309,8 @@ func TestStaleAndActiveSocketHandling(t *testing.T) {
 		_ = srv3.Close()
 		t.Fatal("expected error when socketPath is a regular file")
 	}
+}
+
+func (m *mockHandler) GC(ctx context.Context, dryRun bool) (*GCResponse, error) {
+	return &GCResponse{DryRun: dryRun}, nil
 }

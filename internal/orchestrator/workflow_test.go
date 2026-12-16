@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/forgejo"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/matrix"
-	"forge.lomia.uk/CarbonC/deardev/internal/power"
-	"forge.lomia.uk/CarbonC/deardev/internal/runner"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 func workflowOrchestrator(t *testing.T, cfg *config.Config, fj *forgejo.Client, mx *matrix.Client) *Orchestrator {
@@ -273,6 +273,8 @@ func TestMatrixIssueRunDispatchesTitleOnly(t *testing.T) {
 	ctx := context.Background()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/repos/owner/repo":
+			_, _ = w.Write([]byte(testWritableRepo))
 		case "POST /api/v1/repos/owner/repo/issues", "GET /api/v1/repos/owner/repo/issues/42":
 			fmt.Fprint(w, `{"number":42,"title":"Write tests","state":"open"}`)
 		case "GET /api/v1/repos/owner/repo/issues/42/assets", "GET /api/v1/repos/owner/repo/issues/42/comments":
@@ -319,10 +321,10 @@ func TestReviewFixRegressions(t *testing.T) {
 	if err := o.store.UpsertTask(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	if !o.reserveCleaning(ctx, task.ID) {
+	if !o.tracker.ReserveClean(task.ID) {
 		t.Fatal("failed to reserve cleaning")
 	}
-	defer o.releaseCleaning(task.ID)
+	defer o.tracker.release(task.ID)
 	if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: "late note"}); !errors.Is(err, ipc.ErrBadRequest) {
 		t.Fatalf("expected append rejection while cleaning, got %v", err)
 	}
@@ -330,12 +332,12 @@ func TestReviewFixRegressions(t *testing.T) {
 	// AutoShutdown fallback arms WhenIdle on completion, and respects prior cancel.
 	gen := o.power.CancelGen()
 	ex := &activeExecution{autoShutdownGen: &gen}
-	o.finalizeSuccess(ctx, task, 0, ex)
+	o.finalizeSuccess(ctx, task, 0, ex, false)
 	if !o.power.State().WhenIdleArmed {
 		t.Fatal("expected auto-shutdown fallback to arm WhenIdle")
 	}
 	o.power.Handle(ctx, power.Request{Cancel: true, Source: "test"})
-	o.finalizeSuccess(ctx, task, 0, ex)
+	o.finalizeSuccess(ctx, task, 0, ex, false)
 	if o.power.State().WhenIdleArmed {
 		t.Fatal("expected cancelled auto-shutdown fallback to stay disarmed")
 	}

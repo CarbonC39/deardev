@@ -116,9 +116,6 @@ func (c *Client) WhoAmI(ctx context.Context) (string, error) {
 	}
 	c.mu.Lock()
 	c.selfUserID = resp.UserID
-	if cli.UserID == "" {
-		cli.UserID = resp.UserID
-	}
 	c.mu.Unlock()
 	return string(resp.UserID), nil
 }
@@ -194,16 +191,19 @@ func (c *Client) RunSyncLoop(
 	if c.roomID == "" {
 		return errors.New("matrix sync: room ID is empty")
 	}
-	cli, err := c.sdkClient()
-	if err != nil {
-		return err
-	}
-
 	if c.getSelfUserID() == "" {
 		if _, err := c.WhoAmI(ctx); err != nil {
 			return err
 		}
 	}
+
+	// The sync client owns its Store and Syncer and starts with the user ID
+	// required by CreateFilter. The shared send client stays immutable.
+	cli, err := mautrix.NewClient(c.homeserverURL, c.getSelfUserID(), c.accessToken)
+	if err != nil {
+		return fmt.Errorf("init mautrix sync client: %w", err)
+	}
+	cli.DefaultHTTPRetries = 3
 
 	roomFilter := c.roomSyncFilter()
 	var filterID string
@@ -394,6 +394,17 @@ func FormatCode(s string) string {
 // FormatPre wraps escaped text in <pre><code>.
 func FormatPre(s string) string {
 	return "<pre><code>" + html.EscapeString(s) + "</code></pre>"
+}
+
+// FormatDetails renders a collapsible <details> block for org.matrix.custom.html messages.
+func FormatDetails(summary, body string) string {
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	if strings.TrimSpace(summary) == "" {
+		summary = "Details"
+	}
+	return "<details><summary>" + EscapeHTML(summary) + "</summary>" + FormatPre(body) + "</details>"
 }
 
 // FormatLink builds a safe HTML anchor for http/https URLs.

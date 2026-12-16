@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/orchestrator"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/orchestrator"
 )
 
 func workflowCLIConfig(t *testing.T) string {

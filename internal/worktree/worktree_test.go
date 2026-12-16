@@ -373,3 +373,41 @@ func TestSyncMergedBaseProtectsCheckoutAndLocalCommits(t *testing.T) {
 	runGitCmd(t, local, "switch", "--detach")
 	check("skipped (cannot fast-forward)")
 }
+
+func TestCanonicalRepoLockKey(t *testing.T) {
+	temp := t.TempDir()
+	repo := filepath.Join(temp, "repo")
+	runGitCmd(t, temp, "init", repo)
+	configureGitUser(t, repo)
+	runGitCmd(t, repo, "commit", "--allow-empty", "-m", "initial")
+	linked := filepath.Join(temp, "worktree")
+	runGitCmd(t, repo, "worktree", "add", "--detach", linked)
+	alias := filepath.Join(temp, "alias")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Fatal(err)
+	}
+	common := filepath.Join(repo, ".git")
+	want, err := filepath.EvalSymlinks(common)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{repo, alias, linked, common} {
+		if got, err := canonicalRepoLockKey(context.Background(), path); err != nil || got != want {
+			t.Errorf("canonicalRepoLockKey(%q) = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestCanonicalRepoLockKeyRejectsInvalidRepository(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{dir, filepath.Join(dir, "missing")} {
+		if _, err := canonicalRepoLockKey(context.Background(), path); err == nil {
+			t.Errorf("canonicalRepoLockKey(%q) succeeded", path)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := canonicalRepoLockKey(ctx, dir); err != context.Canceled {
+		t.Fatalf("canonicalRepoLockKey with cancelled context = %v", err)
+	}
+}

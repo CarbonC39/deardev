@@ -7,15 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/config"
-	"forge.lomia.uk/CarbonC/deardev/internal/ipc"
-	"forge.lomia.uk/CarbonC/deardev/internal/settings"
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/settings"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 func stateDBPath(cfg *config.Config) string {
@@ -200,7 +199,11 @@ func newConfigCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprintln(cmd.OutOrStdout(), config.ResolveConfigPath(cfgPath))
+				path, err := config.ResolveConfigPathStrict(cfgPath)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), path)
 				fmt.Fprintln(cmd.OutOrStdout(), stateDBPath(cfg))
 				return nil
 			},
@@ -240,14 +243,22 @@ func newRepoCmd() *cobra.Command {
 	add := &cobra.Command{
 		Use: "add <owner/repo>", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			req := ipc.RepoAddRequest{Name: args[0], RepoFields: repoFields(cmd)}
+			fields, err := repoFields(cmd)
+			if err != nil {
+				return err
+			}
+			req := ipc.RepoAddRequest{Name: args[0], RepoFields: fields}
 			return editSettings(cmd, req, (*ipc.Client).RepoAdd, settings.AddRepo)
 		},
 	}
 	set := &cobra.Command{
 		Use: "set <target>", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			req := ipc.RepoSetRequest{Target: args[0], RepoFields: repoFields(cmd)}
+			fields, err := repoFields(cmd)
+			if err != nil {
+				return err
+			}
+			req := ipc.RepoSetRequest{Target: args[0], RepoFields: fields}
 			return editSettings(cmd, req, (*ipc.Client).RepoSet, settings.SetRepo)
 		},
 	}
@@ -281,7 +292,7 @@ func newRepoCmd() *cobra.Command {
 	return cmd
 }
 
-func repoFields(cmd *cobra.Command) ipc.RepoFields {
+func repoFields(cmd *cobra.Command) (ipc.RepoFields, error) {
 	flags := cmd.Flags()
 	text := func(name string) *string {
 		if !flags.Changed(name) {
@@ -298,12 +309,16 @@ func repoFields(cmd *cobra.Command) ipc.RepoFields {
 		return &value
 	}
 	path := text("path")
-	if path != nil && strings.TrimSpace(*path) != "" {
-		*path = config.ResolveConfigPath(*path)
+	if path != nil {
+		expanded, err := config.ExpandAbsPathStrict(*path)
+		if err != nil {
+			return ipc.RepoFields{}, fmt.Errorf("--path: %w", err)
+		}
+		*path = expanded
 	}
 	return ipc.RepoFields{
 		Alias: text("alias"), LocalPath: path, DefaultBase: text("base"),
 		DefaultAgent: text("agent"), BranchPrefix: text("branch-prefix"), PromptTemplate: text("prompt-template"),
 		BootstrapCmd: text("bootstrap-cmd"), AutoShutdown: boolean("auto-shutdown"), AutoCreatePR: boolean("auto-create-pr"),
-	}
+	}, nil
 }

@@ -397,10 +397,7 @@ func (g *Guard) State() StateSnapshot {
 		CountdownSource: g.countdownSource,
 	}
 	if g.countdownActive {
-		rem := g.countdownDeadline.Sub(g.now())
-		if rem < 0 {
-			rem = 0
-		}
+		rem := max(0, g.countdownDeadline.Sub(g.now()))
 		snap.CountdownRemaining = rem
 	}
 	return snap
@@ -507,7 +504,7 @@ func (g *Guard) runCountdown(cdCtx context.Context, timer *time.Timer, gen uint6
 	g.wg.Go(func() { g.notify(cdCtx, plain, htmlMsg) })
 
 	if opts.NotifyDesktop && g.notifyDesktopFn != nil {
-		go g.notifyDesktopFn(cdCtx, "System Poweroff Scheduled", plain)
+		g.wg.Go(func() { g.notifyDesktopFn(cdCtx, "System Poweroff Scheduled", plain) })
 	}
 
 	select {

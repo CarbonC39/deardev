@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"forge.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 // ErrNotFound is returned when a requested task or run does not exist.
@@ -108,6 +108,7 @@ type ActionResponse struct {
 
 // Handler defines the daemon control operations exposed over the IPC socket.
 type Handler interface {
+	GC(ctx context.Context, dryRun bool) (*GCResponse, error)
 	ConfigHandler
 	Status(ctx context.Context) (*StatusResponse, error)
 	TaskDetail(ctx context.Context, taskID string) (*TaskDetailResponse, error)
@@ -301,6 +302,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /tasks/{id}/steer", s.handleSteerTask)
 	mux.HandleFunc("POST /tasks/{id}/stop", s.handleStopTask)
 	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
+	mux.HandleFunc("POST /gc", s.handleGC)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
 	s.configRoutes(mux)
 	s.templateRoutes(mux)
@@ -656,4 +658,37 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		}
 	}
 	return nil
+}
+
+type GCRequest struct {
+	DryRun bool `json:"dry_run"`
+}
+
+type GCResponse struct {
+	DryRun         bool     `json:"dry_run"`
+	Removed        []string `json:"removed"`
+	ReclaimedBytes int64    `json:"reclaimed_bytes"`
+	Message        string   `json:"message"`
+}
+
+func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
+	var req GCRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.GC(r.Context(), req.DryRun)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (c *Client) GC(ctx context.Context, dryRun bool) (*GCResponse, error) {
+	var out GCResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/gc", GCRequest{DryRun: dryRun}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

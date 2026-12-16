@@ -8,7 +8,7 @@
 
 - **Forgejo = 干净的项目档案馆**：写 Issue、贴 Google Docs 链接/附件、用原生 PR Review（Request Changes）提返工、合 PR。不需要写 YAML、不在评论区刷机器指令。
 - **Matrix（未加密私有房间）= 遥控器**：收进度通知、查状态/日志、临时换模型或模板派发、立刻补充内容/叫停、远程预约关机。
-- **本地 Daemon (`deardev daemon`)**：管理独立 git worktree、通过 `rclone` 导出 Google Docs 为 Markdown、调度 `agy` / `codex` / `opencode`、持久化 `session_id`、执行活跃度检查与安全关机。
+- **本地 Daemon (`deardev daemon`)**：管理独立 git worktree、通过 `rclone` 导出 Google Docs 为 Markdown、通过可插拔驱动注册表（`[runners.<driver>]`，内置 `agy` / `codex` / `opencode`）调度 Agent、持久化 `session_id`、执行活跃度检查与安全关机。
 
 ---
 
@@ -20,6 +20,11 @@ mkdir -p ~/.config/deardev
 cp docs/config.example.toml ~/.config/deardev/config.toml
 ```
 
+默认路径遵循 **XDG Base Directory** 规范（仅接受绝对路径的环境变量，非绝对路径自动忽略并回退）：
+- 配置文件：`$XDG_CONFIG_HOME/deardev/config.toml`（默认 `~/.config/deardev/config.toml`），不存在时依次查找 `$XDG_CONFIG_DIRS`（默认 `/etc/xdg`）。
+- 数据目录 (`data_dir`)：`$XDG_DATA_HOME/deardev`（默认 `~/.local/share/deardev`）。
+- Daemon Socket (`socket_path`)：`$XDG_RUNTIME_DIR/deardev.sock`（未设置时回退到 `<TempDir>/deardev-<uid>.sock`）。
+
 编辑 `~/.config/deardev/config.toml` 后，先跑一次自检：
 
 ```bash
@@ -28,10 +33,10 @@ deardev doctor
 
 它会检查：
 - 配置文件语法与字段（拼错未知键会直接报错提醒）
-- `git`、`rclone`、`agy`、`codex`、`opencode` 可执行路径
+- `git`、`rclone` 与驱动注册表 `[runners.<driver>]` 中每个已注册 Runner 的 `bin` 可执行路径
 - `rclone` 的 Google Drive remote 是否已配置
 - 所有配置的自定义 Prompt 模板是否可读取且语法合法
-- Forgejo 与 Matrix Token 鉴权是否连通
+- Forgejo 与 Matrix Token 鉴权是否连通，并对启用 `auto_create_pr` 的仓库执行 PR 权限预检
 - `systemctl` 与 `loginctl` 电源检测是否可用
 
 NixOS 下常驻 `systemd --user` 服务与最小权限 `polkit` 关机规则见 [nixos-setup.md](nixos-setup.md)。
@@ -71,18 +76,27 @@ NixOS 下常驻 `systemd --user` 服务与最小权限 `polkit` 关机规则见 
 - **冷启动不伏击旧 Issue**：某个仓库（或新配的触发标签）**首次轮询**时，所有已经带着该标签的旧 Issue 只会记为基线并跳过（同时在日志和 Matrix 提醒），绝不会一开机就把旧任务全跑了。
 - **边沿触发 + 仅成功后摘除标签**：
   - 只有**新贴上**标签的 Issue 才会自动派发。
-  - 如果任务**失败或被叫停**，标签会原样保留在 Forgejo，且不会死循环重跑（你想重试时，摘掉再贴一次或直接在 Matrix `!run` 即可）。
-  - 只有任务**真正完成并推送/创建 PR 后**，才会自动摘除触发标签（前提是 `remove_trigger_label = true`）。
+  - 如果任务**失败、被叫停或零提交结束**，触发标签会原样保留在 Forgejo。
+  - 自动派发或自动返工失败时，daemon 会按 `1m` → `5m` → `15m` → `30m` 退避重试，并对重复失败去重通知（仅当报错文本或 Issue/Review 状态变化时再发 Matrix 告警）。
+  - 只有任务**真正产生新提交并推送/创建 PR 后**，才会自动摘除触发标签（前提是 `remove_trigger_label = true`）。
 - **关闭标签自动触发**：把 `trigger_label = ""` 显式写入 `config.toml`（且不配 `label_templates`），即可完全只用 Matrix / CLI 手动 `!run`。
 - **用 Forgejo 标签直接选不同模板**：见第 4 节 `[forgejo.label_templates]`。
 
-### 3.4 原生 PR Review 返工
+### 3.4 原生 PR Review 返工、权限预检与产物清理
+- **PR 权限预检**：启用 `auto_create_pr` 时，`run`、`rework`（尚无 PR 时）、`doctor` 以及 `!repo add` 都会预检 Forgejo 仓库的 PR 能力（非 `archived`、`has_pull_requests`、`permissions.push` 与 OAuth Token 写权限 Scope），不满足会在启动 Agent 前直接拦截（`!repo add` 则附带告警提示）。
 - 任务完成后，`deardev` 会检查 worktree：
   - 若 Agent 改完代码忘了 `git commit`，会直接标为失败并保留现场与标签，绝不误报完成。
+  - 若 **0 个新提交**，完成通知会标记 `⚠️ No new commits`（可用 `!append` / `!rework` 续跑），同时保留触发标签且**不触发自动关机**。
   - 若已有新提交，无论 PR 是 Agent 自己建的还是需要 `deardev` 兜底建的，都会确保 `git push` 并关联开启状态的 PR（自动写 `Closes #N`）。
 - 验收不满意时，直接在 Forgejo PR 页面写行内代码评审意见并点击原生 **Request Changes**：
   - `deardev` 会抓取本次新增的评审总评和行内 `file:line` 意见，**自动在原 worktree 续跑原会话**修改代码并 push 更新同一个 PR。
-  - **PR 合并后自动收尾**：轮询检测到 PR 已 `merged` 后（仅触发一次，重启不重复），默认会自动 `git fetch` 并快进同步本地基线分支（`forgejo.auto_sync_merged = true`），若 worktree 无未提交改动则自动移除并标记 `cleaned`（`forgejo.auto_cleanup_merged = true`），同时向 Matrix 发一条结果通知。已关闭未合并的 PR 也会停止轮询。
+- **PR 合并清理与产物 GC**：
+  - 轮询检测到 PR 已 `merged` 后（仅触发一次，重启不重复），默认会自动 `git fetch` 并快进同步本地基线分支（`forgejo.auto_sync_merged = true`），若 worktree 无未提交改动则立即移除 worktree 与 `tasks/<id>/docs/` 并标记 `cleaned`（`forgejo.auto_cleanup_merged = true`，**保留日志直到 `docs.retention` 过期**），同时向 Matrix 发一条结果通知。已关闭未合并的 PR 也会停止轮询。
+  - 手动执行 `deardev cleanup <id>` 或 `!cleanup <id>` 会立即删除本地 worktree 与整个 `tasks/<id>/` 目录（**保留 SQLite 中的任务元数据**）。
+  - `deardev gc [--dry-run]` 与 daemon 每小时执行一次的保留期 GC（`docs.retention`，默认 `168h` / 7 天）：
+    - 始终清理非活跃任务下中断残留的 `.docs-stage-*` 暂存目录，并通过 `os.OpenRoot` 拒绝符号链接化的产物根目录及祖先路径。
+    - 仅回收已超过 `docs.retention` 的 `cleaned`、`failed`、`stopped` 任务，以及 PR 已确认 `merged` 或 `closed` 的 `review` 任务（`closed` 状态会向 Forgejo 实时复核，确保已重新打开的 PR 不会被误回收；处于 `open` 状态或无关联 PR 的 `review` 任务永不回收）。
+    - 若任务对应的 worktree 仍存在于磁盘（例如带现场的 `failed`/`stopped` 任务），GC **仅删除 `docs/` 与悬空的 `.deardev-docs` 软链**，绝不删除 worktree 或其余日志；待 worktree 已不存在或任务已为 `cleaned` 时，才移除整个 `tasks/<id>/` 目录。
 
 ---
 
@@ -113,7 +127,7 @@ trigger_label = "ai"
 
 [[repos]]
 name = "CarbonC/deardev"
-local_path = "/home/cc/workspace/deardev"
+local_path = "~/workspace/deardev"
 # 仓库级默认模板（当贴默认 ai 标签或未传 -t 时生效）
 prompt_template = "foreman"
 ```
@@ -124,7 +138,7 @@ prompt_template = "foreman"
 3. 全局 `[prompts].initial`
 4. `deardev` 内置英文默认模板
 
-> **动态模板（SQLite 覆盖）**：除了写在 `config.toml`，也可以直接用 `deardev template edit <name>`（调 `$EDITOR`）或 Matrix `!template save <name> -- <body>` 把模板存进 `state.db`。同名模板会**优先于 TOML 预设**生效，且不依赖重启 daemon；`rm` 删除后自动回退到 TOML 定义。
+> **动态模板（SQLite 覆盖）**：除了写在 `config.toml`，也可以直接用 `deardev template edit <name>`（调用 `$VISUAL` / `$EDITOR`）或 Matrix `!template save <name> -- <body>` 把模板存进 `state.db`。同名模板会**优先于 TOML 预设**生效，且不依赖重启 daemon；`rm` 删除后自动回退到 TOML 定义。
 
 ### 4.2 包工头模板示例 (`~/.config/deardev/prompts/foreman.tmpl`)
 
@@ -146,29 +160,31 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 **初始任务模板 (`initial`)**：
 | 变量 | 含义 |
 | :--- | :--- |
-| `{{.Goal}}` | 自动合并后的完整目标（Issue 标题 + 剥离备忘录后的正文 + 选中的 🚀/链接方案评论 + 可选全量评论），正文留空时也能直接用 |
+| `{{.Goal}}` | 自动合并后的完整目标（Issue 标题 + 剥离备忘录后的正文 + 统一 `## Comments` 块中的 🚀/选中方案及可选讨论串），正文留空时也能直接用 |
 | `{{.IssueTitle}}` | Issue 标题 |
 | `{{.IssueBody}}` | 剥离 `ignore_sections` 后的 Issue 正文 |
-| `{{.ApprovedPlan}}` | 选中的 🚀 评论或 URL 指定评论正文 |
-| `{{.Comments}}` | `--all-comments` 模式下的讨论串 |
+| `{{.Comments}}` | 统一评论文本（按 `### @作者 (approved)` / `### @作者 (selected)` 标注方案来源，并去重合并 `--all-comments`） |
+| `{{.ApprovedPlan}}` | 仅包含 `approved` / `selected` 方案评论的文本（为兼容旧模板而保留） |
 | `{{.Docs}}` | 已拉取文档路径列表（`.deardev-docs/...`，每行一个；无文档时为空字符串） |
 | `{{.DocFiles}}` | 文档路径切片 `[]string`（可用 `{{range .DocFiles}}...{{end}}`） |
 | `{{.DocsManifest}}` | 文档清单路径 `.deardev-docs/CONTEXT_MANIFEST.md` |
 | `{{.Repo}}` / `{{.IssueNumber}}` / `{{.IssueURL}}` | 仓库名、Issue 编号与链接 |
 | `{{.Branch}}` / `{{.BaseBranch}}` / `{{.WorktreePath}}` | 当前分支、基分支与 worktree 绝对路径 |
-| `{{.DefaultPrompt}}` | 内置英文标准 Prompt 全文（方便外层包裹） |
+| `{{.DefaultPrompt}}` | 内置英文标准 Prompt 全文（方便外层包裹；默认评论统一放在 `## Comments` 下） |
 
 **返工模板 (`rework`)**：`{{.Branch}}`、`{{.BaseBranch}}`、`{{.WorktreePath}}`、`{{.Reviews}}`、`{{.ReviewItems}}`、`{{.Note}}`、`{{.Docs}}`、`{{.DocFiles}}`、`{{.DefaultPrompt}}`。
 
-**补充模板 (`supplement`)**：`{{.Kind}}`、`{{.Content}}`、`{{.Contents}}`、`{{.Docs}}`、`{{.DocFiles}}`、`{{.DefaultPrompt}}`。
+**补充模板 (`supplement`)**：`{{.Kind}}`、`{{.Content}}`、`{{.Contents}}`、`{{.Docs}}`、`{{.DocFiles}}`、`{{.DefaultPrompt}}`（未配置自定义模板时，默认直接原样输出 `!append` / `!steer` 文本及新增参考文档，不强加 `## Follow-up` / `## Steering Update` 标题）。
 
 ---
 
 ## 5. 文档拉取（Google Docs + Forgejo 附件）
 
 - 在有效正文、选中方案评论或补充/返工备注中直接贴 Google Docs / Drive 链接（或 `gdrive:路径`），`deardev` 自动调用 `rclone` 导出为 Markdown（表格/幻灯片自动回退 `xlsx`/`pptx`）。
-- 文档下载到 `~/.local/share/deardev/tasks/<task-id>/docs/`，软链到 worktree 内的 `.deardev-docs` 并自动写入 `.git/info/exclude`，绝不会污染 `git status`。
-- 平时在 `nvim` 里也可单独调用：`deardev doc pull "https://docs.google.com/document/d/.../edit" -o plan.md`。
+- 文档下载到 `$XDG_DATA_HOME/deardev/tasks/<task-id>/docs/`（默认 `~/.local/share/deardev/tasks/<task-id>/docs/`），软链到 worktree 内的 `.deardev-docs` 并自动写入 `.git/info/exclude`，绝不会污染 `git status`。
+- **Google Docs / Drive / `rclone` 限制与事务性暂存（`[docs]`）**：默认限制单文件 `max_file_bytes = 52428800`（50 MiB）、单次拉取总计 `max_total_bytes = 209715200`（200 MiB）、文件数 `max_files = 50`、单引用超时 `fetch_timeout = "2m"`、产物保留期 `retention = "168h"`（7 天；设为 `0` 可关闭对应项）。拉取通过 `lsjson` 预检（`gdrive:路径`）+ 暂存目录实时预算监控 + 拉取后尺寸复核三层执行；初始派发、返工（`rework`）与实时补充（`append`/`steer`）均先在 `.docs-stage-*` 暂存，任一文件超限或失败都会 **fail-fast 中止并回滚暂存目录**，不会残留半截文档或破坏既有 `docs/`。
+- **Forgejo Issue/评论附件独立限制**：Forgejo 附件下载由 Forgejo 客户端执行**独立的固定安全限制**——单附件上限 `256 MiB`、单附件下载超时 `2m`，**不与 `[docs]` 的 Drive/rclone 总额度、文件数或超时共享预算**（仍共用同一 `.docs-stage-*` 事务性暂存与回滚流程）。
+- 平时在命令行或编辑器中也可单独调用：`deardev doc pull "https://docs.google.com/document/d/.../edit" -o plan.md`。
 
 ---
 
@@ -193,8 +209,8 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 | `!steer <id> [-- <转向指令>]` | 强制立即优雅中断当前步并带着新指令续跑 |
 | `!rework <id> [--fresh] [agent] [--model <m>] [-- <备注>]` | 在原 worktree 返工（自动拉取新 PR Review；`--fresh` 重开会话；可换 Agent 接力） |
 | `!stop <id>` | 叫停运行中或排队中的任务（保留 worktree 代码现场与 Session） |
-| `!cleanup <id>` | 删除该任务本地 worktree（若存在未提交改动会安全拒绝） |
-| `!repo [list \| add [target] \| rm <target>]` | 查看已管仓库；`!repo add` 扫描 `workspace_root` 下未纳管仓库并引用回复序号批量纳管；`rm` 仅取消纳管，不删磁盘文件 |
+| `!cleanup <id>` | 删除该任务本地 worktree 与 `tasks/<id>/` 产物（保留 SQLite 历史；存在未提交改动时安全拒绝） |
+| `!repo [list \| add [target] \| rm <target>]` | 查看已管仓库；`!repo add` 扫描 `workspace_root`（结合 `[forgejo].host_aliases` 与 `ssh -G` 自动解析 `~/.ssh/config` 主机别名，并做 PR 权限预检警告）；`rm` 仅取消纳管，不删磁盘文件 |
 | `!template [list \| show <name> \| save <name> [--kind k] -- <body> \| rm <name>]` | 查看或管理 SQLite/TOML Prompt 模板 |
 | `!config [show \| get <key> \| set <key> <value> \| unset <key> \| reload]` | 在线查看/热改配置或重载 `config.toml` |
 | `!shutdown` | 空闲时立即进入 60s 倒计时关机；有任务在跑时自动预约 `when-idle` |
@@ -204,7 +220,7 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 | `!shutdown cancel` | 取消正在进行的 60s 倒计时或撤销 `when-idle` 预约 |
 | `!help` | 查看命令速查 |
 
-> 提示：每个任务都会分配一个**永久递增的数字短 ID**（如 `#1`、`#2`、`#3`），会在通知、`!status` 和 `deardev status` 最前面显示。所有接受 `<id>` 的 Matrix / CLI 指令都可以直接填数字短 ID（如 `!logs 3`、`!append #3 补一句`、`!stop 3`、`!shutdown 3`），也兼容完整任务 ID（如 `CarbonC-deardev-42`）、短后缀（如 `deardev-42`）或 `repo#42`。
+> 提示：每个任务都会分配一个**永久递增的数字短 ID**（如 `#1`、`#2`、`#3`），会在通知、`!status` 和 `deardev status` 最前面显示。所有接受 `<id>` 的 Matrix / CLI 指令都可以直接填数字短 ID（如 `!logs 3`、`!append #3 补一句`、`!stop 3`、`!shutdown 3`），也兼容完整任务 ID（如 `CarbonC-deardev-42`）、短后缀（如 `deardev-42`）或 `repo#42`。任务完成卡片会把 Agent 的最终回复折叠附在 `<details>` 块中；零提交任务会显示 `⚠️ No new commits`、保留触发标签且不触发自动关机。
 
 ### 6.2 `!append` 在三款 Runner 下的实际行为
 
@@ -221,7 +237,7 @@ Issue：#{{.IssueNumber}} {{.IssueTitle}} ({{.IssueURL}})
 无论通过 Matrix `!shutdown`、`!shutdown after <id>`、本地 `deardev shutdown --after <id>` 还是 Agent 回调 `deardev shutdown --from-task "$DEARDEV_TASK_ID"`，进入关机前都会严格执行四重检查（任意一项不满足或检查报错都会 Fail-Safe 拦截，绝不误关）：
 
 1. **内部任务**：没有正在运行或排队的 `deardev` 任务。
-2. **人工活跃进程 (`/proc`)**：检查 `watch_processes`（默认 `agy`/`codex`/`opencode`/`nvim`/`rclone`/`nix`，自动跳过自身/调用链、僵尸进程和后台 `git fsmonitor--daemon`）。
+2. **人工活跃进程 (`/proc`)**：检查 `watch_processes`（默认 `agy`/`codex`/`opencode`/`vim`/`nvim`/`nano`/`vi`/`emacs`/`rclone`，可在配置中按需增补如 `"nix"`，自动跳过自身/调用链、僵尸进程和后台 `git fsmonitor--daemon`）。
 3. **人工登录会话 (`loginctl`)**：
    - 拦截所有活跃/在线的远程 SSH / Remote-SSH / mosh 会话（即使无 TTY）。
    - 本地桌面/TTY 会话必须处于 `IdleHint=yes` 且连续空闲超过 `idle_threshold`（默认 `10m`，优先用单调时钟 `CLOCK_MONOTONIC` 计算，不受时区/夏令时干扰）。
@@ -254,13 +270,15 @@ deardev repo reset r                              # 清除仓库覆盖，恢复 
 ```bash
 deardev status                                    # 查看状态（含 #短ID）与电源预约
 deardev logs 3 -f                                 # 用短 ID 实时跟踪某任务原始日志
-deardev issue new -r <repo> [--ai]                # 用 nvim 起草干净的 Forgejo Issue
+deardev issue new -r <repo> [--ai]                # 用 $VISUAL / $EDITOR 起草干净的 Forgejo Issue（依次回退 sensible-editor/editor/nano/vim/nvim/vi）
 deardev run <repo#id> -t foreman --note "只改单测" # 本地派发并附带一次性指导（或 --note-file -）
-deardev template edit foreman                     # 用 $EDITOR 编辑数据库模板
+deardev template edit foreman                     # 用 $VISUAL / $EDITOR 编辑数据库模板
 deardev append 3 "补一句要求"                      # 本地实时插入补充
+deardev cleanup 3                                 # 删除 worktree 与 tasks/<id>/ 产物（保留 SQLite 历史）
+deardev gc [--dry-run]                            # 清理超过 docs.retention 的过期任务产物与残留暂存
 deardev shutdown --after 3                        # 给运行中任务追加结束后关机
 deardev shutdown --dry-run                        # 只测当前是否满足关机条件，不真关机
 ```
 
-- **查看日志位置**：`~/.local/share/deardev/tasks/<task-id>/logs/` 与每轮渲染出的 `prompt-*.md`。
-- **手动接管会话**：先 `!stop <id>` 或等任务结束，从 `!task <id>` 拿到 `Session` ID，进入 `~/.local/share/deardev/worktrees/<owner>_<repo>/issue-<N>/` 后直接跑 `agy -r <session_id>` / `codex resume <session_id>` / `opencode -s <session_id>` 即可人工接管。
+- **查看日志位置**：`$XDG_DATA_HOME/deardev/tasks/<task-id>/logs/`（默认 `~/.local/share/deardev/tasks/<task-id>/logs/`）与每轮渲染出的 `prompt-*.md`。
+- **手动接管会话**：先 `!stop <id>` 或等任务结束，从 `!task <id>` 拿到 `Session` ID，进入 `$XDG_DATA_HOME/deardev/worktrees/<owner>/<repo>/issue-<N>/` 后直接跑 `agy -r <session_id>` / `codex resume <session_id>` / `opencode -s <session_id>` 即可人工接管。
