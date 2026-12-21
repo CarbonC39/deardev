@@ -7,16 +7,10 @@ import (
 	"strings"
 )
 
-// OverrideField describes a driver option that can be changed in SQLite.
-type OverrideField struct {
-	Key, Type, Description string
-}
-
 // DriverSpec describes a headless driver. Drivers must disable interactive
 // prompts and must never block waiting for input on stdin.
 type DriverSpec struct {
 	Name, DefaultBin string
-	OverrideFields   []OverrideField
 	// DefaultOptions defines the accepted keys, their types and defaults.
 	// The registry supplies bin and extra_args for every driver.
 	DefaultOptions func() map[string]any
@@ -44,7 +38,6 @@ func RegisterDriver(spec DriverSpec) {
 	case spec.DefaultOptions() == nil:
 		panic(fmt.Sprintf("runner driver %q has a nil default options map", spec.Name))
 	}
-	spec.OverrideFields = slices.Clone(spec.OverrideFields)
 	drivers[spec.Name] = spec
 }
 
@@ -67,7 +60,6 @@ func IsKnownDriver(name string) bool {
 
 func LookupDriver(name string) (DriverSpec, bool) {
 	spec, ok := drivers[driverKey(name)]
-	spec.OverrideFields = slices.Clone(spec.OverrideFields)
 	return spec, ok
 }
 

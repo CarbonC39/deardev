@@ -2,13 +2,13 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"time"
+
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
-	"errors"
-	"fmt"
-	"strings"
-	"time"
 )
 
 func (o *Orchestrator) notifyMatrix(ctx context.Context, plain, htmlBody string) {
@@ -111,186 +111,159 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 	}
 }
 
-// HandleMatrixMessage parses and executes a single Matrix ops command.
+// HandleMatrixMessage routes commands and conversational messages from the Matrix sync loop.
 func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
-	ref, err := o.matrixReplyRef(ctx, msg.ReplyToEventID)
+	task, issue, err := o.matrixContext(ctx, msg)
+	reply := func(plain, html string) {
+		if task != nil {
+			if err := o.sendTaskMessage(ctx, task, msg.EventID, plain, html); err != nil {
+				o.logger.Printf("reply to Matrix task %s: %v", task.ID, err)
+			}
+		} else {
+			o.notifyMatrix(ctx, plain, html)
+		}
+	}
+	reportError := func(err error) {
+		o.react(ctx, msg.EventID, "❌")
+		reply("❌ "+err.Error(), "❌ "+matrix.EscapeHTML(err.Error()))
+	}
 	if err != nil {
-		o.notifyMatrix(ctx, "❌ Reply lookup failed: "+err.Error(), "")
+		reportError(err)
 		return
 	}
-	cmd, ok := matrix.ParseCommandWithReply(msg.Body, ref != nil && (ref.Kind == "task" || ref.Kind == "issue"))
+	if !msg.IsCommand {
+		if task == nil {
+			return
+		}
+		running := o.tracker.hasActiveExecution(task.ID)
+		if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
+			reportError(err)
+			return
+		}
+		o.react(ctx, msg.EventID, wakeReaction(running))
+		return
+	}
+	cmd, ok := matrix.ParseCommandInContext(msg.Body, task != nil, issue != "")
 	if !ok {
 		return
 	}
-
-	if err := o.applyMatrixReply(ctx, &cmd, ref); err != nil {
-		o.notifyMatrix(ctx, "❌ "+err.Error(), "")
+	if err := o.applyMatrixContext(ctx, &cmd, task, issue); err != nil {
+		reportError(err)
 		return
 	}
-	switch cmd.Kind {
-	case matrix.CmdIssue:
-		if err := o.handleMatrixIssue(ctx, msg, cmd); err != nil {
-			o.notifyMatrix(ctx, "❌ Issue: "+err.Error(), "")
-		}
-	case matrix.CmdRepo:
-		if err := o.handleMatrixRepo(ctx, msg, cmd, ref); err != nil {
-			o.notifyMatrix(ctx, "❌ Repo: "+err.Error(), "")
-		}
-	case matrix.CmdTemplate:
-		reply, err := o.handleMatrixTemplate(ctx, cmd)
-		if err != nil {
-			reply = "❌ Template: " + err.Error()
-		}
-		o.notifyMatrix(ctx, reply, matrix.FormatPre(reply))
-	case matrix.CmdConfig:
-		reply, err := o.handleMatrixConfig(ctx, cmd)
-		if err != nil {
-			reply = "❌ Config: " + err.Error()
-		}
-		o.notifyMatrix(ctx, reply, matrix.FormatPre(reply))
 
+	inTaskContext := task != nil
+	var action *ipc.ActionResponse
+	var reaction string
+	switch cmd.Kind {
 	case matrix.CmdHelp:
 		plain, html := matrix.HelpText()
-		o.notifyMatrix(ctx, plain, html)
-
+		reply(plain, html)
 	case matrix.CmdUnknown:
-		errText := cmd.Error
-		if errText == "" {
-			errText = "Unknown command. Send !help to see available commands."
-		}
-		o.notifyMatrix(ctx, "⚠️ "+errText, "⚠️ "+matrix.EscapeHTML(errText))
-
+		reaction = "❌"
+		reply("⚠️ "+cmd.Error+"\n发送 !help 查看可用指令。",
+			"⚠️ "+matrix.EscapeHTML(cmd.Error)+"<br>发送 "+matrix.FormatCode("!help")+" 查看可用指令。")
 	case matrix.CmdStatus:
-		st, err := o.Status(ctx)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Status failed: "+err.Error(), "")
-			return
+		var status *ipc.StatusResponse
+		status, err = o.Status(ctx)
+		if err == nil {
+			reply(formatStatusMessage(status))
 		}
-		plain, html := formatStatusMessage(st)
-		o.notifyMatrix(ctx, plain, html)
-
-	case matrix.CmdTask:
-		det, err := o.TaskDetail(ctx, cmd.Target)
-		if err != nil {
-			o.notifyMatrix(ctx, fmt.Sprintf("❌ Task %s: %v", cmd.Target, err), "")
-			return
-		}
-		plain, html := formatTaskDetailMessage(det)
-		o.notifyMatrixRef(ctx, plain, html, "task", det.Task.ID)
-
-	case matrix.CmdLogs:
-		logsResp, err := o.TaskLogs(ctx, cmd.Target, cmd.Lines)
-		if err != nil {
-			o.notifyMatrix(ctx, fmt.Sprintf("❌ Logs for %s: %v", cmd.Target, err), "")
-			return
-		}
-		body := strings.Join(logsResp.Lines, "\n")
-		if strings.TrimSpace(body) == "" {
-			body = "(log is empty)"
-		}
-		plain := fmt.Sprintf("Logs for %s (last %d lines):\n%s", logsResp.TaskID, len(logsResp.Lines), body)
-		html := fmt.Sprintf("%s (last %d lines):%s", matrix.FormatBold("Logs for "+logsResp.TaskID), len(logsResp.Lines), matrix.FormatPre(body))
-		o.notifyMatrixRef(ctx, plain, html, "task", logsResp.TaskID)
-
+	case matrix.CmdIssue:
+		err = o.handleMatrixIssue(ctx, msg, cmd, task)
 	case matrix.CmdRun:
-		ctx := o.pinRuntime(ctx)
-		parsed, err := forgejo.ParseIssueTarget(cmd.Target)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Invalid target: "+err.Error(), "")
-			return
+		var target forgejo.ParsedTarget
+		target, err = forgejo.ParseIssueTarget(cmd.Target)
+		if err == nil {
+			_, err = o.RunTask(ctx, ipc.RunTaskRequest{
+				Repo: target.Repo, IssueNumber: target.IssueNumber, Agent: cmd.Agent,
+				Model: cmd.Model, Note: target.NoteWithCommentFocus(cmd.Note), AutoShutdown: cmd.AutoShutdown,
+			})
 		}
-		resp, err := o.runTask(ctx, ipc.RunTaskRequest{
-			Repo:         parsed.Repo,
-			IssueNumber:  parsed.IssueNumber,
-			CommentID:    parsed.CommentID,
-			Agent:        cmd.Agent,
-			Model:        cmd.Model,
-			Template:     cmd.Template,
-			Note:         cmd.Note,
-			AllComments:  cmd.AllComments,
-			AutoShutdown: cmd.AutoShutdown,
-		}, dispatchOptions{matrix: true, allowTitleOnly: ref != nil && ref.Kind == "issue" && ref.Target == cmd.Target})
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Run failed: "+err.Error(), "")
-			return
-		}
-		o.notifyMatrixRef(ctx, "📥 "+resp.Message, "📥 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
-	case matrix.CmdRework:
-		resp, err := o.ReworkTask(ctx, cmd.Target, ipc.ReworkRequest{
-			Fresh: cmd.Fresh,
-			Agent: cmd.Agent,
-			Model: cmd.Model,
-			Note:  cmd.Note,
+		reaction = "🚀"
+	case matrix.CmdNew:
+		_, err = o.NewTask(ctx, ipc.NewTaskRequest{
+			Repo: cmd.Target, Goal: cmd.Note, Agent: cmd.Agent, Model: cmd.Model, AutoShutdown: cmd.AutoShutdown,
 		})
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Rework failed: "+err.Error(), "")
-			return
+		reaction = "🚀"
+	case matrix.CmdTask:
+		var det *ipc.TaskDetailResponse
+		det, err = o.TaskDetail(ctx, cmd.Target)
+		if err == nil {
+			task = det.Task
+			reply(formatTaskDetailMessage(det))
 		}
-		o.notifyMatrixRef(ctx, "🔁 "+resp.Message, "🔁 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
-	case matrix.CmdAppend:
-		resp, err := o.AppendTask(ctx, cmd.Target, ipc.SupplementRequest{
-			Content:   cmd.Note,
-			AfterTurn: cmd.AfterTurn,
-		})
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Append failed: "+err.Error(), "")
-			return
+	case matrix.CmdLogs:
+		var logs *ipc.LogsResponse
+		logs, err = o.TaskLogs(ctx, cmd.Target, cmd.Lines)
+		if err == nil {
+			task, err = o.resolveTask(ctx, logs.TaskID)
 		}
-		o.notifyMatrixRef(ctx, "➕ "+resp.Message, "➕ "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
+		if err == nil {
+			body := strings.Join(logs.Lines, "\n")
+			if body == "" {
+				body = "（日志为空）"
+			}
+			header := "📜 日志 · " + taskTag(task)
+			reply(header+"\n"+body, matrix.FormatBold(header)+matrix.FormatPre(body))
+		}
 	case matrix.CmdSteer:
-		resp, err := o.SteerTask(ctx, cmd.Target, cmd.Note)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Steer failed: "+err.Error(), "")
-			return
-		}
-		o.notifyMatrixRef(ctx, "🧭 "+resp.Message, "🧭 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
+		reaction = wakeReaction(task != nil && o.tracker.hasActiveExecution(task.ID))
+		action, err = o.SteerTask(ctx, cmd.Target, cmd.Note)
+	case matrix.CmdFresh:
+		reaction = "🚀"
+		action, err = o.FreshTask(ctx, cmd.Target, ipc.FreshRequest{Agent: cmd.Agent, Model: cmd.Model, Note: cmd.Note})
 	case matrix.CmdStop:
-		resp, err := o.StopTask(ctx, cmd.Target)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Stop failed: "+err.Error(), "")
-			return
-		}
-		o.notifyMatrixRef(ctx, "🛑 "+resp.Message, "🛑 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
-	case matrix.CmdCleanup:
-		resp, err := o.CleanupTask(ctx, cmd.Target)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Cleanup failed: "+err.Error(), "")
-			return
-		}
-		o.notifyMatrixRef(ctx, "🧹 "+resp.Message, "🧹 "+matrix.EscapeHTML(resp.Message), "task", resp.TaskID)
-
+		reaction = "🛑"
+		action, err = o.StopTask(ctx, cmd.Target)
+	case matrix.CmdClean:
+		reaction = "🧹"
+		action, err = o.CleanupTask(ctx, cmd.Target)
 	case matrix.CmdShutdown:
 		req := ipc.ShutdownRequest{
-			WhenIdle:  cmd.ShutdownWhenIdle,
-			Cancel:    cmd.ShutdownCancel,
-			Force:     cmd.ShutdownForce,
-			AfterTask: cmd.Target,
-			Source:    "matrix:" + msg.Sender,
+			WhenIdle: cmd.ShutdownWhenIdle, Cancel: cmd.ShutdownCancel, Force: cmd.ShutdownForce,
+			AfterTask: cmd.Target, Source: "matrix:" + msg.Sender,
 		}
-		if req.AfterTask == "" && !cmd.ShutdownCancel && !cmd.ShutdownNow && !cmd.ShutdownForce && !cmd.ShutdownWhenIdle {
-			active, _ := o.store.ListActiveTasks(ctx)
-			if len(active) > 0 {
-				req.WhenIdle = true
-			}
+		if req.AfterTask == "" && !req.Cancel && !cmd.ShutdownNow && !req.Force && !req.WhenIdle {
+			active, _ := o.store.ListOpenTasks(ctx)
+			req.WhenIdle = len(active) > 0
 		}
-		resp, err := o.Shutdown(ctx, req)
-		if err != nil {
-			o.notifyMatrix(ctx, "❌ Shutdown error: "+err.Error(), "")
-			return
+		var resp *ipc.ShutdownResponse
+		resp, err = o.Shutdown(ctx, req)
+		if err == nil {
+			reply("⏻ "+resp.Message, "⏻ "+matrix.EscapeHTML(resp.Message))
 		}
-		icon := "⏻ "
-		if resp.Busy && !resp.ArmedWhenIdle {
-			icon = "⏸️ "
+	}
+	if err != nil {
+		reportError(err)
+		return
+	}
+	if reaction != "" {
+		o.react(ctx, msg.EventID, reaction)
+	}
+	// Inside a task thread, control commands (!steer/!fresh/!stop) rely on emoji
+	// reactions to keep the thread quiet; !clean and main-room calls still reply.
+	quietControl := inTaskContext && (cmd.Kind == matrix.CmdSteer || cmd.Kind == matrix.CmdFresh || cmd.Kind == matrix.CmdStop)
+	if action != nil && !quietControl {
+		if task == nil {
+			task, _ = o.store.GetTask(ctx, action.TaskID)
 		}
-		o.notifyMatrix(ctx, icon+resp.Message, icon+matrix.EscapeHTML(resp.Message))
+		reply(action.Message, "")
 	}
 }
 
-// =============================================================================
-// ipc.Handler Implementation (Shared by Local CLI and Matrix Bot)
-// =============================================================================
+func wakeReaction(active bool) string {
+	if active {
+		return "👀"
+	}
+	return "🚀"
+}
+
+func (o *Orchestrator) react(ctx context.Context, eventID, reaction string) {
+	if o.matrix == nil || eventID == "" {
+		return
+	}
+	if _, err := o.matrix.SendReaction(ctx, eventID, reaction); err != nil {
+		o.logger.Printf("react to Matrix event %s: %v", eventID, err)
+	}
+}

@@ -1,5 +1,5 @@
 // Package matrix wraps maunium.net/go/mautrix for unencrypted ops rooms
-// and parses strict command-only messages.
+// with bidirectional Thread/reply messaging, reactions, and command parsing.
 package matrix
 
 import (
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,17 +25,20 @@ const (
 	maxPlainBodyBytes = 24 * 1024
 	maxHTMLBodyBytes  = 24 * 1024
 
-	// Reject stale commands replayed after prolonged daemon downtime.
+	// Reject stale messages replayed after prolonged daemon downtime.
 	defaultStaleCommandAge = 2 * time.Minute
 	maxSeenEventIDs        = 512
 )
 
-// IncomingMessage represents a filtered command message from the configured ops room.
+// IncomingMessage represents a filtered inbound message from the configured ops room
+// (either a !-prefixed command or a conversational reply inside a thread/reply chain).
 type IncomingMessage struct {
-	ReplyToEventID string
 	EventID        string
 	Sender         string
-	Body           string
+	Body           string // stripped of Matrix reply fallback `> ...` lines
+	ReplyToEventID string
+	ThreadRootID   string // m.thread root event ID if inside a thread
+	IsCommand      bool   // first non-empty line starts with '!'
 	Timestamp      time.Time
 }
 
@@ -57,7 +61,7 @@ type Client struct {
 	seenQueue []id.EventID
 }
 
-// NewClient constructs a Matrix client bound to roomID and an optional user allowlist.
+// NewClient constructs a Matrix client bound to roomID and a user allowlist.
 func NewClient(homeserverURL, accessToken, roomID string, allowedUsers []string) *Client {
 	allowed := make(map[id.UserID]struct{}, len(allowedUsers))
 	for _, u := range allowedUsers {
@@ -81,6 +85,19 @@ func (c *Client) SetLogger(l *log.Logger) {
 	c.mu.Lock()
 	c.logger = l
 	c.mu.Unlock()
+}
+
+// RoomID returns the configured ops room ID.
+func (c *Client) RoomID() string { return string(c.roomID) }
+
+// AllowedUsers returns a sorted deterministic slice of configured allowed Matrix user IDs.
+func (c *Client) AllowedUsers() []string {
+	users := make([]string, 0, len(c.allowedUsers))
+	for u := range c.allowedUsers {
+		users = append(users, string(u))
+	}
+	sort.Strings(users)
+	return users
 }
 
 func (c *Client) sdkClient() (*mautrix.Client, error) {
@@ -131,7 +148,7 @@ func (c *Client) SendText(ctx context.Context, plainText string) (string, error)
 // SendHTML sends an m.text message with plain-text fallback and org.matrix.custom.html body.
 func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) (string, error) {
 	plain := truncateUTF8(plainText, maxPlainBodyBytes, "\n... (truncated)")
-	if len(htmlBody) > maxHTMLBodyBytes {
+	if htmlBody == "" || len(htmlBody) > maxHTMLBodyBytes {
 		// Fall back to safe escaped plain text rather than truncating mid-HTML tag.
 		return c.SendText(ctx, plain)
 	}
@@ -143,7 +160,112 @@ func (c *Client) SendHTML(ctx context.Context, plainText, htmlBody string) (stri
 	})
 }
 
-func (c *Client) RoomID() string { return string(c.roomID) }
+// SendInThread sends an m.text message inside a Matrix thread (m.thread) with
+// an m.in_reply_to fallback for non-thread clients. If threadRootID is empty,
+// it falls back to SendHTML/SendText in the main room.
+func (c *Client) SendInThread(ctx context.Context, threadRootID, replyToEventID, plainText, htmlBody string) (string, error) {
+	return c.SendInThreadMention(ctx, threadRootID, replyToEventID, plainText, htmlBody, nil)
+}
+
+// SendInThreadMention sends an m.text message inside a Matrix thread (m.thread)
+// with Matrix spec m.mentions intentional notifications for mentionUserIDs.
+// When replyToEventID is empty, m.in_reply_to is set as a synthetic fallback
+// pointing at threadRootID with is_falling_back=true; when replyToEventID is
+// non-empty, it is treated as an explicit reply with is_falling_back=false.
+// If threadRootID is empty, it falls back to sending in the main room while
+// still preserving m.mentions. Oversized HTML falls back to plain text without
+// dropping thread relations or m.mentions.
+func (c *Client) SendInThreadMention(ctx context.Context, threadRootID, replyToEventID, plainText, htmlBody string, mentionUserIDs []string) (string, error) {
+	plain := truncateUTF8(plainText, maxPlainBodyBytes, "\n... (truncated)")
+	mentions := buildMentions(mentionUserIDs)
+	content := &event.MessageEventContent{
+		MsgType:  event.MsgText,
+		Body:     plain,
+		Mentions: mentions,
+	}
+	if htmlBody != "" && len(htmlBody) <= maxHTMLBodyBytes {
+		content.Format = event.FormatHTML
+		content.FormattedBody = htmlBody
+	}
+
+	rootID := strings.TrimSpace(threadRootID)
+	if rootID != "" {
+		explicitReply := strings.TrimSpace(replyToEventID)
+		fallbackTarget := explicitReply
+		isFallingBack := false
+		if fallbackTarget == "" {
+			fallbackTarget = rootID
+			isFallingBack = true
+		}
+		content.RelatesTo = &event.RelatesTo{
+			Type:          event.RelThread,
+			EventID:       id.EventID(rootID),
+			IsFallingBack: isFallingBack,
+			InReplyTo: &event.InReplyTo{
+				EventID: id.EventID(fallbackTarget),
+			},
+		}
+	}
+	return c.send(ctx, content)
+}
+
+func buildMentions(userIDs []string) *event.Mentions {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	seen := make(map[id.UserID]struct{}, len(userIDs))
+	ids := make([]id.UserID, 0, len(userIDs))
+	for _, raw := range userIDs {
+		uid := strings.TrimSpace(raw)
+		if uid == "" {
+			continue
+		}
+		if !strings.HasPrefix(uid, "@") {
+			uid = "@" + uid
+		}
+		mid := id.UserID(uid)
+		if _, exists := seen[mid]; exists {
+			continue
+		}
+		seen[mid] = struct{}{}
+		ids = append(ids, mid)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return &event.Mentions{UserIDs: ids}
+}
+
+// SendReaction sends an m.reaction annotation targeting targetEventID.
+func (c *Client) SendReaction(ctx context.Context, targetEventID, emoji string) (string, error) {
+	if c.roomID == "" {
+		return "", errors.New("matrix react: room ID is empty")
+	}
+	target := strings.TrimSpace(targetEventID)
+	key := strings.TrimSpace(emoji)
+	if target == "" {
+		return "", errors.New("matrix react: target event ID is empty")
+	}
+	if key == "" {
+		return "", errors.New("matrix react: emoji key is empty")
+	}
+	cli, err := c.sdkClient()
+	if err != nil {
+		return "", err
+	}
+	content := &event.ReactionEventContent{
+		RelatesTo: event.RelatesTo{
+			Type:    event.RelAnnotation,
+			EventID: id.EventID(target),
+			Key:     key,
+		},
+	}
+	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventReaction, content)
+	if err != nil {
+		return "", fmt.Errorf("matrix send reaction: %w", err)
+	}
+	return string(resp.EventID), nil
+}
 
 func (c *Client) send(ctx context.Context, content *event.MessageEventContent) (string, error) {
 	if c.roomID == "" {
@@ -180,8 +302,9 @@ func (c *Client) roomSyncFilter() *mautrix.Filter {
 
 // RunSyncLoop runs mautrix's sync loop until ctx is cancelled or a fatal error occurs.
 // When sinceToken is empty, a single timeout=0 sync captures next_batch so old
-// room history is never replayed as commands. Commands older than staleAge are
-// ignored to prevent replaying stale !shutdown / !run commands after downtime.
+// room history is never replayed. Both !-prefixed commands and non-command messages
+// inside a thread or reply chain are dispatched; edits, self messages, unauthorized
+// senders, unthreaded root chatter, and stale events are ignored.
 func (c *Client) RunSyncLoop(
 	ctx context.Context,
 	sinceToken string,
@@ -211,7 +334,7 @@ func (c *Client) RunSyncLoop(
 		filterID = resp.FilterID
 	}
 
-	// Cold start: advance past existing room history without dispatching old commands.
+	// Cold start: advance past existing room history without dispatching old messages.
 	if sinceToken == "" {
 		resp, err := cli.SyncRequest(ctx, 0, "", filterID, false, event.PresenceOffline)
 		if err != nil {
@@ -257,7 +380,7 @@ func (c *Client) RunSyncLoop(
 		if msg == nil || msg.MsgType != event.MsgText {
 			return
 		}
-		body, replyTo, ok := commandMessage(msg)
+		parsed, ok := parseIncomingEvent(msg)
 		if !ok {
 			return
 		}
@@ -266,18 +389,15 @@ func (c *Client) RunSyncLoop(
 		if evt.Timestamp > 0 {
 			ts = time.UnixMilli(evt.Timestamp).UTC()
 			if c.staleAge > 0 && c.now().Sub(ts) > c.staleAge {
-				c.logf("ignoring stale Matrix command %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
+				c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
 				return
 			}
 		}
 
-		onMessage(evCtx, IncomingMessage{
-			EventID:        string(evt.ID),
-			Sender:         string(evt.Sender),
-			Body:           body,
-			ReplyToEventID: replyTo,
-			Timestamp:      ts,
-		})
+		parsed.EventID = string(evt.ID)
+		parsed.Sender = string(evt.Sender)
+		parsed.Timestamp = ts
+		onMessage(evCtx, parsed)
 	})
 	cli.Syncer = syncer
 
@@ -376,6 +496,19 @@ func (s *callbackSyncStore) LoadNextBatch(_ context.Context, _ id.UserID) (strin
 	return s.nextBatch, nil
 }
 
+// FormatMention returns plain-text and Matrix pill HTML representations of a user mention.
+func FormatMention(userID string) (plain string, htmlBody string) {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return "", ""
+	}
+	if !strings.HasPrefix(uid, "@") {
+		uid = "@" + uid
+	}
+	escaped := html.EscapeString(uid)
+	return uid, `<a href="https://matrix.to/#/` + escaped + `">` + escaped + `</a>`
+}
+
 // EscapeHTML escapes text for org.matrix.custom.html messages.
 func EscapeHTML(s string) string {
 	return html.EscapeString(s)
@@ -417,22 +550,54 @@ func FormatLink(href, label string) string {
 	return `<a href="` + html.EscapeString(trimmed) + `">` + html.EscapeString(label) + `</a>`
 }
 
-func commandMessage(msg *event.MessageEventContent) (body, replyTo string, ok bool) {
-	body = msg.Body
+func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) {
+	body := msg.Body
+	var replyTo, threadRoot string
+
 	if rel := msg.RelatesTo; rel != nil {
 		if rel.Type == event.RelReplace {
-			return "", "", false
+			return IncomingMessage{}, false
 		}
+		threadRoot = string(rel.GetThreadParent())
 		replyTo = string(rel.GetReplyTo())
-		if replyTo != "" && strings.HasPrefix(body, ">") {
-			for strings.HasPrefix(body, ">") {
-				_, body, _ = strings.Cut(body, "\n")
-			}
-			if line, rest, found := strings.Cut(body, "\n"); found && strings.TrimSpace(line) == "" {
-				body = rest
-			}
+		if replyTo != "" {
+			body = stripReplyFallback(body)
 		}
 	}
-	header, _, _ := strings.Cut(body, "\n")
-	return body, replyTo, strings.HasPrefix(strings.TrimLeftFunc(header, unicode.IsSpace), "!")
+
+	isCmd := startsWithCommand(body)
+	if !isCmd && threadRoot == "" && replyTo == "" {
+		return IncomingMessage{}, false
+	}
+
+	return IncomingMessage{
+		Body:           body,
+		ReplyToEventID: replyTo,
+		ThreadRootID:   threadRoot,
+		IsCommand:      isCmd,
+	}, true
+}
+
+func stripReplyFallback(body string) string {
+	if !strings.HasPrefix(body, ">") {
+		return body
+	}
+	for strings.HasPrefix(body, ">") {
+		_, body, _ = strings.Cut(body, "\n")
+	}
+	if line, rest, found := strings.Cut(body, "\n"); found && strings.TrimSpace(line) == "" {
+		body = rest
+	}
+	return body
+}
+
+func startsWithCommand(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
+		if trimmed == "" {
+			continue
+		}
+		return strings.HasPrefix(trimmed, "!")
+	}
+	return false
 }

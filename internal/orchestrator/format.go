@@ -2,14 +2,13 @@ package orchestrator
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
@@ -27,180 +26,185 @@ func taskTag(t *store.Task) string {
 	return t.ID
 }
 
-func (o *Orchestrator) notifyTaskStarted(ctx context.Context, t *store.Task, kind string, docCount int) {
-	runnerInfo := t.Agent
-	if t.Model != "" {
-		runnerInfo += " / " + t.Model
+func (o *Orchestrator) primaryMentionUserID() string {
+	if o.matrix != nil {
+		for _, user := range o.matrix.AllowedUsers() {
+			if mention, _ := matrix.FormatMention(user); mention != "" {
+				return user
+			}
+		}
 	}
-	tag := taskTag(t)
-	plain := fmt.Sprintf("🚀 [%s] Started (%s, %s)", tag, kind, runnerInfo)
-	if docCount > 0 {
-		plain += fmt.Sprintf(" — %d docs attached", docCount)
-	}
-	if t.IssueURL != "" {
-		plain += "\n" + t.IssueURL
-	}
-
-	label := fmt.Sprintf("[%s]", tag)
-	if t.IssueURL != "" {
-		label = matrix.FormatLink(t.IssueURL, label)
-	} else {
-		label = matrix.FormatBold(label)
-	}
-	html := fmt.Sprintf("🚀 %s Started (%s, %s)", label, matrix.EscapeHTML(kind), matrix.FormatCode(runnerInfo))
-	if docCount > 0 {
-		html += fmt.Sprintf(" — %d docs attached", docCount)
-	}
-	o.notifyMatrixRef(ctx, plain, html, "task", t.ID)
+	return ""
 }
 
-func (o *Orchestrator) notifyTaskCompleted(ctx context.Context, t *store.Task, elapsed time.Duration, noCommits bool) {
-	remaining, _ := o.activeTaskDescriptions(ctx, t.ID)
-	plain, html := formatTaskCompletedMessage(t, elapsed, len(remaining), noCommits)
-	o.notifyMatrixRef(ctx, plain, html, "task", t.ID)
+func (o *Orchestrator) primaryMentionUsers() []string {
+	if user := o.primaryMentionUserID(); user != "" {
+		return []string{user}
+	}
+	return nil
 }
 
-func formatTaskCompletedMessage(t *store.Task, elapsed time.Duration, remainingCount int, noCommits bool) (string, string) {
-	if t == nil {
-		return "", ""
+func (o *Orchestrator) prominentCard(icon, title string, t *store.Task, body string) (string, string) {
+	heading := title + " · " + taskTag(t)
+	plain, html := icon+" "+heading, icon+" "+matrix.FormatBold(heading)
+	if mention, pill := matrix.FormatMention(o.primaryMentionUserID()); mention != "" {
+		plain += " " + mention
+		html += " " + pill
 	}
-	dur := elapsed.Round(time.Second).String()
-	tag := taskTag(t)
-
-	title := matrix.FormatBold("[" + tag + "]")
-	if t.IssueURL != "" {
-		title = matrix.FormatLink(t.IssueURL, "["+tag+"]")
+	if body != "" {
+		plain += "\n\n" + body
+		html += matrix.RenderMarkdownHTML(body)
 	}
-
-	plainHeader := fmt.Sprintf("✅ [%s] Ready (%s)", tag, dur)
-	htmlHeader := fmt.Sprintf("✅ %s Ready (%s)", title, matrix.EscapeHTML(dur))
-	if noCommits {
-		plainHeader = fmt.Sprintf("⚠️ [%s] No new commits (%s)", tag, dur)
-		htmlHeader = fmt.Sprintf("⚠️ %s No new commits (%s)", title, matrix.EscapeHTML(dur))
-	}
-
-	plainParts := []string{plainHeader}
-	htmlParts := []string{htmlHeader}
-	if t.DiffStat != "" {
-		plainParts = append(plainParts, t.DiffStat)
-		htmlParts = append(htmlParts, matrix.FormatCode(t.DiffStat))
-	}
-	if t.PRNumber > 0 && t.PRURL != "" {
-		plainParts = append(plainParts, fmt.Sprintf("PR #%d: %s", t.PRNumber, t.PRURL))
-		htmlParts = append(htmlParts, matrix.FormatLink(t.PRURL, fmt.Sprintf("PR #%d", t.PRNumber)))
-	} else if t.IssueURL != "" {
-		plainParts = append(plainParts, t.IssueURL)
-	}
-	remainingPart := fmt.Sprintf("Remaining active: %d", remainingCount)
-	plainParts = append(plainParts, remainingPart)
-	htmlParts = append(htmlParts, remainingPart)
-
-	plain := strings.Join(plainParts, " | ")
-	html := strings.Join(htmlParts, " | ")
-
-	if noCommits {
-		plain += "\nReply with !append or !rework to continue."
-		html += "<br>Reply with " + matrix.FormatCode("!append") + " or " + matrix.FormatCode("!rework") + " to continue."
-	}
-
-	if summary := strings.TrimSpace(t.LastSummary); summary != "" {
-		plain += "\n\nAgent reply:\n" + summary
-		html += matrix.FormatDetails("Agent reply", summary)
+	switch icon {
+	case "❓":
+		const hint = "💬 直接在此 Thread 回复即可继续"
+		plain += "\n\n" + hint
+		html += "<p><em>" + matrix.EscapeHTML(hint) + "</em></p>"
+	case "❌":
+		const hint = "可发送 !logs 查看日志，或直接在此 Thread 回复重试"
+		plain += "\n" + hint
+		html += "<br><em>可发送 " + matrix.FormatCode("!logs") + " 查看日志，或直接在此 Thread 回复重试</em>"
 	}
 	return plain, html
 }
 
+func (o *Orchestrator) completionCard(t *store.Task, summary string) (string, string) {
+	plain, html := o.prominentCard("✅", "Task complete", t, summary)
+	if t.DiffStat != "" {
+		plain += "\n\nDiff:\n" + t.DiffStat
+		html += "<p><strong>Diff</strong></p>" + matrix.FormatPre(t.DiffStat)
+	}
+	switch {
+	case t.PRURL != "":
+		label := fmt.Sprintf("PR #%d", t.PRNumber)
+		plain += "\n🔗 " + label + ": " + t.PRURL
+		html += "<p>🔗 " + matrix.FormatLink(t.PRURL, label) + "</p>"
+	case t.IssueURL != "":
+		label := fmt.Sprintf("Issue #%d", t.IssueNumber)
+		plain += "\n🔗 " + label + ": " + t.IssueURL
+		html += "<p>🔗 " + matrix.FormatLink(t.IssueURL, label) + "</p>"
+	case t.Branch != "":
+		plain += "\n分支: " + t.Branch
+		html += "<p>分支：" + matrix.FormatCode(t.Branch) + "</p>"
+	}
+	return plain, html
+}
+
+func statusBadge(status string) string {
+	switch status {
+	case store.StatusQueued:
+		return "⏳"
+	case store.StatusRunning:
+		return "🏃"
+	case store.StatusWaiting:
+		return "❓"
+	case store.StatusIdle:
+		return "✅"
+	case store.StatusFailed:
+		return "❌"
+	case store.StatusCleaned:
+		return "🧹"
+	default:
+		return "•"
+	}
+}
+
 func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 	var plain, html strings.Builder
-	plain.WriteString("deardev Status\n")
-	html.WriteString("<b>deardev Status</b><br>")
-
-	if len(st.ActiveTasks) == 0 {
-		plain.WriteString("Active: none\n")
-		html.WriteString("Active: <i>none</i><br>")
-	} else {
-		fmt.Fprintf(&plain, "Active (%d):\n", len(st.ActiveTasks))
-		fmt.Fprintf(&html, "Active (%d):<ul>", len(st.ActiveTasks))
-		for _, t := range st.ActiveTasks {
-			line := fmt.Sprintf("- %s [%s] (%s)", taskTag(t), t.Status, t.Agent)
-			plain.WriteString(line + "\n")
-			if t.ShortID > 0 {
-				fmt.Fprintf(&html, "<li>%s %s [%s] (%s)</li>", matrix.FormatBold(fmt.Sprintf("#%d", t.ShortID)), matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+	plain.WriteString("deardev 状态\n")
+	html.WriteString("<strong>deardev 状态</strong>")
+	for _, group := range []struct {
+		name  string
+		tasks []*store.Task
+	}{
+		{"运行中 (Running)", st.ActiveTasks},
+		{"等待回复 (Waiting)", st.WaitingTasks},
+		{"最近任务 (Recent)", st.RecentTasks},
+	} {
+		fmt.Fprintf(&plain, "\n%s：\n", group.name)
+		html.WriteString("<h5>" + matrix.EscapeHTML(group.name) + "</h5>")
+		if len(group.tasks) == 0 {
+			plain.WriteString("  无\n")
+			html.WriteString("<p><em>无</em></p>")
+			continue
+		}
+		html.WriteString("<ul>")
+		for _, t := range group.tasks {
+			tag := taskTag(t)
+			badge := statusBadge(t.Status)
+			title := strings.TrimSpace(t.IssueTitle)
+			if title != "" {
+				title = truncateString(title, 60)
+				fmt.Fprintf(&plain, "  %s %s [%s] %s — %s\n", badge, tag, t.Status, t.Agent, title)
+				fmt.Fprintf(&html, "<li>%s %s [%s] %s &mdash; %s</li>",
+					badge, matrix.FormatCode(tag), matrix.EscapeHTML(t.Status), matrix.FormatCode(t.Agent), matrix.EscapeHTML(title))
 			} else {
-				fmt.Fprintf(&html, "<li>%s [%s] (%s)</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Agent))
+				fmt.Fprintf(&plain, "  %s %s [%s] %s\n", badge, tag, t.Status, t.Agent)
+				fmt.Fprintf(&html, "<li>%s %s [%s] %s</li>",
+					badge, matrix.FormatCode(tag), matrix.EscapeHTML(t.Status), matrix.FormatCode(t.Agent))
 			}
 		}
 		html.WriteString("</ul>")
 	}
-
-	if len(st.RecentTasks) > 0 {
-		plain.WriteString("Recent:\n")
-		html.WriteString("Recent:<ul>")
-		count := 0
-		for _, t := range st.RecentTasks {
-			if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
-				continue
-			}
-			if count >= 5 {
-				break
-			}
-			count++
-			prPart := ""
-			htmlPR := ""
-			if t.PRNumber > 0 && t.PRURL != "" {
-				prPart = fmt.Sprintf(" PR #%d", t.PRNumber)
-				htmlPR = " " + matrix.FormatLink(t.PRURL, fmt.Sprintf("PR #%d", t.PRNumber))
-			}
-			fmt.Fprintf(&plain, "- %s [%s]%s\n", taskTag(t), t.Status, prPart)
-			if t.ShortID > 0 {
-				fmt.Fprintf(&html, "<li>%s %s [%s]%s</li>", matrix.FormatBold(fmt.Sprintf("#%d", t.ShortID)), matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
-			} else {
-				fmt.Fprintf(&html, "<li>%s [%s]%s</li>", matrix.FormatCode(t.ID), matrix.EscapeHTML(t.Status), htmlPR)
-			}
-		}
-		html.WriteString("</ul>")
-	}
-
-	fmt.Fprintf(&plain, "System: %s\n", st.ActivitySummary)
-	fmt.Fprintf(&html, "System: %s<br>", matrix.EscapeHTML(st.ActivitySummary))
+	fmt.Fprintf(&plain, "\n系统：%s", st.ActivitySummary)
+	fmt.Fprintf(&html, "<p><strong>系统：</strong>%s", matrix.EscapeHTML(st.ActivitySummary))
 	if st.ShutdownPending {
-		fmt.Fprintf(&plain, "Power: shutdown in %ds (!shutdown cancel to abort)\n", st.ShutdownRemainingSec)
-		fmt.Fprintf(&html, "Power: <b>shutdown in %ds</b> (send %s to abort)", st.ShutdownRemainingSec, matrix.FormatCode("!shutdown cancel"))
+		fmt.Fprintf(&plain, "\n电源守卫 (Power)：将于 %ds 后关机（!shutdown cancel 可取消）", st.ShutdownRemainingSec)
+		fmt.Fprintf(&html, "<br><strong>电源守卫 (Power)：</strong>将于 %ds 后关机（%s 可取消）", st.ShutdownRemainingSec, matrix.FormatCode("!shutdown cancel"))
 	} else if st.ShutdownWhenIdle {
-		plain.WriteString("Power: auto-shutdown armed when idle\n")
-		html.WriteString("Power: <b>auto-shutdown armed when idle</b>")
+		plain.WriteString("\n电源守卫 (Power)：已预约在任务空闲后关机（!shutdown cancel 可取消）")
+		fmt.Fprintf(&html, "<br><strong>电源守卫 (Power)：</strong>已预约在任务空闲后关机（%s 可取消）", matrix.FormatCode("!shutdown cancel"))
 	}
-	return strings.TrimSpace(plain.String()), html.String()
+	html.WriteString("</p>")
+	return plain.String(), html.String()
 }
 
 func formatTaskDetailMessage(det *ipc.TaskDetailResponse) (string, string) {
 	t := det.Task
 	tag := taskTag(t)
+	badge := statusBadge(t.Status)
 	var plain, html strings.Builder
-	fmt.Fprintf(&plain, "Task %s (%s)\nRepo: %s #%d — %s\nAgent: %s\nBranch: %s -> %s\n",
-		tag, t.Status, t.Repo, t.IssueNumber, t.IssueTitle, t.Agent, t.Branch, t.BaseBranch)
-	fmt.Fprintf(&html, "<b>Task %s</b> [%s]<br>Repo: %s #%d — %s<br>Agent: %s<br>Branch: %s → %s<br>",
-		matrix.EscapeHTML(tag), matrix.EscapeHTML(t.Status), matrix.EscapeHTML(t.Repo), t.IssueNumber,
-		matrix.EscapeHTML(t.IssueTitle), matrix.FormatCode(t.Agent), matrix.FormatCode(t.Branch), matrix.FormatCode(t.BaseBranch))
+
+	fmt.Fprintf(&plain, "%s 任务 %s [%s]\n", badge, tag, t.Status)
+	fmt.Fprintf(&html, "%s <strong>任务 %s</strong> [%s]<br>", badge, matrix.EscapeHTML(tag), matrix.EscapeHTML(t.Status))
+
+	if t.IssueNumber > 0 {
+		fmt.Fprintf(&plain, "仓库：%s #%d — %s\n", t.Repo, t.IssueNumber, t.IssueTitle)
+		fmt.Fprintf(&html, "仓库：%s #%d &mdash; %s<br>", matrix.FormatCode(t.Repo), t.IssueNumber, matrix.EscapeHTML(t.IssueTitle))
+		if t.IssueURL != "" {
+			fmt.Fprintf(&plain, "Issue：%s\n", t.IssueURL)
+			fmt.Fprintf(&html, "Issue：%s<br>", matrix.FormatLink(t.IssueURL, fmt.Sprintf("#%d", t.IssueNumber)))
+		}
+	} else {
+		fmt.Fprintf(&plain, "仓库：%s（自由任务）— %s\n", t.Repo, t.IssueTitle)
+		fmt.Fprintf(&html, "仓库：%s（自由任务）&mdash; %s<br>", matrix.FormatCode(t.Repo), matrix.EscapeHTML(t.IssueTitle))
+	}
+
+	agentText := t.Agent
+	if t.Model != "" {
+		agentText += " / " + t.Model
+	}
+	fmt.Fprintf(&plain, "Agent：%s\n分支：%s → %s\n", agentText, t.Branch, t.BaseBranch)
+	fmt.Fprintf(&html, "Agent：%s<br>分支：%s → %s<br>", matrix.FormatCode(agentText), matrix.FormatCode(t.Branch), matrix.FormatCode(t.BaseBranch))
 	if t.SessionID != "" {
-		fmt.Fprintf(&plain, "Session: %s\n", t.SessionID)
-		fmt.Fprintf(&html, "Session: %s<br>", matrix.FormatCode(t.SessionID))
+		fmt.Fprintf(&plain, "Session：%s\n", t.SessionID)
+		fmt.Fprintf(&html, "Session：%s<br>", matrix.FormatCode(t.SessionID))
 	}
 	if t.AutoShutdown {
-		plain.WriteString("Auto-shutdown: armed\n")
-		html.WriteString("Auto-shutdown: <b>armed</b><br>")
+		plain.WriteString("自动关机：已预约\n")
+		html.WriteString("自动关机：<strong>已预约</strong><br>")
 	}
 	if t.PRURL != "" {
-		fmt.Fprintf(&plain, "PR: %s\n", t.PRURL)
-		fmt.Fprintf(&html, "PR: %s<br>", matrix.FormatLink(t.PRURL, fmt.Sprintf("#%d", t.PRNumber)))
+		fmt.Fprintf(&plain, "PR：%s\n", t.PRURL)
+		fmt.Fprintf(&html, "PR：%s<br>", matrix.FormatLink(t.PRURL, fmt.Sprintf("#%d", t.PRNumber)))
 	}
 	if t.DiffStat != "" {
-		fmt.Fprintf(&plain, "Diff: %s\n", t.DiffStat)
-		fmt.Fprintf(&html, "Diff: %s<br>", matrix.FormatCode(t.DiffStat))
+		fmt.Fprintf(&plain, "Diff：%s\n", t.DiffStat)
+		fmt.Fprintf(&html, "Diff：%s<br>", matrix.FormatCode(t.DiffStat))
 	}
 	if t.LastError != "" {
-		fmt.Fprintf(&plain, "Error: %s\n", t.LastError)
-		fmt.Fprintf(&html, "Error: %s<br>", matrix.EscapeHTML(t.LastError))
+		fmt.Fprintf(&plain, "错误：%s\n", t.LastError)
+		fmt.Fprintf(&html, "错误：%s<br>", matrix.EscapeHTML(t.LastError))
 	}
 	return strings.TrimSpace(plain.String()), html.String()
 }
@@ -246,7 +250,10 @@ func truncateString(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "..."
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max] + "…"
 }
 
 func readLastLines(path string, n int) ([]string, error) {

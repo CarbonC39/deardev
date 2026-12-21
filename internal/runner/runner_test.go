@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 func writeFakeScript(t *testing.T, dir, name, body string) string {
@@ -582,274 +583,8 @@ sleep 30
 	}
 }
 
-func TestPromptBuildersEnglish(t *testing.T) {
-	full := BuildInitialPrompt(InitialPromptInput{
-		Repo:        "CarbonC/deardev",
-		IssueNumber: 12,
-		IssueTitle:  "Add runner package",
-		IssueURL:    "https://github.com/CarbonC/deardev/issues/12",
-		IssueBody:   "Please implement internal/runner cleanly.",
-		Comments: []CommentContext{
-			{ID: 101, Author: "alice", CreatedAt: "2026-12-01T00:00:00Z", Body: "Use Process Group SIGINT->SIGTERM->SIGKILL.", Role: "approved"},
-			{ID: 100, Author: "bob", CreatedAt: "2026-11-30T23:00:00Z", Body: "Any constraints?"},
-		},
-		Branch:           "deardev/issue-12",
-		BaseBranch:       "main",
-		DocsManifestPath: ".deardev-docs/CONTEXT_MANIFEST.md",
-		DocFiles:         []string{".deardev-docs/spec.md"},
-		AutoShutdownHint: true,
-	})
-
-	for _, want := range []string{
-		"CarbonC/deardev",
-		"#12 Add runner package",
-		"## Issue",
-		"## Comments",
-		"### @alice (approved)",
-		"### @bob",
-		"## Reference Docs",
-		".deardev-docs/CONTEXT_MANIFEST.md",
-		".deardev-docs/spec.md",
-		"Do not commit `.deardev-docs`.",
-		"## Instructions",
-		"Closes #12",
-		"`deardev/issue-12`",
-		"`main`",
-	} {
-		if !strings.Contains(full, want) {
-			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, full)
-		}
-	}
-	if strings.Contains(full, "## Approved Plan") {
-		t.Errorf("BuildInitialPrompt should not split ## Approved Plan:\n%s", full)
-	}
-	if strings.Contains(full, "deardev shutdown") {
-		t.Errorf("BuildInitialPrompt should not nudge agent to run shutdown:\n%s", full)
-	}
-
-	minimal := BuildInitialPrompt(InitialPromptInput{
-		Repo:       "CarbonC/deardev",
-		Branch:     "feat/x",
-		BaseBranch: "main",
-	})
-	for _, unwanted := range []string{
-		"## Issue",
-		"## Approved Plan",
-		"## Comments",
-		"## Reference Docs",
-		"deardev shutdown",
-	} {
-		if strings.Contains(minimal, unwanted) {
-			t.Errorf("minimal BuildInitialPrompt should omit %q:\n%s", unwanted, minimal)
-		}
-	}
-
-	rework := BuildReworkPrompt(
-		"deardev/issue-12",
-		"main",
-		[]ReviewCommentContext{
-			{Author: "reviewer", Path: "internal/runner/runner.go", Line: 88, State: "CHANGES_REQUESTED", Body: "Handle ESRCH cleanly."},
-		},
-		"Please also add a test for resume.",
-		[]string{".deardev-docs/review-notes.md"},
-	)
-	for _, want := range []string{
-		"deardev/issue-12",
-		"main",
-		"## Review Feedback",
-		"`internal/runner/runner.go:88` @reviewer: Handle ESRCH cleanly.",
-		"## Additional Notes",
-		"Please also add a test for resume.",
-		"## New Reference Docs",
-		".deardev-docs/review-notes.md",
-	} {
-		if !strings.Contains(rework, want) {
-			t.Errorf("BuildReworkPrompt missing %q in:\n%s", want, rework)
-		}
-	}
-
-	supWithDocs := BuildSupplementPrompt("steer", []string{"  Focus on unit tests first. ", "", "Avoid extra deps."}, []string{".deardev-docs/extra.txt"})
-	wantWithDocs := "  Focus on unit tests first. \n\nAvoid extra deps.\n\n## New Reference Docs\n\n- `.deardev-docs/extra.txt`\n\nDo not commit `.deardev-docs`.\n"
-	if supWithDocs != wantWithDocs {
-		t.Errorf("BuildSupplementPrompt(steer, withDocs) =\n%q\nwant:\n%q", supWithDocs, wantWithDocs)
-	}
-	for _, kind := range []string{"append", "steer"} {
-		supPlain := BuildSupplementPrompt(kind, []string{"  Keep changes minimal. ", "  ", "Add regression test.\n"}, nil)
-		wantPlain := "  Keep changes minimal. \n\nAdd regression test.\n"
-		if supPlain != wantPlain {
-			t.Errorf("BuildSupplementPrompt(%s, noDocs) = %q, want %q", kind, supPlain, wantPlain)
-		}
-		for _, unwanted := range []string{"## Steering Update", "## Follow-up", "## Instructions", "## New Reference Docs"} {
-			if strings.Contains(supPlain, unwanted) {
-				t.Errorf("BuildSupplementPrompt(%s) should omit %q in:\n%s", kind, unwanted, supPlain)
-			}
-		}
-	}
-}
-
-func TestBuildSupplementPromptVerbatim(t *testing.T) {
-	codeBlock := "    func helper() int {\n        return 42\n    }\r\n\n"
-	bulletList := "  - nested bullet\n    - deeper bullet\n"
-
-	got := BuildSupplementPrompt("steer", []string{"", "   \t\r\n  ", codeBlock, " \n ", bulletList}, nil)
-	want := "    func helper() int {\n        return 42\n    }\n\n  - nested bullet\n    - deeper bullet\n"
-	if got != want {
-		t.Fatalf("BuildSupplementPrompt verbatim =\n%q\nwant:\n%q", got, want)
-	}
-
-	if empty := BuildSupplementPrompt("append", []string{"", "   ", "\t\r\n"}, []string{"  "}); empty != "" {
-		t.Fatalf("BuildSupplementPrompt(all whitespace) = %q, want empty", empty)
-	}
-
-	docsOnly := BuildSupplementPrompt("append", []string{"  \t\n"}, []string{".deardev-docs/spec.md"})
-	wantDocsOnly := "## New Reference Docs\n\n- `.deardev-docs/spec.md`\n\nDo not commit `.deardev-docs`.\n"
-	if docsOnly != wantDocsOnly {
-		t.Fatalf("BuildSupplementPrompt(docsOnly) =\n%q\nwant:\n%q", docsOnly, wantDocsOnly)
-	}
-
-	fallback, err := RenderSupplementPromptSource(TemplateSpec{Body: "", Literal: true}, "steer", []string{codeBlock}, nil)
-	if err != nil {
-		t.Fatalf("RenderSupplementPromptSource(empty template): %v", err)
-	}
-	wantFallback := "    func helper() int {\n        return 42\n    }\n"
-	if fallback != wantFallback {
-		t.Fatalf("RenderSupplementPromptSource(empty template) =\n%q\nwant:\n%q", fallback, wantFallback)
-	}
-
-	custom, err := RenderSupplementPromptSource(TemplateSpec{Body: "Update ({{.Kind}}):\n{{.Content}}\nItem0:\n{{index .Contents 0}}", Literal: true}, "steer", []string{codeBlock, bulletList}, nil)
-	if err != nil {
-		t.Fatalf("RenderSupplementPromptSource(custom): %v", err)
-	}
-	wantCustom := "Update (steer):\n    func helper() int {\n        return 42\n    }\n\n  - nested bullet\n    - deeper bullet\nItem0:\n    func helper() int {\n        return 42\n    }\n"
-	if custom != wantCustom {
-		t.Fatalf("RenderSupplementPromptSource(custom) =\n%q\nwant:\n%q", custom, wantCustom)
-	}
-}
-
-func TestUnifiedCommentsTemplatesAndFallback(t *testing.T) {
-	in := InitialPromptInput{
-		IssueTitle: "Unify comments",
-		IssueBody:  "Handle all comment roles cleanly.",
-		Comments: []CommentContext{
-			{ID: 1, Author: "alice", Body: "Approved plan body", Role: "approved"},
-			{ID: 2, Author: "bob", Body: "Regular discussion body"},
-			{ID: 3, Author: "carol", Body: "Selected comment body", Role: "selected"},
-			{ID: 4, Author: "", Body: "Anon selected body", Role: "selected"},
-		},
-	}
-
-	out := BuildInitialPrompt(in)
-	for _, want := range []string{
-		"## Comments",
-		"### @alice (approved)\nApproved plan body",
-		"### @bob\nRegular discussion body",
-		"### @carol (selected)\nSelected comment body",
-		"### (selected)\nAnon selected body",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("BuildInitialPrompt missing %q in:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "## Approved Plan") {
-		t.Errorf("unexpected ## Approved Plan in:\n%s", out)
-	}
-
-	renderedPlan, err := RenderInitialPromptSource(TemplateSpec{Body: "PLAN:\n{{.ApprovedPlan}}", Literal: true}, in)
-	if err != nil {
-		t.Fatalf("render ApprovedPlan: %v", err)
-	}
-	for _, want := range []string{"### @alice (approved)", "Approved plan body", "### @carol (selected)", "Selected comment body", "### (selected)", "Anon selected body"} {
-		if !strings.Contains(renderedPlan, want) {
-			t.Errorf("ApprovedPlan missing %q in:\n%s", want, renderedPlan)
-		}
-	}
-	if strings.Contains(renderedPlan, "Regular discussion body") {
-		t.Errorf("ApprovedPlan should exclude regular comments:\n%s", renderedPlan)
-	}
-
-	renderedGoal, err := RenderInitialPromptSource(TemplateSpec{Body: "{{.Goal}}", Literal: true}, in)
-	if err != nil {
-		t.Fatalf("render Goal: %v", err)
-	}
-	for _, body := range []string{"Approved plan body", "Regular discussion body", "Selected comment body", "Anon selected body"} {
-		if count := strings.Count(renderedGoal, body); count != 1 {
-			t.Errorf("Goal should contain %q once, got %d in:\n%s", body, count, renderedGoal)
-		}
-	}
-
-	// Backwards-compatible fallback when Comments is empty: deduplicates by non-zero ID
-	// and preserves approved role without duplicating in Goal or BuildInitialPrompt.
-	legacy := InitialPromptInput{
-		IssueTitle: "Legacy fallback",
-		IssueBody:  "Body",
-		SolutionComments: []CommentContext{
-			{ID: 10, Author: "alice", Body: "Pinned solution"},
-		},
-		AllComments: []CommentContext{
-			{ID: 10, Author: "alice", Body: "Pinned solution"},
-			{ID: 11, Author: "bob", Body: "Extra note"},
-			{ID: 0, Author: "anon", Body: "Zero ID one"},
-			{ID: 0, Author: "anon", Body: "Zero ID two"},
-		},
-	}
-	legacyPrompt := BuildInitialPrompt(legacy)
-	if strings.Count(legacyPrompt, "Pinned solution") != 1 {
-		t.Fatalf("expected Pinned solution once in legacy prompt:\n%s", legacyPrompt)
-	}
-	if !strings.Contains(legacyPrompt, "### @alice (approved)") || !strings.Contains(legacyPrompt, "### @bob\nExtra note") {
-		t.Fatalf("unexpected legacy prompt comments:\n%s", legacyPrompt)
-	}
-	if !strings.Contains(legacyPrompt, "Zero ID one") || !strings.Contains(legacyPrompt, "Zero ID two") {
-		t.Fatalf("zero-ID comments should not be deduplicated:\n%s", legacyPrompt)
-	}
-	legacyGoal, err := RenderInitialPromptSource(TemplateSpec{Body: "{{.Goal}}", Literal: true}, legacy)
-	if err != nil {
-		t.Fatalf("render legacy Goal: %v", err)
-	}
-	if strings.Count(legacyGoal, "Pinned solution") != 1 {
-		t.Fatalf("expected Pinned solution once in legacy Goal:\n%s", legacyGoal)
-	}
-
-	// Custom supplement template still receives Kind.
-	supTmpl, err := RenderSupplementPromptSource(TemplateSpec{Body: "{{.Kind}}: {{.Content}}", Literal: true}, "steer", []string{"Focus"}, nil)
-	if err != nil || supTmpl != "steer: Focus\n" {
-		t.Fatalf("RenderSupplementPromptSource = %q, %v", supTmpl, err)
-	}
-}
-
-func TestCustomPromptTemplatesAndLiveCodexInject(t *testing.T) {
+func TestLiveCodexInjectAndSessionCallback(t *testing.T) {
 	tmp := t.TempDir()
-	tmplFile := filepath.Join(tmp, "foreman.tmpl")
-	if err := os.WriteFile(tmplFile, []byte("你是包工头，工作目录={{.WorktreePath}}，文档={{.Docs}}，目标={{.Goal}}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	rendered, err := RenderInitialPrompt(tmplFile, InitialPromptInput{
-		Repo:         "cc/demo",
-		IssueNumber:  9,
-		IssueTitle:   "Refactor auth",
-		IssueBody:    "Split token logic.",
-		Branch:       "deardev/issue-9",
-		BaseBranch:   "main",
-		WorktreePath: "/tmp/wt-9",
-		DocFiles:     []string{".deardev-docs/spec.md"},
-	})
-	if err != nil {
-		t.Fatalf("RenderInitialPrompt(file): %v", err)
-	}
-	for _, want := range []string{"你是包工头", "工作目录=/tmp/wt-9", "文档=.deardev-docs/spec.md", "Refactor auth", "Split token logic."} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("rendered template missing %q:\n%s", want, rendered)
-		}
-	}
-
-	if err := ValidateTemplate(tmplFile); err != nil {
-		t.Fatalf("ValidateTemplate(valid): %v", err)
-	}
-	if err := ValidateTemplate("broken {{.Unclosed"); err == nil {
-		t.Fatal("expected error for invalid template syntax")
-	}
-
 	// Test CodexRunner.Inject (`codex queue`).
 	queueArgsFile := filepath.Join(tmp, "queue-args.txt")
 	fakeCodex := writeFakeScript(t, tmp, "codex", fmt.Sprintf("printf '%%s\\n' \"$@\" > %q\n", queueArgsFile))
@@ -896,23 +631,6 @@ sleep 5
 	_, _ = proc.Wait()
 }
 
-func TestTemplateSourceRejectsUnsafeFiles(t *testing.T) {
-	dir := t.TempDir()
-	fifo := filepath.Join(dir, "blocked.tmpl")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	oversized := filepath.Join(dir, "large.tmpl")
-	if err := os.WriteFile(oversized, make([]byte, (1<<20)+1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{dir, fifo, oversized} {
-		if _, err := LoadTemplateSource(path); err == nil {
-			t.Errorf("read invalid template %q", path)
-		}
-	}
-}
-
 func TestAgySpillFileCleanup(t *testing.T) {
 	dir := t.TempDir()
 	prompt := strings.Repeat("x", maxArgvPromptBytes+1)
@@ -939,7 +657,10 @@ func TestAgySpillFileCleanup(t *testing.T) {
 	check()
 }
 
-func TestRunnerAndCodexQueueFilterDaemonCredentials(t *testing.T) {
+func TestRunnerAndCodexQueueEnvironment(t *testing.T) {
+	t.Setenv("EDITOR", "vim")
+	t.Setenv("VISUAL", "nano")
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
 	t.Setenv("FORGEJO_TOKEN", "secret")
 	t.Setenv("MATRIX_ACCESS_TOKEN", "secret")
 	t.Setenv("CUSTOM_FORGEJO_TOKEN", "secret")
@@ -949,9 +670,31 @@ func TestRunnerAndCodexQueueFilterDaemonCredentials(t *testing.T) {
 	script := writeFakeScript(t, dir, "codex", `
 test -z "${FORGEJO_TOKEN+x}${MATRIX_ACCESS_TOKEN+x}${CUSTOM_FORGEJO_TOKEN+x}"
 test "$OTHER" = keep
+test "$EDITOR" = false
+test "$VISUAL" = false
+test "$GIT_TERMINAL_PROMPT" = 0
+if [ "${1:-}" != queue ]; then
+	test "$DEARDEV_SOCKET" = /tmp/deardev.sock
+	test "$DEARDEV_TASK_ID" = task-42
+	test "$DEARDEV_TASK_TOKEN" = task-token
+	test "$DEARDEV_REPO" = owner/repo
+	test "$DEARDEV_ISSUE_URL" = https://forge.example/owner/repo/issues/42
+fi
 `)
 	r := NewCodexRunner(CodexOptions{Bin: script})
-	proc, err := r.Start(ctx, RunRequest{WorktreePath: dir, Prompt: "test", ExtraEnv: []string{"FORGEJO_TOKEN=extra"}})
+	proc, err := r.Start(ctx, RunRequest{
+		WorktreePath: dir,
+		Prompt:       "test",
+		ExtraEnv: []string{
+			"FORGEJO_TOKEN=extra",
+			"EDITOR=emacs",
+			"DEARDEV_SOCKET=/tmp/deardev.sock",
+			"DEARDEV_TASK_ID=task-42",
+			"DEARDEV_TASK_TOKEN=task-token",
+			"DEARDEV_REPO=owner/repo",
+			"DEARDEV_ISSUE_URL=https://forge.example/owner/repo/issues/42",
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,40 +706,47 @@ test "$OTHER" = keep
 	}
 }
 
-func TestDispatchNoteAndLiteralTemplates(t *testing.T) {
-	in := InitialPromptInput{IssueTitle: "Fix tests", Note: "  Keep changes small\n    preserve indentation  "}
-	note := "Keep changes small\n    preserve indentation"
-	for _, tc := range []struct{ template, want string }{
-		{"", "Issue: Fix tests\n\n" + note + "\n\n## Instructions"},
-		{"README.md", "README.md\n\n" + note + "\n"},
-		{"{{.Note}}\n{{.Goal}}", note + "\nFix tests\n"},
-		{"{{.DefaultPrompt}}", "Issue: Fix tests\n\n" + note + "\n\n## Instructions"},
-		{"{{if .Note}} {{end}}{{.Goal}}", "Fix tests\n\n" + note + "\n"},
-	} {
-		got, err := RenderInitialPromptSource(TemplateSpec{Body: tc.template, Literal: true}, in)
-		if err != nil || !strings.HasPrefix(got, tc.want) || strings.Count(got, note) != 1 || strings.Contains(got, "## Dispatch Note") {
-			t.Errorf("%q rendered %q, %v", tc.template, got, err)
-		}
-	}
-}
+func TestTriggerPrompts(t *testing.T) {
+	issue := BuildIssueTriggerPrompt(IssueTriggerInput{
+		Repo: "owner/repo", IssueNumber: 42, IssueURL: "https://forge.example/owner/repo/issues/42",
+		Branch: "deardev/issue-42", BaseBranch: "main", WorktreePath: "/tmp/issue-42",
+		Note: "  Keep the tests.\n    Preserve indentation.  ", AutoShutdownHint: "Shutdown is armed.",
+	})
+	freeform := BuildFreeformTriggerPrompt(FreeformTriggerInput{
+		Repo: "owner/repo", Branch: "deardev/freeform", BaseBranch: "develop",
+		WorktreePath: "/tmp/freeform", Goal: "Document setup.",
+	})
+	review := BuildReviewEventPrompt(10, "https://forge.example/owner/repo/pulls/10", "@alice")
 
-func TestValidateTemplateForKind(t *testing.T) {
-	for kind, body := range map[string]string{"initial": "README.md", "rework": "{{(index .ReviewItems 0).Body}}", "supplement": "{{index .Contents 0}}"} {
-		if err := ValidateTemplateForKind(kind, body, true); err != nil {
-			t.Errorf("%s: %v", kind, err)
-		}
-	}
-	for _, tc := range []struct{ kind, body string }{
-		{"invalid", "hello"},
-		{"initial", "{{.Reviews}}"},
-		{"rework", "{{if .Note}}{{.Unknown}}{{end}}"},
-		{"supplement", "{{if not .Content}}text{{end}}"},
-		{"initial", `{{printf "%1100000s" "x"}}`},
-		{"initial", `{{define "r"}}{{template "r"}}{{end}}{{template "r"}}`},
-		{"initial", `{{printf "%*s" 100 "x"}}`},
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		want   []string
+	}{
+		{"issue", issue, []string{
+			"owner/repo", "Issue #42: https://forge.example/owner/repo/issues/42",
+			"deardev/issue-42 (base main)", "/tmp/issue-42", "Keep the tests.\n    Preserve indentation.",
+			"Shutdown is armed.", "deardev skill", "deardev fj", "deardev fj-api", "deardev fj-download",
+			"deardev doc pull", "deardev mx send", "deardev mx ask", "deardev mx done", "deardev shutdown",
+		}},
+		{"freeform", freeform, []string{
+			"owner/repo", "deardev/freeform (base develop)", "/tmp/freeform", "Document setup.",
+			"deardev skill", "deardev fj", "deardev doc pull", "deardev mx ask", "deardev mx done", "deardev shutdown",
+		}},
+		{"review", review, []string{
+			"PR #10", "https://forge.example/owner/repo/pulls/10", "REQUEST_CHANGES from @alice",
+			"deardev skill", "deardev fj", "deardev fj-api", "deardev mx done", "deardev mx ask",
+		}},
 	} {
-		if err := ValidateTemplateForKind(tc.kind, tc.body, true); err == nil {
-			t.Errorf("accepted invalid %s template %q", tc.kind, tc.body)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			for _, want := range tc.want {
+				if !strings.Contains(tc.prompt, want) {
+					t.Errorf("prompt missing %q: %s", want, tc.prompt)
+				}
+			}
+		})
+	}
+	if strings.Contains(BuildIssueTriggerPrompt(IssueTriggerInput{}), "Note:") || strings.Contains(review, "@@") {
+		t.Fatal("unexpected optional note or doubled reviewer prefix")
 	}
 }

@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/docs"
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
@@ -24,6 +26,7 @@ import (
 	"craft.lomia.uk/CarbonC/deardev/internal/orchestrator"
 	"craft.lomia.uk/CarbonC/deardev/internal/power"
 	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/skill"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
@@ -33,12 +36,28 @@ var (
 )
 
 func main() {
+	if err := newRootCmd().Execute(); err != nil {
+		var exit commandExit
+		if errors.As(err, &exit) {
+			if exit.message != "" {
+				fmt.Fprintln(os.Stderr, exit.message)
+			}
+			os.Exit(exit.code)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
-		Use:          "deardev",
-		Short:        "Clean Forgejo-driven AI coding workflow CLI and daemon",
-		Long:         "deardev connects Forgejo issues/PRs, Google Docs (via rclone), isolated git worktrees, " + runner.FormatDriverList("/") + " runners, Matrix ops notifications/commands, and activity-aware safe shutdown.",
-		Version:      version,
-		SilenceUsage: true,
+		Use:              "deardev",
+		Short:            "Clean Forgejo-driven AI coding workflow CLI and daemon",
+		Long:             "deardev connects Forgejo issues/PRs, Google Docs (via rclone), isolated git worktrees, " + runner.FormatDriverList("/") + " runners, Matrix ops notifications/commands, and activity-aware safe shutdown.",
+		Version:          version,
+		SilenceUsage:     true,
+		SilenceErrors:    true,
+		TraverseChildren: true,
 	}
 
 	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", config.DefaultConfigPath(), "path to deardev config.toml")
@@ -48,7 +67,8 @@ func main() {
 		newStatusCmd(),
 		newLogsCmd(),
 		newRunCmd(),
-		newReworkCmd(),
+		newNewCmd(),
+		newFreshCmd(),
 		newAppendCmd(),
 		newSteerCmd(),
 		newStopCmd(),
@@ -58,22 +78,26 @@ func main() {
 		newIssueCmd(),
 		newShutdownCmd(),
 		newDoctorCmd(),
-		newConfigCmd(),
-		newRepoCmd(),
-		newTemplateCmd(),
+		newMXCmd(),
+		newFJCmd(),
+		newFJAPICmd(),
+		newFJDownloadCmd(),
+		newSkillCmd(),
 	)
 
-	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
-	}
+	return rootCmd
 }
 
 func loadConfig() (*config.Config, error) {
-	cfg, err := config.LoadBase(cfgPath)
+	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("load config %s: %w", cfgPath, err)
 	}
 	return cfg, nil
+}
+
+func stateDBPath(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "state.db")
 }
 
 func newIPCClient(cfg *config.Config) *ipc.Client {
@@ -89,7 +113,7 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("config path: %w", err)
 			}
-			cfg, err := config.LoadBase(path)
+			cfg, err := config.Load(path)
 			if err != nil {
 				return err
 			}
@@ -161,46 +185,34 @@ func newStatusCmd() *cobra.Command {
 				return fmt.Errorf("query daemon status (is `deardev daemon` running?): %w", err)
 			}
 			if asJSON {
-				enc := json.NewEncoder(os.Stdout)
+				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
 				return enc.Encode(st)
 			}
 
-			fmt.Printf("Active tasks (%d):\n", len(st.ActiveTasks))
-			if len(st.ActiveTasks) == 0 {
-				fmt.Println("  (none)")
-			}
-			for _, t := range st.ActiveTasks {
-				fmt.Printf("  #%-4d %-24s %-8s %-10s %s#%d  %s\n", t.ShortID, t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, t.IssueTitle)
-			}
-
-			fmt.Printf("\nRecent tasks:\n")
-			shown := 0
-			for _, t := range st.RecentTasks {
-				if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
-					continue
-				}
-				shown++
-				pr := ""
-				if t.PRNumber > 0 {
-					pr = fmt.Sprintf(" PR #%d", t.PRNumber)
-				}
-				fmt.Printf("  #%-4d %-24s %-8s %-10s %s#%d%s\n", t.ShortID, t.ID, t.Status, t.Agent, t.Repo, t.IssueNumber, pr)
-				if shown >= 8 {
-					break
+			out := cmd.OutOrStdout()
+			for _, group := range []struct {
+				label string
+				tasks []*store.Task
+			}{{"Active", st.ActiveTasks}, {"Waiting", st.WaitingTasks}, {"Recent", st.RecentTasks}} {
+				fmt.Fprintf(out, "%s tasks (%d)\n", group.label, len(group.tasks))
+				for _, task := range group.tasks {
+					target := task.Repo
+					if task.IssueNumber > 0 {
+						target += fmt.Sprintf("#%d", task.IssueNumber)
+					}
+					fmt.Fprintf(out, "  #%-4d %-24s %-8s %-10s %s  %s\n",
+						task.ShortID, task.ID, task.Status, task.Agent, target, task.IssueTitle)
 				}
 			}
-			if shown == 0 {
-				fmt.Println("  (none)")
-			}
-
-			fmt.Printf("\nSystem: %s\n", st.ActivitySummary)
-			if st.ShutdownPending {
-				fmt.Printf("Power:  SHUTDOWN IN %ds (run `deardev shutdown --cancel` to abort)\n", st.ShutdownRemainingSec)
-			} else if st.ShutdownWhenIdle {
-				fmt.Println("Power:  auto-shutdown armed when idle")
-			} else {
-				fmt.Println("Power:  normal")
+			fmt.Fprintf(out, "\nSystem: %s\n", st.ActivitySummary)
+			switch {
+			case st.ShutdownPending:
+				fmt.Fprintf(out, "Power: shutdown in %ds (run deardev shutdown --cancel to abort)\n", st.ShutdownRemainingSec)
+			case st.ShutdownWhenIdle:
+				fmt.Fprintln(out, "Power: shutdown armed when idle")
+			default:
+				fmt.Fprintln(out, "Power: no shutdown pending")
 			}
 			return nil
 		},
@@ -280,11 +292,11 @@ func followFile(path string) error {
 }
 
 func newRunCmd() *cobra.Command {
-	var agent, model, tmpl, note, noteFile string
-	var allComments, autoShutdown bool
+	var agent, model, note, noteFile string
+	var autoShutdown bool
 	cmd := &cobra.Command{
-		Use:   "run <repo#issue | forgejo-issue-or-comment-url>",
-		Short: "Dispatch a Forgejo issue (or specific solution comment URL) to an agent",
+		Use:   "run <repo#issue | forgejo-issue-url>",
+		Short: "Dispatch an open Forgejo issue to an agent",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dispatchNote := note
@@ -315,12 +327,9 @@ func newRunCmd() *cobra.Command {
 			resp, err := newIPCClient(cfg).RunTask(ctx, ipc.RunTaskRequest{
 				Repo:         parsed.Repo,
 				IssueNumber:  parsed.IssueNumber,
-				CommentID:    parsed.CommentID,
 				Agent:        agent,
 				Model:        model,
-				Template:     tmpl,
-				Note:         dispatchNote,
-				AllComments:  allComments,
+				Note:         parsed.NoteWithCommentFocus(dispatchNote),
 				AutoShutdown: autoShutdown,
 			})
 			if err != nil {
@@ -332,8 +341,6 @@ func newRunCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner ("+runner.FormatDriverList("|")+")")
 	cmd.Flags().StringVar(&model, "model", "", "override model name")
-	cmd.Flags().StringVarP(&tmpl, "template", "t", "", "prompt template preset name, file path, or inline template")
-	cmd.Flags().BoolVar(&allComments, "all-comments", false, "include the full issue comment thread")
 	cmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "allow agent-initiated shutdown for this task")
 	cmd.Flags().StringVar(&note, "note", "", "dispatch guidance")
 	cmd.Flags().StringVar(&noteFile, "note-file", "", "read dispatch guidance from a file or stdin (-)")
@@ -341,37 +348,54 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
-func newReworkCmd() *cobra.Command {
-	var fresh bool
+func newNewCmd() *cobra.Command {
 	var agent, model string
+	var autoShutdown bool
 	cmd := &cobra.Command{
-		Use:   "rework <task-id> [note...]",
-		Short: "Trigger rework on an existing task worktree (fetches new PR review comments)",
-		Args:  cobra.MinimumNArgs(1),
+		Use:   "new <repo> <goal...>",
+		Short: "Start a freeform task in a managed repository",
+		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig()
+			client, err := daemonClient()
 			if err != nil {
 				return err
 			}
-			note := strings.Join(args[1:], " ")
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-
-			resp, err := newIPCClient(cfg).ReworkTask(ctx, args[0], ipc.ReworkRequest{
-				Fresh: fresh,
-				Agent: agent,
-				Model: model,
-				Note:  note,
+			resp, err := client.NewTask(cmd.Context(), ipc.NewTaskRequest{
+				Repo: args[0], Goal: strings.Join(args[1:], " "), Agent: agent, Model: model, AutoShutdown: autoShutdown,
 			})
-			if err != nil {
-				return err
+			if err == nil {
+				fmt.Fprintln(cmd.OutOrStdout(), resp.Message)
 			}
-			fmt.Println(resp.Message)
-			return nil
+			return err
 		},
 	}
-	cmd.Flags().BoolVar(&fresh, "fresh", false, "start a fresh agent session in the existing worktree")
-	cmd.Flags().StringVar(&agent, "agent", "", "switch agent runner for rework ("+runner.FormatDriverList("|")+")")
+	cmd.Flags().StringVar(&agent, "agent", "", "override agent runner")
+	cmd.Flags().StringVar(&model, "model", "", "override model name")
+	cmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "arm safe shutdown after successful completion")
+	return cmd
+}
+
+func newFreshCmd() *cobra.Command {
+	var agent, model string
+	cmd := &cobra.Command{
+		Use:   "fresh <task-id> [note...]",
+		Short: "Start a fresh agent session in the existing worktree",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			resp, err := client.FreshTask(cmd.Context(), args[0], ipc.FreshRequest{
+				Agent: agent, Model: model, Note: strings.Join(args[1:], " "),
+			})
+			if err == nil {
+				fmt.Fprintln(cmd.OutOrStdout(), resp.Message)
+			}
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&agent, "agent", "", "switch agent runner")
 	cmd.Flags().StringVar(&model, "model", "", "override model name")
 	return cmd
 }
@@ -450,9 +474,10 @@ func newStopCmd() *cobra.Command {
 
 func newCleanupCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "cleanup <task-id>",
-		Short: "Remove the local worktree and artifacts for a finished task",
-		Args:  cobra.ExactArgs(1),
+		Use:     "clean <task-id>",
+		Aliases: []string{"cleanup"},
+		Short:   "Remove the local worktree and artifacts for a finished task",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
 			if err != nil {
@@ -483,8 +508,24 @@ func newDocCmd() *cobra.Command {
 		Short: "Export a Google Doc or Drive file as Markdown via rclone",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			auth := agentAuth()
+			if auth.TaskID != "" && auth.TaskToken != "" {
+				if remote != "" {
+					return errors.New("--remote is only available for standalone document pulls")
+				}
+				client, err := daemonClient()
+				if err != nil {
+					return err
+				}
+				resp, err := client.ToolDocPull(cmd.Context(), auth, ipc.ToolDocPullRequest{Ref: args[0], OutputPath: outPath})
+				if err == nil {
+					fmt.Fprintln(cmd.OutOrStdout(), resp.Path)
+				}
+				return err
+			}
+
 			opts := docs.DefaultFetcherOptions()
-			if cfg, err := loadOperationConfig(cmd.Context()); err == nil {
+			if cfg, err := loadConfig(); err == nil {
 				opts = cfg.Docs.FetcherOptions()
 			} else if cmd.Flags().Changed("config") || !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("load config %s: %w", cfgPath, err)
@@ -499,7 +540,7 @@ func newDocCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Exported: %s\n", finalPath)
+			fmt.Fprintf(cmd.OutOrStdout(), "Exported: %s\n", finalPath)
 			return nil
 		},
 	}
@@ -521,7 +562,7 @@ func newIssueCmd() *cobra.Command {
 		Use:   "new",
 		Short: "Draft a clean Forgejo issue in $EDITOR and submit it",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadOperationConfig(cmd.Context())
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -643,35 +684,45 @@ func newShutdownCmd() *cobra.Command {
 	var fromTask, afterTask string
 	cmd := &cobra.Command{
 		Use:   "shutdown",
+		Args:  cobra.NoArgs,
 		Short: "Check machine activity and safely power off (or arm shutdown-when-idle / after a task)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.LoadBase(cfgPath)
+			client, err := daemonClient()
 			if err != nil {
 				return err
+			}
+			auth := agentAuth()
+			taskID := fromTask
+			if taskID == "" {
+				taskID = auth.TaskID
+				if taskID != "" && auth.TaskToken == "" {
+					return ipc.ErrUnauthorized
+				}
 			}
 			req := ipc.ShutdownRequest{
 				WhenIdle:  whenIdle,
 				Cancel:    cancelFlag,
 				DryRun:    dryRun,
 				Force:     force,
-				FromTask:  fromTask,
+				FromTask:  taskID,
+				TaskToken: auth.TaskToken,
 				AfterTask: afterTask,
 				CallerPID: os.Getpid(),
 				Source:    "cli",
 			}
-			if fromTask != "" {
-				req.Source = "agent:" + fromTask
+			if taskID != "" {
+				req.Source = "agent:" + taskID
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 
 			// Try talking to running daemon first.
-			resp, err := newIPCClient(cfg).Shutdown(ctx, req)
+			resp, err := client.Shutdown(ctx, req)
 			if err == nil {
-				fmt.Println(resp.Message)
+				fmt.Fprintln(cmd.OutOrStdout(), resp.Message)
 				for _, r := range resp.Reasons {
-					fmt.Printf("  - %s\n", r)
+					fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", r)
 				}
 				if (!resp.Accepted || (resp.Busy && !resp.ArmedWhenIdle)) && !dryRun {
 					return errors.New("shutdown was not accepted")
@@ -681,11 +732,11 @@ func newShutdownCmd() *cobra.Command {
 
 			// Only fall back to standalone mode when no daemon is listening on the socket.
 			// Never bypass a running daemon on HTTP errors or timeouts.
-			if !ipc.IsDaemonUnavailable(err) || whenIdle || cancelFlag || fromTask != "" || afterTask != "" {
-				return fmt.Errorf("cannot reach deardev daemon at %s: %w", cfg.SocketPath, err)
+			if !ipc.IsDaemonUnavailable(err) || whenIdle || cancelFlag || taskID != "" || afterTask != "" {
+				return fmt.Errorf("deardev daemon shutdown request: %w", err)
 			}
 
-			cfg, err = loadEffectiveConfig(ctx)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -705,7 +756,7 @@ func newShutdownCmd() *cobra.Command {
 				} else {
 					fmt.Println("Busy: shutdown would be blocked:")
 					for _, r := range report.Reasons {
-						fmt.Printf("  - %s\n", r)
+						fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", r)
 					}
 				}
 				return nil
@@ -715,7 +766,7 @@ func newShutdownCmd() *cobra.Command {
 			if !force && !report.Idle {
 				fmt.Println("Shutdown blocked:")
 				for _, r := range report.Reasons {
-					fmt.Printf("  - %s\n", r)
+					fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", r)
 				}
 				return errors.New("machine is busy")
 			}
@@ -736,7 +787,7 @@ func newShutdownCmd() *cobra.Command {
 				if !recheck.Idle {
 					fmt.Println("Shutdown aborted after grace period; activity detected:")
 					for _, r := range recheck.Reasons {
-						fmt.Printf("  - %s\n", r)
+						fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", r)
 					}
 					return errors.New("machine became busy during grace period")
 				}
@@ -755,6 +806,10 @@ func newShutdownCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&force, "force", false, "bypass activity checks")
 	cmd.Flags().StringVar(&fromTask, "from-task", "", "task ID when invoked by an AI agent")
 	cmd.Flags().StringVar(&afterTask, "after", "", "arm safe shutdown after the given task finishes and machine is idle")
+	cmd.MarkFlagsMutuallyExclusive("cancel", "when-idle", "dry-run", "force", "after")
+	cmd.MarkFlagsMutuallyExclusive("dry-run", "when-idle", "force", "after")
+	cmd.MarkFlagsMutuallyExclusive("force", "when-idle", "after")
+	cmd.MarkFlagsMutuallyExclusive("when-idle", "after")
 	return cmd
 }
 
@@ -774,31 +829,48 @@ func newDoctorCmd() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "[%s] %-16s %s\n", badge, name, detail)
 			}
 
-			cfg, cfgErr := loadEffectiveConfig(ctx)
+			cfg, cfgErr := loadConfig()
 			if cfgErr != nil {
 				check("on-disk config", false, fmt.Sprintf("%s (%v)", cfgPath, cfgErr))
 			} else {
 				check("on-disk config", true, fmt.Sprintf("%s (%d repos)", cfgPath, len(cfg.Repos)))
 			}
 
-			if base, err := config.LoadBase(cfgPath); err == nil {
-				if _, err := newIPCClient(base).Status(ctx); err == nil {
-					check("daemon", true, "reachable at "+base.SocketPath)
-				} else {
-					check("daemon", false, fmt.Sprintf("unreachable at %s (%v)", base.SocketPath, err))
-				}
-			}
-
-			rcloneBin := "rclone"
+			rcloneBin, fjBin := "rclone", "fj"
 			if cfgErr == nil {
-				rcloneBin = cfg.Docs.RcloneBin
+				rcloneBin, fjBin = cfg.Docs.RcloneBin, cfg.Forgejo.FJBin
 			}
-			for _, tool := range []struct{ label, bin string }{{"git", "git"}, {"rclone", rcloneBin}} {
+			for _, tool := range []struct{ label, bin string }{{"git", "git"}, {"rclone", rcloneBin}, {"fj", fjBin}} {
 				if p, err := exec.LookPath(tool.bin); err == nil {
 					check(tool.label, true, p)
 				} else {
 					check(tool.label, false, fmt.Sprintf("%s (%v)", tool.bin, err))
 				}
+			}
+
+			if cfgErr == nil {
+				fj := cfg.Forgejo
+				fjCtx := childenv.WithSecrets(ctx, fj.TokenEnv, cfg.Matrix.AccessTokenEnv)
+				identity, err := forgejo.RunFJ(fjCtx, forgejo.FJExecOptions{
+					Bin: fj.FJBin, Args: []string{"whoami"}, FallbackHost: cfg.ForgejoHost(),
+					DataDir: fj.FJDataDir, Timeout: 5 * time.Second,
+				})
+				switch {
+				case err != nil:
+					check("fj auth", false, err.Error())
+				case identity.ExitCode != 0:
+					check("fj auth", false, fmt.Sprintf("fj whoami exited with status %d", identity.ExitCode))
+				default:
+					check("fj auth", true, strings.TrimSpace(identity.Stdout))
+				}
+			}
+
+			if client, err := daemonClient(); err != nil {
+				check("daemon", false, err.Error())
+			} else if _, err := client.Status(ctx); err != nil {
+				check("daemon", false, err.Error())
+			} else {
+				check("daemon", true, "socket reachable")
 			}
 
 			if info, err := power.CheckPoweroffPermission(ctx); err == nil {
@@ -807,8 +879,20 @@ func newDoctorCmd() *cobra.Command {
 				check("power", false, err.Error())
 			}
 
+			if home, err := os.UserHomeDir(); err != nil {
+				check("skill", false, err.Error())
+			} else {
+				installed, missing := skill.CheckInstalled(home)
+				for _, target := range installed {
+					check("skill "+target.Name, true, target.Dir)
+				}
+				for _, target := range missing {
+					check("skill "+target.Name, false, target.Dir)
+				}
+			}
+
 			if cfgErr != nil {
-				return nil
+				return cfgErr
 			}
 
 			for _, name := range runner.DriverNames() {
@@ -843,37 +927,6 @@ func newDoctorCmd() *cobra.Command {
 					} else {
 						check("rclone remote", false, fmt.Sprintf("%s not listed in `rclone listremotes`", want))
 					}
-				}
-			}
-
-			// Validate configured prompt templates.
-			checkTemplate := func(label, spec string) {
-				if strings.TrimSpace(spec) == "" {
-					return
-				}
-				resolved, err := cfg.ResolvePromptTemplate("", spec, "")
-				if err != nil {
-					check(label, false, err.Error())
-					return
-				}
-				if err := runner.ValidateTemplate(resolved); err != nil {
-					check(label, false, err.Error())
-				} else {
-					check(label, true, "valid template")
-				}
-			}
-			checkTemplate("prompt:initial", cfg.Prompts.Initial)
-			checkTemplate("prompt:rework", cfg.Prompts.Rework)
-			checkTemplate("prompt:supplement", cfg.Prompts.Supplement)
-			for name, spec := range cfg.Prompts.Presets {
-				checkTemplate("preset:"+name, spec)
-			}
-			for lbl, spec := range cfg.Forgejo.LabelTemplates {
-				checkTemplate("label:"+lbl, spec)
-			}
-			for _, r := range cfg.Repos {
-				if r.PromptTemplate != "" {
-					checkTemplate("repo:"+r.Name, r.PromptTemplate)
 				}
 			}
 
@@ -912,19 +965,6 @@ func newDoctorCmd() *cobra.Command {
 						check("forgejo", false, err.Error())
 					} else {
 						check("forgejo", true, fmt.Sprintf("authenticated as %s (%s)", user, cfg.Forgejo.URL))
-						for _, repo := range cfg.Repos {
-							label := "forgejo:" + repo.Name
-							if !config.BoolVal(repo.AutoCreatePR, true) {
-								check(label, true, "auto_create_pr disabled")
-								continue
-							}
-							owner, name, _ := strings.Cut(repo.Name, "/")
-							if err := client.CheckPRCapability(ctx, owner, name); err != nil {
-								check(label, false, err.Error())
-							} else {
-								check(label, true, "PR preflight passed")
-							}
-						}
 					}
 				}
 			}
@@ -951,7 +991,7 @@ func newGCCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "gc", Short: "Collect expired task artifacts", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.LoadBase(cfgPath)
+			cfg, err := config.Load(cfgPath)
 			if err != nil {
 				return err
 			}
@@ -964,7 +1004,7 @@ func newGCCmd() *cobra.Command {
 						return err
 					}
 					defer st.Close()
-					o, err := orchestrator.New(orchestrator.Options{BaseConfig: cfg, Store: st})
+					o, err := orchestrator.New(orchestrator.Options{Config: cfg, Store: st})
 					if err != nil {
 						return err
 					}

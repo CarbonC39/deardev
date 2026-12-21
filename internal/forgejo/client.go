@@ -814,13 +814,7 @@ func (c *Client) doJSONWithHeaders(ctx context.Context, method, path string, req
 	if err != nil {
 		return fmt.Errorf("create request %s %s: %w", method, path, err)
 	}
-	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "token "+c.token)
-	}
+	c.setAPIHeaders(req, reqBody != nil)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -849,6 +843,16 @@ func (c *Client) doJSONWithHeaders(ctx context.Context, method, path string, req
 		}
 	}
 	return nil
+}
+
+func (c *Client) setAPIHeaders(req *http.Request, hasBody bool) {
+	req.Header.Set("Accept", "application/json")
+	if hasBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "token "+c.token)
+	}
 }
 
 func readErrorSnippet(r io.Reader) string {
@@ -905,7 +909,7 @@ func (c *Client) CheckPRCapability(ctx context.Context, owner, repo string) erro
 	case !r.HasPullRequests:
 		return fmt.Errorf("repository %s/%s has pull requests disabled", owner, repo)
 	case !r.Permissions.Push:
-		return fmt.Errorf("Forgejo token/account lacks push permission on %s/%s (required for auto_create_pr; grant write access or set auto_create_pr = false)", owner, repo)
+		return fmt.Errorf("Forgejo token/account lacks push permission on %s/%s to create pull requests", owner, repo)
 	}
 	if r.OAuthScopes != "" {
 		for _, scope := range strings.FieldsFunc(r.OAuthScopes, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {

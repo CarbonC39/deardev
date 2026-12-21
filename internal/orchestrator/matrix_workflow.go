@@ -2,62 +2,171 @@ package orchestrator
 
 import (
 	"context"
-	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
-	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
-	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
-	"craft.lomia.uk/CarbonC/deardev/internal/store"
 	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
-func (o *Orchestrator) matrixRoomID() string {
-	if o.matrix != nil {
-		return o.matrix.RoomID()
+func (o *Orchestrator) ensureTaskThread(ctx context.Context, t *store.Task) error {
+	if o.matrix == nil || t.MatrixThreadID != "" {
+		return nil
 	}
-	return o.state.Load().Config.Matrix.RoomID
+	o.threadMu.Lock()
+	defer o.threadMu.Unlock()
+	latest, err := o.store.GetTask(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	if latest.MatrixThreadID != "" {
+		t.MatrixThreadID = latest.MatrixThreadID
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	heading := "📋 任务 " + taskTag(t)
+	summary := truncateString(strings.TrimSpace(t.IssueTitle), 140)
+	agentMeta := t.Agent
+	if t.Model != "" {
+		agentMeta += " / " + t.Model
+	}
+	var plain, html strings.Builder
+	plain.WriteString(heading)
+	html.WriteString(matrix.FormatBold(heading))
+	if summary != "" {
+		fmt.Fprintf(&plain, "\n%s", summary)
+		html.WriteString("<br>" + matrix.EscapeHTML(summary))
+	}
+	metaPlain := t.Repo
+	metaHTML := matrix.FormatCode(t.Repo)
+	if agentMeta != "" {
+		metaPlain += " · " + agentMeta
+		metaHTML += " · " + matrix.FormatCode(agentMeta)
+	}
+	if t.Branch != "" {
+		metaPlain += " · " + t.Branch
+		metaHTML += " · " + matrix.FormatCode(t.Branch)
+	}
+	fmt.Fprintf(&plain, "\n%s", metaPlain)
+	html.WriteString("<br>" + metaHTML)
+	if t.IssueURL != "" {
+		label := fmt.Sprintf("Issue #%d", t.IssueNumber)
+		fmt.Fprintf(&plain, "\n🔗 %s: %s", label, t.IssueURL)
+		html.WriteString("<br>🔗 " + matrix.FormatLink(t.IssueURL, label))
+	}
+	const hint = "💬 打开此 Thread 即可查看进度并直接回复对话"
+	plain.WriteString("\n" + hint)
+	html.WriteString("<br><em>" + matrix.EscapeHTML(hint) + "</em>")
+	event, err := o.matrix.SendHTML(ctx, plain.String(), html.String())
+	if err != nil {
+		return err
+	}
+	if event == "" {
+		return errors.New("Matrix returned an empty task card event ID")
+	}
+	ctx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer persistCancel()
+	o.taskMu.Lock()
+	err = o.store.SetTaskMatrixThread(ctx, t.ID, event)
+	o.taskMu.Unlock()
+	if err != nil {
+		return err
+	}
+	t.MatrixThreadID = event
+	return o.store.SaveMatrixRef(ctx, o.matrix.RoomID(), event, "task", t.ID)
 }
 
-func (o *Orchestrator) matrixReplyRef(ctx context.Context, eventID string) (*store.MatrixRef, error) {
-	if eventID == "" {
-		return nil, nil
+func (o *Orchestrator) sendTaskMessage(ctx context.Context, t *store.Task, replyTo, plain, html string) error {
+	return o.sendTaskMentionMessage(ctx, t, replyTo, plain, html, nil)
+}
+
+func (o *Orchestrator) sendTaskMentionMessage(ctx context.Context, t *store.Task, replyTo, plain, html string, mentions []string) error {
+	if o.matrix == nil {
+		return nil
 	}
-	ref, err := o.store.GetMatrixRef(ctx, o.matrixRoomID(), eventID)
+	if err := o.ensureTaskThread(ctx, t); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	event, err := o.matrix.SendInThreadMention(ctx, t.MatrixThreadID, replyTo, plain, html, mentions)
+	if err == nil && event != "" {
+		if refErr := o.store.SaveMatrixRef(ctx, o.matrix.RoomID(), event, "task", t.ID); refErr != nil {
+			o.logger.Printf("save Matrix reply reference for %s: %v", t.ID, refErr)
+		}
+	}
+	return err
+}
+
+func (o *Orchestrator) notifyTask(ctx context.Context, t *store.Task, plain, html string) {
+	if err := o.sendTaskMessage(context.WithoutCancel(ctx), t, "", plain, html); err != nil {
+		o.logger.Printf("send Matrix message for %s: %v", t.ID, err)
+	}
+}
+
+func (o *Orchestrator) notifyTaskMention(ctx context.Context, t *store.Task, plain, html string) {
+	if err := o.sendTaskMentionMessage(context.WithoutCancel(ctx), t, "", plain, html, o.primaryMentionUsers()); err != nil {
+		o.logger.Printf("send Matrix message for %s: %v", t.ID, err)
+	}
+}
+
+func (o *Orchestrator) matrixContext(ctx context.Context, msg matrix.IncomingMessage) (*store.Task, string, error) {
+	var t *store.Task
+	if msg.ThreadRootID != "" {
+		var err error
+		t, err = o.store.GetTaskByMatrixThread(ctx, msg.ThreadRootID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, "", err
+		}
+	}
+	if msg.ReplyToEventID == "" || o.matrix == nil {
+		return t, "", nil
+	}
+	ref, err := o.store.GetMatrixRef(ctx, o.matrix.RoomID(), msg.ReplyToEventID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return t, "", nil
 	}
-	return ref, err
+	if err != nil {
+		return t, "", err
+	}
+	if ref.Kind == "issue" {
+		return t, ref.Target, nil
+	}
+	if t == nil && ref.Kind == "task" {
+		t, err = o.store.GetTask(ctx, ref.Target)
+		return t, "", err
+	}
+	return t, "", nil
 }
 
-func (o *Orchestrator) applyMatrixReply(ctx context.Context, cmd *matrix.Command, ref *store.MatrixRef) error {
+func (o *Orchestrator) applyMatrixContext(ctx context.Context, cmd *matrix.Command, t *store.Task, issue string) error {
 	switch cmd.Kind {
-	case matrix.CmdLogs, matrix.CmdTask, matrix.CmdAppend, matrix.CmdSteer, matrix.CmdRework, matrix.CmdStop, matrix.CmdCleanup:
-		if ref == nil || ref.Kind != "task" {
-			if cmd.Target == "" {
-				return errors.New("provide a task ID or reply to a task message")
-			}
+	case matrix.CmdLogs, matrix.CmdTask, matrix.CmdSteer, matrix.CmdFresh, matrix.CmdStop, matrix.CmdClean:
+		if t == nil {
 			return nil
 		}
 		if cmd.Target != "" {
-			t, err := o.resolveTask(ctx, cmd.Target)
-			if err != nil || t.ID != ref.Target {
-				return fmt.Errorf("task %q conflicts with replied task %s", cmd.Target, ref.Target)
+			target, err := o.resolveTask(ctx, cmd.Target)
+			if err != nil || target.ID != t.ID {
+				return fmt.Errorf("task %q differs from the task in this thread", cmd.Target)
 			}
 		}
-		cmd.Target = ref.Target
+		cmd.Target = t.ID
 	case matrix.CmdRun:
 		if cmd.Target == "" {
-			if ref == nil || ref.Kind != "issue" {
-				return errors.New("provide an issue target or reply to an issue card")
-			}
-			cmd.Target = ref.Target
+			cmd.Target = issue
 		}
 	}
 	return nil
 }
 
-func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.IncomingMessage, cmd matrix.Command) error {
+func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.IncomingMessage, cmd matrix.Command, task *store.Task) error {
 	if msg.EventID == "" {
 		return errors.New("missing Matrix event ID")
 	}
@@ -70,8 +179,7 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 	if o.forgejo == nil {
 		return errors.New("Forgejo client is not configured")
 	}
-	ctx = o.pinRuntime(ctx)
-	repoCfg, ok := o.runtime(ctx).Config.ResolveRepo(cmd.Target)
+	repoCfg, ok := o.cfg.ResolveRepo(cmd.Target)
 	if !ok {
 		return fmt.Errorf("unknown or ambiguous repository %q", cmd.Target)
 	}
@@ -109,26 +217,29 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 		return fmt.Errorf("created %s but could not record the result: %w", target, err)
 	}
 	var plain, html strings.Builder
-	fmt.Fprintf(&plain, "📌 Created %s: %s", target, cmd.Title)
-	fmt.Fprintf(&html, "📌 <strong>Created</strong> <code>%s</code>: %s", matrix.EscapeHTML(target), matrix.EscapeHTML(cmd.Title))
+	fmt.Fprintf(&plain, "📌 已创建 %s：%s", target, cmd.Title)
+	fmt.Fprintf(&html, "📌 <strong>已创建</strong> <code>%s</code>：%s", matrix.EscapeHTML(target), matrix.EscapeHTML(cmd.Title))
 	if issue.HTMLURL != "" {
-		fmt.Fprintf(&plain, "\n%s", issue.HTMLURL)
-		fmt.Fprintf(&html, "<br>%s", matrix.FormatLink(issue.HTMLURL, issue.HTMLURL))
+		fmt.Fprintf(&plain, "\n🔗 %s", issue.HTMLURL)
+		fmt.Fprintf(&html, "<br>🔗 %s", matrix.FormatLink(issue.HTMLURL, issue.HTMLURL))
 	}
 	if cmd.RunIssue {
-		resp, err := o.runTask(ctx, ipc.RunTaskRequest{Repo: repoCfg.Name, IssueNumber: issue.Number}, dispatchOptions{allowTitleOnly: true})
+		_, err := o.RunTask(ctx, ipc.RunTaskRequest{Repo: repoCfg.Name, IssueNumber: issue.Number})
 		if err == nil {
-			saveErr := o.store.SetKV(context.WithoutCancel(ctx), key, "dispatched:"+target)
-			plain.WriteString("\n📥 " + resp.Message)
-			html.WriteString("<br>📥 " + matrix.EscapeHTML(resp.Message))
-			o.notifyMatrixRef(ctx, plain.String(), html.String(), "task", resp.TaskID)
-			return saveErr
+			return o.store.SetKV(context.WithoutCancel(ctx), key, "dispatched:"+target)
 		}
-		plain.WriteString("\n⚠️ Dispatch failed: " + err.Error())
-		html.WriteString("<br>⚠️ Dispatch failed: " + matrix.EscapeHTML(err.Error()))
+		plain.WriteString("\n⚠️ 自动启动失败：" + err.Error())
+		html.WriteString("<br>⚠️ 自动启动失败：" + matrix.EscapeHTML(err.Error()))
 	}
-	plain.WriteString("\nReply `!run [-- 附言]` to dispatch.")
-	html.WriteString("<br>Reply <code>!run [-- 附言]</code> to dispatch.")
+	plain.WriteString("\n回复 !run 即可启动 Agent。")
+	html.WriteString("<br>回复 <code>!run</code> 即可启动 Agent。")
+	if task != nil {
+		event, err := o.matrix.SendInThread(ctx, task.MatrixThreadID, msg.EventID, plain.String(), html.String())
+		if err != nil {
+			return err
+		}
+		return o.store.SaveMatrixRef(ctx, o.matrix.RoomID(), event, "issue", target)
+	}
 	o.notifyMatrixRef(ctx, plain.String(), html.String(), "issue", target)
 	return nil
 }

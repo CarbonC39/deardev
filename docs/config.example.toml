@@ -1,23 +1,25 @@
-# deardev configuration example
+# deardev v2 configuration example
 # Config lookup follows XDG Base Directory rules (ignoring non-absolute env paths):
 #   $XDG_CONFIG_HOME/deardev/config.toml (default ~/.config/deardev/config.toml),
 #   falling back to $XDG_CONFIG_DIRS (default /etc/xdg).
+# Unknown keys are rejected by `config.Load`.
 # Full usage guide: docs/usage.md
-#
-# Runtime overrides (config keys, tracked repos, and prompt templates) can also be
-# managed dynamically in SQLite (state.db) via:
-#   deardev config | deardev repo | deardev template   (or Matrix !config / !repo / !template)
 
 # data_dir = "~/.local/share/deardev"  # defaults to $XDG_DATA_HOME/deardev (fallback ~/.local/share/deardev)
-# workspace_root = "~/workspace"  # required for Matrix `!repo add` scanning & boundary checks
+# workspace_root = "~/workspace"  # optional workspace base path (does NOT auto-discover repos; configure each repo under [[repos]] with local_path)
 # socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock (fallback <TempDir>/deardev-<uid>.sock)
 max_concurrent_tasks = 2
 default_agent = "agy" # agy | codex | opencode
 
 [forgejo]
 url = "https://forge.example.com"
-# Optional hostnames/aliases (e.g. separate SSH host or port) matched against git `origin`
-# during `!repo add` / workspace scans; SSH remotes also auto-resolve `~/.ssh/config` via `ssh -G`.
+# Path to the local `fj` CLI (v0.7.0) proxied via `deardev fj`.
+fj_bin = "fj"
+# Optional override for `fj` data directory (e.g. when running under a dedicated XDG path).
+# fj_data_dir = "~/.local/share/forgejo-cli"
+# Block `deardev fj pr merge` by default so humans remain the merge gate.
+allow_agent_merge = false
+# Optional hostnames/aliases (e.g. separate SSH host or port) used when matching configured repos' git remotes to this Forgejo instance.
 # host_aliases = ["git.forge.example.com", "forge-ssh:2222"]
 # Prefer token_file (e.g. sops-nix/agenix) or token_env over plaintext token.
 token_env = "FORGEJO_TOKEN"
@@ -25,21 +27,12 @@ token_env = "FORGEJO_TOKEN"
 poll_interval = "20s"
 allowed_authors = ["your-username"]
 # Single optional trigger label in Forgejo (set to "" to disable label polling).
-# Pre-existing labeled issues are skipped on initial sync; labels are removed only after success.
+# Pre-existing labeled issues are skipped on initial sync.
 trigger_label = "ai"
-remove_trigger_label = true
-# Native Forgejo reaction on a comment marks it as the approved solution/plan.
-solution_reaction = "rocket"
-# Optional Markdown headings in the Issue body to strip before dispatching (empty by default).
-# ignore_sections = ["Memo", "备忘", "备忘录"]
-# Automatically fast-forward local base branch and remove clean worktrees + `tasks/<id>/docs/` when a PR merges (both default true).
+# Automatically fast-forward local base branch and remove clean worktrees + `tasks/<id>/docs/`
+# when a PR merges (both default true).
 auto_sync_merged = true
 auto_cleanup_merged = true
-
-# Optional: map dedicated Forgejo trigger labels directly to prompt template presets.
-# [forgejo.label_templates]
-# "ai:foreman" = "foreman"
-# "ai:quick" = "quick"
 
 [docs]
 rclone_bin = "rclone"
@@ -52,24 +45,12 @@ max_files = 50               # maximum files per fetch
 fetch_timeout = "2m"         # per-reference rclone timeout
 retention = "168h"           # 7d task artifact retention for `deardev gc` and hourly daemon GC
 
-[prompts]
-# Optional custom Go text/template prompt templates (preset name, file path, or inline string).
-# Template files are read fresh on every dispatch (no daemon restart needed after editing).
-# initial = "foreman"
-# rework = "~/.config/deardev/prompts/rework.tmpl"
-# supplement = "~/.config/deardev/prompts/supplement.tmpl"
-
-# Named prompt template presets selectable via `-t <name>`, repo `prompt_template`, or `label_templates`.
-# [prompts.presets]
-# foreman = "~/.config/deardev/prompts/foreman.tmpl"
-# quick = "Fix {{.IssueTitle}} on branch {{.Branch}}.\n\n{{.Goal}}"
-
 [matrix]
 enabled = true
 homeserver_url = "https://matrix.example.com"
 access_token_env = "MATRIX_ACCESS_TOKEN"
 # access_token_file = "/run/secrets/matrix-token"
-# Use a dedicated unencrypted private room for ops notifications and commands.
+# Use a dedicated unencrypted private room for Matrix threads and ops commands.
 room_id = "!yourRoomId:matrix.example.com"
 allowed_users = ["@you:matrix.example.com"]
 
@@ -81,6 +62,7 @@ mode = "auto" # safe auto mode; never uses --dangerously-skip-permissions unless
 # model = ""
 # effort = "high"
 # agent = ""
+# extra_args = []
 
 [runners.codex]
 bin = "codex"
@@ -88,6 +70,7 @@ approve_for_me = true # safe automated approval in workspace-write sandbox
 sandbox = "workspace-write"
 # model = ""
 # reasoning_effort = "high"
+# extra_args = []
 
 [runners.opencode]
 bin = "opencode"
@@ -95,6 +78,7 @@ auto = true
 standalone = true
 # model = ""
 # agent = ""
+# extra_args = []
 
 [power]
 enabled = true
@@ -108,9 +92,11 @@ watch_processes = ["agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "ema
 # Optional custom check script: exit non-zero to block automatic shutdown.
 # pre_shutdown_check_cmd = "~/.config/deardev/check-busy.sh"
 poweroff_cmd = "systemctl poweroff"
+# Allow agents to invoke `deardev shutdown` (still protected by all idle & grace-period checks).
 allow_agent_shutdown = false
 notify_desktop = true
 
+# Every managed repository must be declared explicitly with `local_path`.
 [[repos]]
 alias = "deardev"
 name = "CarbonC/deardev"
@@ -118,7 +104,5 @@ local_path = "~/workspace/deardev"
 default_base = "main"
 default_agent = "agy"
 branch_prefix = "deardev"
-# prompt_template = "foreman"
 # bootstrap_cmd = ""
 auto_shutdown = false
-auto_create_pr = true

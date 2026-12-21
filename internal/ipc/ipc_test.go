@@ -4,10 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,19 +19,20 @@ import (
 )
 
 type mockHandler struct {
-	ConfigHandler
-	statusResp    *StatusResponse
-	detailResp    *TaskDetailResponse
-	logsResp      *LogsResponse
-	actionResp    *ActionResponse
-	shutdownResp  *ShutdownResponse
-	err           error
-	lastTaskID    string
-	lastLines     int
-	lastRunReq    RunTaskRequest
-	lastReworkReq ReworkRequest
-	lastContent   string
-	lastShutdown  ShutdownRequest
+	statusResp   *StatusResponse
+	detailResp   *TaskDetailResponse
+	logsResp     *LogsResponse
+	actionResp   *ActionResponse
+	shutdownResp *ShutdownResponse
+	err          error
+	lastTaskID   string
+	lastLines    int
+	lastRunReq   RunTaskRequest
+	lastNewReq   NewTaskRequest
+	lastFreshReq FreshRequest
+	lastContent  string
+	lastShutdown ShutdownRequest
+	toolCalls    chan toolCall
 }
 
 func (m *mockHandler) Status(ctx context.Context) (*StatusResponse, error) {
@@ -50,9 +55,14 @@ func (m *mockHandler) RunTask(ctx context.Context, req RunTaskRequest) (*ActionR
 	return m.actionResp, m.err
 }
 
-func (m *mockHandler) ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error) {
+func (m *mockHandler) NewTask(ctx context.Context, req NewTaskRequest) (*ActionResponse, error) {
+	m.lastNewReq = req
+	return m.actionResp, m.err
+}
+
+func (m *mockHandler) FreshTask(ctx context.Context, taskID string, req FreshRequest) (*ActionResponse, error) {
 	m.lastTaskID = taskID
-	m.lastReworkReq = req
+	m.lastFreshReq = req
 	return m.actionResp, m.err
 }
 
@@ -92,8 +102,11 @@ func TestServerClientRoundTrip(t *testing.T) {
 			ActiveTasks: []*store.Task{
 				{ID: "CarbonC-deardev-1", Repo: "CarbonC/deardev", IssueNumber: 1, Status: store.StatusRunning, CreatedAt: now, UpdatedAt: now},
 			},
+			WaitingTasks: []*store.Task{
+				{ID: "waiting", Status: store.StatusWaiting},
+			},
 			RecentTasks: []*store.Task{
-				{ID: "CarbonC-deardev-2", Repo: "CarbonC/deardev", IssueNumber: 2, Status: store.StatusReview, CreatedAt: now, UpdatedAt: now},
+				{ID: "CarbonC-deardev-2", Repo: "CarbonC/deardev", IssueNumber: 2, Status: store.StatusIdle, CreatedAt: now, UpdatedAt: now},
 			},
 			ShutdownWhenIdle:     true,
 			ShutdownPending:      true,
@@ -151,7 +164,7 @@ func TestServerClientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if len(st.ActiveTasks) != 1 || st.ShutdownRemainingSec != 45 || !st.ShutdownWhenIdle {
+	if len(st.ActiveTasks) != 1 || len(st.WaitingTasks) != 1 || st.WaitingTasks[0].Status != store.StatusWaiting || st.ShutdownRemainingSec != 45 || !st.ShutdownWhenIdle {
 		t.Fatalf("unexpected StatusResponse: %+v", st)
 	}
 
@@ -174,7 +187,7 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 
 	// RunTask
-	runReq := RunTaskRequest{Repo: "CarbonC/deardev", IssueNumber: 42, CommentID: 99, Note: "Keep changes small\n    Keep indentation", Agent: "codex", Model: "o3", AllComments: true, AutoShutdown: true}
+	runReq := RunTaskRequest{Repo: "CarbonC/deardev", IssueNumber: 42, Note: "Keep changes small\n    Keep indentation", Agent: "codex", Model: "o3", AutoShutdown: true}
 	act, err := cli.RunTask(ctx, runReq)
 	if err != nil {
 		t.Fatalf("RunTask: %v", err)
@@ -183,13 +196,18 @@ func TestServerClientRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected RunTask result: act=%+v req=%+v", act, h.lastRunReq)
 	}
 
-	// ReworkTask
-	rwReq := ReworkRequest{Fresh: true, Agent: "agy", Model: "sonnet", Note: "fix tests"}
-	if _, err := cli.ReworkTask(ctx, "CarbonC-deardev-1", rwReq); err != nil {
-		t.Fatalf("ReworkTask: %v", err)
+	newReq := NewTaskRequest{Repo: "CarbonC/deardev", Goal: "Document setup", Agent: "codex", Model: "o3", AutoShutdown: true}
+	if resp, err := cli.NewTask(ctx, newReq); err != nil || !resp.OK || h.lastNewReq != newReq {
+		t.Fatalf("NewTask: resp=%+v req=%+v err=%v", resp, h.lastNewReq, err)
 	}
-	if h.lastReworkReq != rwReq {
-		t.Fatalf("unexpected ReworkRequest: %+v", h.lastReworkReq)
+
+	// FreshTask
+	rwReq := FreshRequest{Agent: "agy", Model: "sonnet", Note: "fix tests"}
+	if _, err := cli.FreshTask(ctx, "CarbonC-deardev-1", rwReq); err != nil {
+		t.Fatalf("FreshTask: %v", err)
+	}
+	if h.lastFreshReq != rwReq || h.lastTaskID != "CarbonC-deardev-1" {
+		t.Fatalf("unexpected FreshRequest: %+v", h.lastFreshReq)
 	}
 
 	// AppendTask
@@ -223,7 +241,7 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 
 	// Shutdown
-	sdReq := ShutdownRequest{WhenIdle: true, DryRun: true, FromTask: "CarbonC-deardev-1", CallerPID: 1234, Source: "agent"}
+	sdReq := ShutdownRequest{WhenIdle: true, DryRun: true, FromTask: "CarbonC-deardev-1", TaskToken: "task-token", CallerPID: 1234, Source: "agent"}
 	sdResp, err := cli.Shutdown(ctx, sdReq)
 	if err != nil {
 		t.Fatalf("Shutdown: %v", err)
@@ -313,4 +331,131 @@ func TestStaleAndActiveSocketHandling(t *testing.T) {
 
 func (m *mockHandler) GC(ctx context.Context, dryRun bool) (*GCResponse, error) {
 	return &GCResponse{DryRun: dryRun}, nil
+}
+
+type toolCall struct {
+	path    string
+	auth    ToolAuth
+	request any
+}
+
+func (m *mockHandler) recordTool(path string, auth ToolAuth, req any) error {
+	m.toolCalls <- toolCall{path: path, auth: auth, request: req}
+	if auth.TaskID != "task-42" || auth.TaskToken != "task-token" {
+		return fmt.Errorf("invalid task credentials: %w", ErrUnauthorized)
+	}
+	return nil
+}
+
+func (m *mockHandler) ToolMXSend(_ context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error) {
+	return &ActionResponse{OK: true, Message: "sent"}, m.recordTool("mx/send", auth, req)
+}
+
+func (m *mockHandler) ToolMXAsk(_ context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error) {
+	return &ActionResponse{OK: true, Message: "asked"}, m.recordTool("mx/ask", auth, req)
+}
+
+func (m *mockHandler) ToolMXDone(_ context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error) {
+	return &ActionResponse{OK: true, Message: "done"}, m.recordTool("mx/done", auth, req)
+}
+
+func (m *mockHandler) ToolFJExec(_ context.Context, auth ToolAuth, req ToolFJExecRequest) (*ToolFJExecResponse, error) {
+	return &ToolFJExecResponse{Stdout: "data", Stderr: "diagnostic", ExitCode: 7}, m.recordTool("fj/exec", auth, req)
+}
+
+func (m *mockHandler) ToolFJAPI(_ context.Context, auth ToolAuth, req ToolFJAPIRequest) (*ToolFJAPIResponse, error) {
+	return &ToolFJAPIResponse{StatusCode: 422, Body: `{"message":"invalid"}`}, m.recordTool("fj/api", auth, req)
+}
+
+func (m *mockHandler) ToolFJDownload(_ context.Context, auth ToolAuth, req ToolFJDownloadRequest) (*ToolFJDownloadResponse, error) {
+	return &ToolFJDownloadResponse{Path: "notes.txt", SizeBytes: 2048}, m.recordTool("fj/download", auth, req)
+}
+
+func (m *mockHandler) ToolDocPull(_ context.Context, auth ToolAuth, req ToolDocPullRequest) (*ToolDocPullResponse, error) {
+	return &ToolDocPullResponse{Path: "docs/notes.md"}, m.recordTool("doc/pull", auth, req)
+}
+
+func TestToolGatewayRoundTrip(t *testing.T) {
+	h := &mockHandler{toolCalls: make(chan toolCall, 1)}
+	sock := filepath.Join(t.TempDir(), "deardev.sock")
+	srv := NewServer(sock, h)
+	ctx := context.Background()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	c := NewClient(sock)
+	auth := ToolAuth{TaskID: "task-42", TaskToken: "task-token"}
+	assertToolRoundTrip(t, ctx, h, "mx/send", auth, c.ToolMXSend,
+		ToolMXMessageRequest{Message: "**sent**"}, &ActionResponse{OK: true, Message: "sent"})
+	assertToolRoundTrip(t, ctx, h, "mx/ask", auth, c.ToolMXAsk,
+		ToolMXMessageRequest{Question: "Which branch?"}, &ActionResponse{OK: true, Message: "asked"})
+	assertToolRoundTrip(t, ctx, h, "mx/done", auth, c.ToolMXDone,
+		ToolMXMessageRequest{Summary: "Fixed tests"}, &ActionResponse{OK: true, Message: "done"})
+	assertToolRoundTrip(t, ctx, h, "fj/exec", auth, c.ToolFJExec,
+		ToolFJExecRequest{Args: []string{"-H", "forge.example", "pr", "view", "42"}}, &ToolFJExecResponse{Stdout: "data", Stderr: "diagnostic", ExitCode: 7})
+	assertToolRoundTrip(t, ctx, h, "fj/api", auth, c.ToolFJAPI,
+		ToolFJAPIRequest{Method: "POST", Path: "/api/v1/repos/o/r/issues", Body: `{"title":"a"}`}, &ToolFJAPIResponse{StatusCode: 422, Body: `{"message":"invalid"}`})
+	assertToolRoundTrip(t, ctx, h, "fj/download", auth, c.ToolFJDownload,
+		ToolFJDownloadRequest{URL: "https://forge.example/attachments/abc", OutputPath: "notes.txt"}, &ToolFJDownloadResponse{Path: "notes.txt", SizeBytes: 2048})
+	assertToolRoundTrip(t, ctx, h, "doc/pull", auth, c.ToolDocPull,
+		ToolDocPullRequest{Ref: "gdrive:notes", OutputPath: "docs/notes.md"}, &ToolDocPullResponse{Path: "docs/notes.md"})
+}
+
+func assertToolRoundTrip[Request, Response any](t *testing.T, ctx context.Context, h *mockHandler, path string, auth ToolAuth,
+	call func(context.Context, ToolAuth, Request) (*Response, error), req Request, want *Response,
+) {
+	t.Helper()
+	t.Run(path, func(t *testing.T) {
+		for _, credentials := range []ToolAuth{auth, {TaskID: auth.TaskID, TaskToken: "invalid"}, {}} {
+			got, err := call(ctx, credentials, req)
+			if credentials == auth {
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("tool response = %+v, %v, want %+v", got, err, want)
+				}
+			} else if !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("tool error = %v, want ErrUnauthorized", err)
+			}
+			select {
+			case received := <-h.toolCalls:
+				if received.path != path || received.auth != credentials || !reflect.DeepEqual(received.request, req) {
+					t.Fatalf("handler call = %+v, want %s %+v %+v", received, path, credentials, req)
+				}
+			default:
+				t.Fatal("handler did not receive tool request")
+			}
+		}
+	})
+}
+
+func TestToolGatewayHTTPContract(t *testing.T) {
+	h := &mockHandler{toolCalls: make(chan toolCall, 1)}
+	routes := NewServer("", h).routes()
+	req := httptest.NewRequest(http.MethodPost, "/tool/mx/ask", strings.NewReader(`{"question":"Which branch?"}`))
+	req.Header.Set("X-Deardev-Task-Id", "task-42")
+	req.Header.Set("X-Deardev-Task-Token", "task-token")
+	w := httptest.NewRecorder()
+	routes.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ask status = %d, body = %s", w.Code, w.Body)
+	}
+	got := <-h.toolCalls
+	if got.request != (ToolMXMessageRequest{Question: "Which branch?"}) {
+		t.Fatalf("ask request = %+v", got.request)
+	}
+
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, "/tool/mx/ask", `{`, http.StatusBadRequest},
+		{http.MethodGet, "/tool/mx/ask", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/tasks/id/rework", `{}`, http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		routes.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if w.Code != tc.status {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, w.Code, tc.status)
+		}
+	}
 }

@@ -28,9 +28,13 @@ var ErrNotFound = errors.New("not found")
 // ErrBadRequest is returned when an IPC request is invalid.
 var ErrBadRequest = errors.New("bad request")
 
-// StatusResponse summarizes daemon state, active tasks, recent tasks, and power status.
+// ErrUnauthorized is returned when task credentials are missing or invalid.
+var ErrUnauthorized = errors.New("unauthorized")
+
+// StatusResponse summarizes daemon state, tasks, and power status.
 type StatusResponse struct {
 	ActiveTasks          []*store.Task `json:"active_tasks"`
+	WaitingTasks         []*store.Task `json:"waiting_tasks"`
 	RecentTasks          []*store.Task `json:"recent_tasks"`
 	ShutdownWhenIdle     bool          `json:"shutdown_when_idle"`
 	ShutdownPending      bool          `json:"shutdown_pending"`
@@ -56,17 +60,22 @@ type RunTaskRequest struct {
 	Note         string `json:"note,omitempty"`
 	Repo         string `json:"repo"`
 	IssueNumber  int    `json:"issue_number"`
-	CommentID    int64  `json:"comment_id,omitempty"`
 	Agent        string `json:"agent,omitempty"`
 	Model        string `json:"model,omitempty"`
-	Template     string `json:"template,omitempty"`
-	AllComments  bool   `json:"all_comments,omitempty"`
 	AutoShutdown bool   `json:"auto_shutdown,omitempty"`
 }
 
-// ReworkRequest requests re-running an existing task.
-type ReworkRequest struct {
-	Fresh bool   `json:"fresh,omitempty"`
+// NewTaskRequest starts or queues a freeform task in a managed repository.
+type NewTaskRequest struct {
+	Repo         string `json:"repo"`
+	Goal         string `json:"goal"`
+	Agent        string `json:"agent,omitempty"`
+	Model        string `json:"model,omitempty"`
+	AutoShutdown bool   `json:"auto_shutdown,omitempty"`
+}
+
+// FreshRequest starts a fresh agent session in the existing task worktree.
+type FreshRequest struct {
 	Agent string `json:"agent,omitempty"`
 	Model string `json:"model,omitempty"`
 	Note  string `json:"note,omitempty"`
@@ -85,6 +94,7 @@ type ShutdownRequest struct {
 	DryRun    bool   `json:"dry_run,omitempty"`
 	Force     bool   `json:"force,omitempty"`
 	FromTask  string `json:"from_task,omitempty"`
+	TaskToken string `json:"task_token,omitempty"`
 	AfterTask string `json:"after_task,omitempty"`
 	CallerPID int    `json:"caller_pid,omitempty"`
 	Source    string `json:"source,omitempty"`
@@ -109,17 +119,24 @@ type ActionResponse struct {
 // Handler defines the daemon control operations exposed over the IPC socket.
 type Handler interface {
 	GC(ctx context.Context, dryRun bool) (*GCResponse, error)
-	ConfigHandler
 	Status(ctx context.Context) (*StatusResponse, error)
 	TaskDetail(ctx context.Context, taskID string) (*TaskDetailResponse, error)
 	TaskLogs(ctx context.Context, taskID string, lines int) (*LogsResponse, error)
 	RunTask(ctx context.Context, req RunTaskRequest) (*ActionResponse, error)
-	ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error)
+	NewTask(ctx context.Context, req NewTaskRequest) (*ActionResponse, error)
+	FreshTask(ctx context.Context, taskID string, req FreshRequest) (*ActionResponse, error)
 	AppendTask(ctx context.Context, taskID string, req SupplementRequest) (*ActionResponse, error)
 	SteerTask(ctx context.Context, taskID string, content string) (*ActionResponse, error)
 	StopTask(ctx context.Context, taskID string) (*ActionResponse, error)
 	CleanupTask(ctx context.Context, taskID string) (*ActionResponse, error)
 	Shutdown(ctx context.Context, req ShutdownRequest) (*ShutdownResponse, error)
+	ToolMXSend(ctx context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error)
+	ToolMXAsk(ctx context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error)
+	ToolMXDone(ctx context.Context, auth ToolAuth, req ToolMXMessageRequest) (*ActionResponse, error)
+	ToolFJExec(ctx context.Context, auth ToolAuth, req ToolFJExecRequest) (*ToolFJExecResponse, error)
+	ToolFJAPI(ctx context.Context, auth ToolAuth, req ToolFJAPIRequest) (*ToolFJAPIResponse, error)
+	ToolFJDownload(ctx context.Context, auth ToolAuth, req ToolFJDownloadRequest) (*ToolFJDownloadResponse, error)
+	ToolDocPull(ctx context.Context, auth ToolAuth, req ToolDocPullRequest) (*ToolDocPullResponse, error)
 }
 
 type errorResponse struct {
@@ -297,15 +314,15 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /tasks/{id}", s.handleTaskDetail)
 	mux.HandleFunc("GET /tasks/{id}/logs", s.handleTaskLogs)
 	mux.HandleFunc("POST /tasks/run", s.handleRunTask)
-	mux.HandleFunc("POST /tasks/{id}/rework", s.handleReworkTask)
+	mux.HandleFunc("POST /tasks/new", s.handleNewTask)
+	mux.HandleFunc("POST /tasks/{id}/fresh", s.handleFreshTask)
 	mux.HandleFunc("POST /tasks/{id}/append", s.handleAppendTask)
 	mux.HandleFunc("POST /tasks/{id}/steer", s.handleSteerTask)
 	mux.HandleFunc("POST /tasks/{id}/stop", s.handleStopTask)
 	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
 	mux.HandleFunc("POST /gc", s.handleGC)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
-	s.configRoutes(mux)
-	s.templateRoutes(mux)
+	s.toolRoutes(mux)
 	return mux
 }
 
@@ -361,14 +378,28 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleReworkTask(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleNewTask(w http.ResponseWriter, r *http.Request) {
+	var req NewTaskRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	resp, err := s.handler.NewTask(r.Context(), req)
+	if err != nil {
+		writeHandlerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleFreshTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var req ReworkRequest
+	var req FreshRequest
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 		return
 	}
-	resp, err := s.handler.ReworkTask(r.Context(), id, req)
+	resp, err := s.handler.FreshTask(r.Context(), id, req)
 	if err != nil {
 		writeHandlerError(w, err)
 		return
@@ -471,6 +502,8 @@ func writeHandlerError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrBadRequest):
 		status = http.StatusBadRequest
+	case errors.Is(err, ErrUnauthorized):
+		status = http.StatusUnauthorized
 	}
 	writeJSON(w, status, errorResponse{Error: err.Error()})
 }
@@ -550,9 +583,17 @@ func (c *Client) RunTask(ctx context.Context, req RunTaskRequest) (*ActionRespon
 	return &out, nil
 }
 
-func (c *Client) ReworkTask(ctx context.Context, taskID string, req ReworkRequest) (*ActionResponse, error) {
+func (c *Client) NewTask(ctx context.Context, req NewTaskRequest) (*ActionResponse, error) {
 	var out ActionResponse
-	path := fmt.Sprintf("/tasks/%s/rework", url.PathEscape(taskID))
+	if err := c.doJSON(ctx, http.MethodPost, "/tasks/new", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) FreshTask(ctx context.Context, taskID string, req FreshRequest) (*ActionResponse, error) {
+	var out ActionResponse
+	path := fmt.Sprintf("/tasks/%s/fresh", url.PathEscape(taskID))
 	if err := c.doJSON(ctx, http.MethodPost, path, req, &out); err != nil {
 		return nil, err
 	}
@@ -603,7 +644,11 @@ func (c *Client) Shutdown(ctx context.Context, req ShutdownRequest) (*ShutdownRe
 	return &out, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
+	return c.doJSONWithAuth(ctx, method, path, reqBody, respBody, nil)
+}
+
+func (c *Client) doJSONWithAuth(ctx context.Context, method, path string, reqBody, respBody any, auth *ToolAuth) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		data, err := json.Marshal(reqBody)
@@ -622,15 +667,29 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		req.Header.Set("Content-Type", "application/json")
 	}
 
+	if auth != nil {
+		req.Header.Set(taskIDHeader, auth.TaskID)
+		req.Header.Set(taskTokenHeader, auth.TaskToken)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("ipc %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	limit := int64(16 << 20)
+	if auth != nil {
+		// JSON escaping can expand 8 MiB of raw API text to 48 MiB.
+		limit = 50 << 20
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return fmt.Errorf("read response %s %s: %w", method, path, err)
+	}
+
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response for %s %s exceeds %d bytes", method, path, limit)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -647,6 +706,8 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 			return fmt.Errorf("%w: %s", ErrNotFound, msg)
 		case http.StatusBadRequest:
 			return fmt.Errorf("%w: %s", ErrBadRequest, msg)
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %s", ErrUnauthorized, msg)
 		default:
 			return fmt.Errorf("ipc %s %s failed (%d): %s", method, path, resp.StatusCode, msg)
 		}

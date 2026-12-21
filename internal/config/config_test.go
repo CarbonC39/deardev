@@ -185,14 +185,11 @@ local_path = "~/src/deardev"
 	if cfg.Forgejo.TriggerLabel != "ai" {
 		t.Errorf("Forgejo.TriggerLabel = %q, want ai", cfg.Forgejo.TriggerLabel)
 	}
-	if !BoolVal(cfg.Forgejo.RemoveTriggerLabel, false) {
-		t.Errorf("Forgejo.RemoveTriggerLabel should default to true")
+	if cfg.Forgejo.FJBin != "fj" || cfg.Forgejo.FJDataDir != "" || cfg.Forgejo.AllowAgentMerge {
+		t.Errorf("unexpected fj defaults: %+v", cfg.Forgejo)
 	}
-	if cfg.Forgejo.SolutionReaction != "rocket" {
-		t.Errorf("Forgejo.SolutionReaction = %q, want rocket", cfg.Forgejo.SolutionReaction)
-	}
-	if len(cfg.Forgejo.IgnoreSections) != 0 {
-		t.Errorf("IgnoreSections = %v, want empty slice by default", cfg.Forgejo.IgnoreSections)
+	if got := cfg.ForgejoHost(); got != "forge.example.com" {
+		t.Errorf("ForgejoHost() = %q, want forge.example.com", got)
 	}
 
 	// Verify explicit empty trigger_label disables label triggering instead of reverting to "ai".
@@ -249,7 +246,7 @@ local_path = "~/src/deardev"
 		t.Fatalf("len(Repos) = %d, want 1", len(cfg.Repos))
 	}
 	r := cfg.Repos[0]
-	if r.DefaultBase != "main" || r.BranchPrefix != "deardev" || !BoolVal(r.AutoCreatePR, false) {
+	if r.DefaultBase != "main" || r.BranchPrefix != "deardev" {
 		t.Errorf("unexpected Repo defaults: %+v", r)
 	}
 	wantLocal := filepath.Join(home, "src", "deardev")
@@ -258,7 +255,7 @@ local_path = "~/src/deardev"
 	}
 }
 
-func TestLoadSocketFallbackAndOverrides(t *testing.T) {
+func TestLoadSocketFallbackAndExplicitSettings(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.toml")
 	content := `
@@ -267,10 +264,11 @@ max_concurrent_tasks = 4
 default_agent = "codex"
 
 [forgejo]
-url = "https://git.example.com"
+url = "https://git.example.com:8443/forgejo/"
 poll_interval = "45s"
-remove_trigger_label = false
-ignore_sections = []
+fj_bin = "~/bin/fj"
+fj_data_dir = "~/fj-data"
+allow_agent_merge = true
 
 [matrix]
 enabled = true
@@ -305,7 +303,6 @@ default_base = "develop"
 default_agent = "opencode"
 branch_prefix = "bot"
 auto_shutdown = true
-auto_create_pr = false
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -321,11 +318,13 @@ auto_create_pr = false
 	if cfg.SocketPath != wantSock {
 		t.Errorf("SocketPath = %q, want %q", cfg.SocketPath, wantSock)
 	}
-	if BoolVal(cfg.Forgejo.RemoveTriggerLabel, true) {
-		t.Errorf("expected RemoveTriggerLabel=false")
+	home, _ := os.UserHomeDir()
+	if cfg.Forgejo.FJBin != filepath.Join(home, "bin/fj") ||
+		cfg.Forgejo.FJDataDir != filepath.Join(home, "fj-data") || !cfg.Forgejo.AllowAgentMerge {
+		t.Errorf("unexpected fj settings: %+v", cfg.Forgejo)
 	}
-	if cfg.Forgejo.IgnoreSections == nil || len(cfg.Forgejo.IgnoreSections) != 0 {
-		t.Errorf("expected empty non-nil IgnoreSections, got %#v", cfg.Forgejo.IgnoreSections)
+	if got := cfg.ForgejoHost(); got != "git.example.com:8443" {
+		t.Errorf("ForgejoHost() = %q, want git.example.com:8443", got)
 	}
 	if cfg.Matrix.HomeserverURL != "https://matrix.example.com" {
 		t.Errorf("Matrix.HomeserverURL = %q", cfg.Matrix.HomeserverURL)
@@ -344,9 +343,6 @@ auto_create_pr = false
 	}
 	if !cfg.Power.AllowAgentShutdown {
 		t.Errorf("expected AllowAgentShutdown=true")
-	}
-	if BoolVal(cfg.Repos[0].AutoCreatePR, true) {
-		t.Errorf("expected AutoCreatePR=false")
 	}
 }
 
@@ -511,58 +507,6 @@ func TestResolveRepoAndHelpers(t *testing.T) {
 	}
 }
 
-func TestTriggerLabelsOrderAndTemplatePresetValidation(t *testing.T) {
-	cfg := &Config{
-		Forgejo: ForgejoConfig{
-			TriggerLabel: "ai",
-			LabelTemplates: map[string]string{
-				"ai:quick":   "quick",
-				"ai:foreman": "foreman",
-			},
-		},
-		Prompts: PromptsConfig{
-			Presets: map[string]string{
-				"foreman": "Foreman: {{.Goal}}",
-				"quick":   "Quick: {{.Goal}}",
-			},
-		},
-	}
-
-	// Specific label_templates keys must come before generic trigger_label so specific templates win.
-	wantLabels := []string{"ai:foreman", "ai:quick", "ai"}
-	if got := cfg.TriggerLabels(); !reflect.DeepEqual(got, wantLabels) {
-		t.Fatalf("TriggerLabels() = %v, want %v", got, wantLabels)
-	}
-
-	// Known preset resolves cleanly.
-	got, err := cfg.ResolvePromptTemplate("", "foreman", "")
-	if err != nil || got != "Foreman: {{.Goal}}" {
-		t.Fatalf("ResolvePromptTemplate(repo preset) = (%q, %v)", got, err)
-	}
-
-	// Typos in repo/global/explicit presets must all fail fast instead of becoming literal prompt strings.
-	for _, tc := range []struct {
-		name               string
-		explicit, repo, gl string
-	}{
-		{"explicit typo", "forreman", "", ""},
-		{"repo typo", "", "forreman", ""},
-		{"global typo", "", "", "forreman"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := cfg.ResolvePromptTemplate(tc.explicit, tc.repo, tc.gl); err == nil || !strings.Contains(err.Error(), "unknown prompt template preset") {
-				t.Fatalf("expected unknown preset error, got %v", err)
-			}
-		})
-	}
-
-	// Inline template string with Go template placeholders is still allowed.
-	inline, err := cfg.ResolvePromptTemplate("", "Custom {{.Goal}}", "")
-	if err != nil || inline != "Custom {{.Goal}}" {
-		t.Fatalf("inline template = (%q, %v)", inline, err)
-	}
-}
-
 func TestRepositoryPathsAndNames(t *testing.T) {
 	cfg := &Config{DataDir: t.TempDir(), SocketPath: filepath.Join(t.TempDir(), "daemon.sock"), MaxConcurrentTasks: 1, DefaultAgent: "agy"}
 	for _, pair := range [][2]string{{"a-b/c", "a/b-c"}, {"a_b/c", "a/b_c"}} {
@@ -596,7 +540,7 @@ func TestMatrixRequiresNonEmptyAllowedUsers(t *testing.T) {
 	}
 }
 
-func TestLoadBaseRejectsInvalidRunnerOptions(t *testing.T) {
+func TestLoadRejectsInvalidRunnerOptions(t *testing.T) {
 	for _, tc := range []struct{ toml, want string }{
 		{"[runners.missing]\n", `unknown runner driver "missing"`},
 		{"[runners.agy]\nreasoning_effort = 'high'\n", "runners.agy.reasoning_effort"},
@@ -608,8 +552,8 @@ func TestLoadBaseRejectsInvalidRunnerOptions(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.toml), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := LoadBase(path); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("LoadBase error = %v, want %q", err, tc.want)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load error = %v, want %q", err, tc.want)
 			}
 		})
 	}
@@ -620,7 +564,7 @@ func TestDocsLimitsDefaultsAndExplicitZero(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := LoadBase(path)
+	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,30 +576,24 @@ func TestDocsLimitsDefaultsAndExplicitZero(t *testing.T) {
 	if err := os.WriteFile(path, zero, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err = LoadBase(path)
+	cfg, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	effective, _, err := ApplyOverrides(cfg, map[string]string{"docs.max_file_bytes": "4294967296", "docs.max_total_bytes": "0", "docs.max_files": "1", "docs.fetch_timeout": "3s", "docs.retention": "1h"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts = effective.Docs.FetcherOptions()
-	if opts.MaxFileBytes != 1<<32 || opts.MaxTotalBytes != 0 || opts.MaxFiles != 1 || opts.FetchTimeout != 3*time.Second || effective.Docs.Retention.Std() != time.Hour {
-		t.Fatalf("unexpected override result %+v, retention %v", opts, effective.Docs.Retention)
-	}
-	*effective.Docs.MaxTotalBytes = 12
 	opts = cfg.Docs.FetcherOptions()
 	if opts.MaxFileBytes != 0 || opts.MaxTotalBytes != 0 || opts.MaxFiles != 0 || opts.FetchTimeout != 0 || cfg.Docs.Retention != 0 {
 		t.Fatalf("explicit zero values changed: %+v, retention %v", opts, cfg.Docs.Retention)
 	}
-	for _, key := range []string{"docs.max_file_bytes", "docs.max_total_bytes", "docs.max_files", "docs.fetch_timeout", "docs.retention"} {
+	for _, key := range []string{"max_file_bytes", "max_total_bytes", "max_files", "fetch_timeout", "retention"} {
 		value := "-1"
-		if key == "docs.fetch_timeout" || key == "docs.retention" {
-			value = "-1s"
+		if key == "fetch_timeout" || key == "retention" {
+			value = "'-1s'"
 		}
-		if _, err := NormalizeOverrideValue(key, value); err == nil {
-			t.Errorf("%s accepted negative override", key)
+		if err := os.WriteFile(path, []byte("[docs]\n"+key+"="+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "docs."+key) {
+			t.Errorf("Load with negative docs.%s: %v", key, err)
 		}
 	}
 }
@@ -674,7 +612,6 @@ func TestMissingHomeRejectsUnresolvedPaths(t *testing.T) {
 		{"default data", "", "data_dir"},
 		{"repo shortcut", explicit + "[[repos]]\nname = 'owner/repo'\nlocal_path = '~/repo'\n", "repos[0].local_path"},
 		{"binary shortcut", explicit + "[runners.agy]\nbin = '~/agy'\n", "runners.agy.bin"},
-		{"template shortcut", explicit + "[prompts]\ninitial = '~/initial.md'\n", "prompts.initial"},
 		{"absolute paths", explicit + fmt.Sprintf("[[repos]]\nname = 'owner/repo'\nlocal_path = %q\n", dir), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -687,8 +624,8 @@ func TestMissingHomeRejectsUnresolvedPaths(t *testing.T) {
 			}
 		})
 	}
-	if _, err := LoadBase("~/config.toml"); err == nil || !strings.Contains(err.Error(), "config path") {
-		t.Fatalf("LoadBase with home-relative config = %v", err)
+	if _, err := Load("~/config.toml"); err == nil || !strings.Contains(err.Error(), "config path") {
+		t.Fatalf("Load with home-relative config = %v", err)
 	}
 }
 
@@ -697,7 +634,7 @@ func TestBlankConfiguredRunnerBinaryRejected(t *testing.T) {
 	if err := os.WriteFile(path, []byte("[runners.agy]\nbin = '  '\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadBase(path); err == nil || !strings.Contains(err.Error(), "runners.agy.bin must not be blank") {
-		t.Fatalf("LoadBase = %v", err)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "runners.agy.bin must not be blank") {
+		t.Fatalf("Load = %v", err)
 	}
 }

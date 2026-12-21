@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 func TestExtractRefs(t *testing.T) {
@@ -498,5 +500,18 @@ func TestExhaustedFileBudgetSkipsNextRef(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("rclone calls = %d, want 1", calls)
+	}
+}
+
+func TestExecRunnerFiltersSecrets(t *testing.T) {
+	t.Setenv("FORGEJO_TOKEN", "forgejo")
+	t.Setenv("MATRIX_ACCESS_TOKEN", "matrix")
+	t.Setenv("CUSTOM_DOC_SECRET", "custom")
+	t.Setenv("RCLONE_CONFIG_DRIVE_TYPE", "drive")
+	ctx := childenv.WithSecrets(context.Background(), "$CUSTOM_DOC_SECRET")
+	out, stderr, err := (execRunner{}).Run(ctx, "sh", "-c",
+		`printf '%s|%s|%s|%s' "${FORGEJO_TOKEN-unset}" "${MATRIX_ACCESS_TOKEN-unset}" "${CUSTOM_DOC_SECRET-unset}" "$RCLONE_CONFIG_DRIVE_TYPE"`)
+	if err != nil || string(out) != "unset|unset|unset|drive" {
+		t.Fatalf("rclone environment check = (%q, %q, %v)", out, stderr, err)
 	}
 }

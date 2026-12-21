@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 func TestUserUnmarshalJSON(t *testing.T) {
@@ -726,6 +730,274 @@ func TestCheckPRCapability(t *testing.T) {
 				}
 			case err != nil:
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDoRaw(t *testing.T) {
+	const path = "/api/v1/repos/owner/repo/issues?state=open"
+	const payload = `{"title":"Raw JSON"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/forge"+path {
+			t.Errorf("request URI = %q", r.URL.RequestURI())
+		}
+		if r.Header.Get("Authorization") != "token test-token" || r.Header.Get("Accept") != "application/json" {
+			t.Errorf("unexpected API headers")
+		}
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil || string(raw) != payload || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("invalid request payload %q: %v", raw, err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}
+		_, _ = fmt.Fprintf(w, "%s result", r.Method)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL+"/forge/", "test-token")
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			body, wantStatus := []byte(payload), http.StatusAccepted
+			if method == http.MethodGet {
+				body, wantStatus = nil, http.StatusNotFound
+			}
+			status, got, err := client.DoRaw(context.Background(), method, path, body)
+			if err != nil || status != wantStatus || string(got) != method+" result" {
+				t.Fatalf("DoRaw = (%d, %q, %v)", status, got, err)
+			}
+		})
+	}
+}
+
+func TestDoRawBlocksInvalidRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("blocked request reached server: %s %s", r.Method, r.URL)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "")
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodHead, "/api/v1/user"},
+		{http.MethodGet, server.URL + "/api/v1/user"},
+		{http.MethodGet, "//forge.example/api/v1/user"},
+		{http.MethodGet, "/not-an-api"},
+		{http.MethodGet, "/api/v1/user#fragment"},
+		{http.MethodGet, "/api/v1/../user"},
+		{http.MethodGet, "/api/v1/%2e%2e/user"},
+		{http.MethodGet, "/api/v1/%252e%252e/user"},
+		{http.MethodGet, "/api/v1/repos%2fowner/repo"},
+		{http.MethodGet, "/api/v1/repos\\owner/repo"},
+		{http.MethodGet, "/api/v1/repos//owner/repo"},
+		{http.MethodDelete, "/api/v1/repos/owner/repo"},
+		{http.MethodDelete, "/api/v1/repos/owner/repo/?query=1"},
+		{http.MethodDelete, "/api/v1/%72epos/owner/repo"},
+		{http.MethodDelete, "/api/v1/user"},
+		{http.MethodDelete, "/api/v1/user/keys/2"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			status, body, err := client.DoRaw(context.Background(), tc.method, tc.path, nil)
+			if err == nil || status != 0 || body != nil {
+				t.Fatalf("DoRaw = (%d, %q, %v), want validation error", status, body, err)
+			}
+		})
+	}
+}
+
+func TestDoRawResponseLimitAndRedirect(t *testing.T) {
+	limitBody := strings.Repeat("x", maxRawResponseBytes)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/limit", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, limitBody)
+		if r.URL.Query().Has("over") {
+			_, _ = io.WriteString(w, "x")
+		}
+	})
+	mux.HandleFunc("/api/v1/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/target", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("DoRaw followed the redirect")
+	})
+	mux.HandleFunc("DELETE /api/v1/{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	client := NewClient(server.URL, "")
+
+	status, body, err := client.DoRaw(context.Background(), http.MethodGet, "/api/v1/limit", nil)
+	if err != nil || status != http.StatusOK || len(body) != maxRawResponseBytes {
+		t.Fatalf("exact limit = (%d, %d bytes, %v)", status, len(body), err)
+	}
+	status, body, err = client.DoRaw(context.Background(), http.MethodGet, "/api/v1/limit?over=1", nil)
+	if err == nil || status != http.StatusOK || body != nil {
+		t.Fatalf("over limit = (%d, %d bytes, %v)", status, len(body), err)
+	}
+	status, _, err = client.DoRaw(context.Background(), http.MethodGet, "/api/v1/redirect", nil)
+	if err != nil || status != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect = (%d, %v)", status, err)
+	}
+	status, _, err = client.DoRaw(context.Background(), http.MethodDelete, "/api/v1/", nil)
+	if err != nil || status != http.StatusNotFound {
+		t.Fatalf("API root = (%d, %v)", status, err)
+	}
+}
+
+func writeFakeFJ(t *testing.T, script string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "fj")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nset -eu\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestRunFJPolicy(t *testing.T) {
+	bin := writeFakeFJ(t, "printf 'executed'")
+	for _, tc := range []struct {
+		args       []string
+		allowMerge bool
+		wantError  string
+	}{
+		{[]string{"auth", "list"}, true, "fj auth is blocked"},
+		{[]string{"-H", "forge.example", "--style=minimal", "auth", "list"}, false, "fj auth is blocked"},
+		{[]string{"--host=forge.example", "repo", "--host", "forge.example", "delete"}, true, "fj repo delete is blocked"},
+		{[]string{"-Hforge.example", "repo", "delete"}, false, "fj repo delete is blocked"},
+		{[]string{"-R", "auth", "pr", "merge", "42"}, false, "fj pr merge is disabled"},
+		{[]string{"-H", "forge.example", "pr", "-Rorigin", "merge", "42"}, false, "fj pr merge is disabled"},
+		{[]string{"pr", "--remote=origin", "merge", "42"}, true, ""},
+		{[]string{"-C", "/tmp", "issue", "view", "1"}, false, "working directory overrides are blocked"},
+		{[]string{"issue", "--cwd=/tmp", "view", "1"}, false, "working directory overrides are blocked"},
+		{[]string{"issue", "view", "1", "-C/tmp"}, false, "working directory overrides are blocked"},
+		{[]string{"--cwd", "./same-worktree", "pr", "view"}, false, "working directory overrides are blocked"},
+		{[]string{"--host", "-C", "auth"}, false, "fj auth is blocked"},
+		{[]string{"issue", "view", "1", "-hC/tmp"}, false, "working directory overrides are blocked"},
+		{[]string{"pr", "-r", "other/repo", "merge", "42"}, false, "fj pr merge is disabled"},
+		{[]string{"issue", "view", "-r", "other/repo", "1"}, false, ""},
+		{[]string{"issue", "create", "--", "-C title", "--cwd=body"}, false, ""},
+		{[]string{"issue", "create", "-b--cwd", "--title=-C"}, false, ""},
+		{[]string{"issue", "create", "--body", "-C", "--cwd=/tmp"}, false, "working directory overrides are blocked"},
+		{[]string{"issue", "create", "--body"}, false, "requires a value"},
+		{[]string{"--host", "auth", "issue", "view", "1"}, false, ""},
+		{[]string{"pr", "--remote", "merge", "status", "1"}, false, ""},
+		{[]string{"issue", "comment", "1", "--body", "repo delete"}, false, ""},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			out, err := RunFJ(context.Background(), FJExecOptions{Bin: bin, Args: tc.args, AllowMerge: tc.allowMerge})
+			if tc.wantError != "" {
+				if !errors.Is(err, ErrFJBlocked) || !strings.Contains(err.Error(), tc.wantError) || out != nil {
+					t.Fatalf("policy result = (%+v, %v), want %q", out, err, tc.wantError)
+				}
+			} else if err != nil || out.Stdout != "executed" || out.ExitCode != 0 {
+				t.Fatalf("allowed result = (%+v, %v)", out, err)
+			}
+		})
+	}
+}
+
+func TestRunFJEnvironmentAndExit(t *testing.T) {
+	for key, value := range map[string]string{
+		"EDITOR": "vim", "VISUAL": "nano", "GIT_TERMINAL_PROMPT": "1",
+		"FJ_FALLBACK_HOST": "inherited.example", "XDG_DATA_HOME": "/old",
+		"FORGEJO_TOKEN": "secret", "MATRIX_ACCESS_TOKEN": "secret", "CUSTOM_SECRET": "secret",
+	} {
+		t.Setenv(key, value)
+	}
+	bin := writeFakeFJ(t, `
+test "$EDITOR" = false
+test "$VISUAL" = false
+test "$GIT_TERMINAL_PROMPT" = 0
+test "$FJ_FALLBACK_HOST" = forge.example:8443
+test -z "${FORGEJO_TOKEN+x}${MATRIX_ACCESS_TOKEN+x}${CUSTOM_SECRET+x}"
+printf '%s\n' "$PWD" "$XDG_DATA_HOME" "$@"
+printf 'diagnostic' >&2
+exit 7`)
+	ctx := childenv.WithSecrets(context.Background(), "CUSTOM_SECRET")
+	dir, dataDir := t.TempDir(), t.TempDir()
+	out, err := RunFJ(ctx, FJExecOptions{
+		Bin: bin, WorkDir: dir, Args: []string{"pr", "view", "42"},
+		FallbackHost: "forge.example:8443", DataDir: dataDir,
+	})
+	want := strings.Join([]string{dir, dataDir, "pr", "view", "42", ""}, "\n")
+	if err != nil || out.ExitCode != 7 || out.Stderr != "diagnostic" || out.Stdout != want {
+		t.Fatalf("RunFJ = (%+v, %v), want exit 7, diagnostic, and stdout %q", out, err, want)
+	}
+}
+
+func TestRunFJOutputLimitAndTimeout(t *testing.T) {
+	bin := writeFakeFJ(t, "head -c 2200000 /dev/zero; head -c 2300000 /dev/zero >&2")
+	out, err := RunFJ(context.Background(), FJExecOptions{Bin: bin, Args: []string{"version"}})
+	if err != nil || out.ExitCode != 0 {
+		t.Fatalf("RunFJ with large output failed: %v", err)
+	}
+	if len(out.Stdout) != maxFJOutputBytes || len(out.Stderr) != maxFJOutputBytes {
+		t.Fatalf("stdout length = %d, stderr length = %d", len(out.Stdout), len(out.Stderr))
+	}
+
+	bin = writeFakeFJ(t, "sleep 10 &\nwait")
+	start := time.Now()
+	out, err = RunFJ(context.Background(), FJExecOptions{
+		Bin: bin, Args: []string{"version"}, Timeout: 100 * time.Millisecond,
+	})
+	if out != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunFJ timeout = (%+v, %v)", out, err)
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("timed out process group took %v to stop", elapsed)
+	}
+}
+
+func TestFJValueFlagsAcceptCWDLikeValues(t *testing.T) {
+	for _, flag := range strings.Fields("--body -b --body-file --title -t --base --head -r --repo --milestone -H --host -R --remote --style -o --output --labels --assignees --state --limit --page") {
+		t.Run(flag, func(t *testing.T) {
+			for _, value := range []string{"-C", "--cwd=/tmp"} {
+				if err := validateFJArgs([]string{"issue", "create", flag, value}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDoRawTaskPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "token")
+	for _, tc := range []struct {
+		method, path        string
+		allowMerge, blocked bool
+	}{
+		{"GET", "/api/v1/repos/other/repo/pulls/1/merge", false, false},
+		{"GET", "/api/v1/user", false, false},
+		{"POST", "/api/v1/repos/other/repo/issues", false, true},
+		{"PUT", "/api/v1/repos/owner/other/issues/1", false, true},
+		{"PATCH", "/api/v1/repos/owner/repo-suffix/issues/1", false, true},
+		{"DELETE", "/api/v1/repos/other/repo/issues/1", false, true},
+		{"POST", "/api/v1/repos/OWNER/REPO/issues", false, false},
+		{"PATCH", "/api/v1/repos/owner/repo/issues/1", false, false},
+		{"PUT", "/api/v1/repos/owner/repo/issues/1/labels", false, false},
+		{"DELETE", "/api/v1/repos/owner/repo/issues/1/comments/2", false, false},
+		{"POST", "/api/v1/repos/owner/repo/pulls/1/%6derge/?ignored=1", false, true},
+		{"POST", "/api/v1/repos/owner/repo/pulls/1/merge", true, false},
+		{"POST", "/api/v1/repos/other/repo/pulls/1/merge", true, true},
+		{"DELETE", "/api/v1/repos/owner/repo/", true, true},
+		{"DELETE", "/api/v1/user/keys/1", true, true},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			status, _, err := client.DoRawWithPolicy(context.Background(), tc.method, tc.path, nil, RawPolicy{
+				TaskRepo: "owner/repo", AllowMerge: tc.allowMerge,
+			})
+			if tc.blocked {
+				if status != 0 || !errors.Is(err, ErrRawBlocked) {
+					t.Fatalf("blocked request returned status %d, error %v", status, err)
+				}
+			} else if err != nil || status != http.StatusNoContent {
+				t.Fatalf("allowed request returned status %d, error %v", status, err)
 			}
 		})
 	}

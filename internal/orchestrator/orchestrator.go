@@ -2,6 +2,17 @@ package orchestrator
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
 	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/docs"
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
@@ -9,69 +20,36 @@ import (
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
 	"craft.lomia.uk/CarbonC/deardev/internal/power"
 	"craft.lomia.uk/CarbonC/deardev/internal/runner"
-	"craft.lomia.uk/CarbonC/deardev/internal/settings"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 	"craft.lomia.uk/CarbonC/deardev/internal/worktree"
-	"errors"
-	"fmt"
-	"log"
-	"os"
-	"path/filepath"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"time"
 )
 
-const (
-	kvMatrixNextBatch = "matrix:next_batch"
-	kvLastReviewPref  = "forgejo:last_review:"
-	kvPRMergedPref    = "forgejo:pr_merged:"
-	kvPRClosedPref    = "forgejo:pr_closed:"
-	kvLabelInitPref   = "forgejo:label_init:"
-	kvLabelSeenPref   = "forgejo:label_seen:"
-)
+const kvMatrixNextBatch = "matrix:next_batch"
 
-// Orchestrator coordinates Forgejo polling, Matrix commands, git worktrees,
-// document fetching, agent runners, and activity-aware power management.
+// Orchestrator hosts agent sessions and routes Matrix and Forgejo events.
 type Orchestrator struct {
-	pollFailureMu     sync.Mutex
-	pollFailures      map[string]pollFailure
-	prCapabilityMu    sync.Mutex
-	prCapabilityUntil map[string]time.Time
-	store             *store.Store
-	forgejo           *forgejo.Client
-	worktree          *worktree.Manager
-	matrix            *matrix.Client
-	power             *power.Guard
-	logger            *log.Logger
+	cfg      *config.Config
+	runners  *runner.Registry
+	docs     *docs.Fetcher
+	store    *store.Store
+	forgejo  *forgejo.Client
+	worktree *worktree.Manager
+	matrix   *matrix.Client
+	power    *power.Guard
+	logger   *log.Logger
 
-	state           atomic.Pointer[runtimeState]
-	configMu        sync.Mutex
-	configUpdates   chan struct{}
-	configPath      string
-	baseConfig      *config.Config
-	injectedRunners *runner.Registry
-	injectedDocs    *docs.Fetcher
-	cfgChangedCh    chan struct{}
-
-	sem                    dynamicSemaphore
-	tracker                taskTracker
-	runCtx                 atomic.Pointer[context.Context]
-	docPublishLocks        [64]sync.Mutex
-	afterEnqueueSupplement func(int64)
-	beforePrepareSuccess   func()
-	scanMu                 sync.Mutex
-	scans                  map[string]repoScan
-
-	wg sync.WaitGroup
+	sem        dynamicSemaphore
+	tracker    taskTracker
+	runCtx     atomic.Pointer[context.Context]
+	taskMu     sync.Mutex // Serializes full task writes with PR discovery.
+	shutdownMu sync.Mutex // Serializes shutdown intent creation with cancellation.
+	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
+	pollMu     sync.Mutex
+	wg         sync.WaitGroup
 }
 
-// Options configures optional dependencies for constructing an Orchestrator.
 type Options struct {
 	ConfigPath string
-	BaseConfig *config.Config
 	Config     *config.Config
 	Store      *store.Store
 	Forgejo    *forgejo.Client
@@ -83,88 +61,71 @@ type Options struct {
 	Logger     *log.Logger
 }
 
-// New constructs an Orchestrator with sensible defaults for any nil optional components.
 func New(opts Options) (*Orchestrator, error) {
 	if opts.Store == nil {
 		return nil, errors.New("orchestrator: store is required")
 	}
-
-	logger := opts.Logger
-	if logger == nil {
-		logger = log.New(os.Stderr, "[deardev] ", log.LstdFlags)
-	}
-
-	base := opts.BaseConfig
-	if base == nil {
-		base = opts.Config
-	}
-	if opts.ConfigPath != "" {
-		opts.ConfigPath = config.ResolveConfigPath(opts.ConfigPath)
-	}
-	if base == nil {
-		if opts.ConfigPath == "" {
-			return nil, errors.New("orchestrator: config is required")
-		}
+	cfg := opts.Config
+	if cfg == nil {
 		var err error
-		base, err = config.LoadBase(opts.ConfigPath)
+		cfg, err = config.Load(config.ResolveConfigPath(opts.ConfigPath))
 		if err != nil {
 			return nil, err
 		}
 	}
-	base = base.Clone()
-	effective, err := settings.Load(context.Background(), base, opts.Store)
-	if err != nil {
-		return nil, fmt.Errorf("load effective configuration: %w", err)
+	if opts.Logger == nil {
+		opts.Logger = log.New(os.Stderr, "[deardev] ", log.LstdFlags)
 	}
-	wtMgr := opts.Worktree
-	if wtMgr == nil {
-		wtMgr = worktree.NewManager()
+	if opts.Worktree == nil {
+		opts.Worktree = worktree.NewManager()
 	}
-
-	if opts.Matrix != nil {
-		opts.Matrix.SetLogger(logger)
+	if opts.Docs == nil {
+		opts.Docs = docs.NewFetcherWithOptions(cfg.Docs.FetcherOptions())
 	}
-
-	o := &Orchestrator{
-		baseConfig:      base,
-		configPath:      opts.ConfigPath,
-		injectedRunners: opts.Runners,
-		injectedDocs:    opts.Docs,
-		cfgChangedCh:    make(chan struct{}, 1),
-		configUpdates:   make(chan struct{}, 1),
-		store:           opts.Store,
-		forgejo:         opts.Forgejo,
-		worktree:        wtMgr,
-		matrix:          opts.Matrix,
-		logger:          logger,
-	}
-
-	o.power = opts.Power
-	powerOpts := power.OptionsFromConfig(effective.Config.Power)
-	if o.power == nil {
-		o.power = power.NewGuard(powerOpts, o.activeTaskDescriptions, o.notifyMatrix)
-		o.power.UpdateOptions(powerOpts)
-	} else {
-		for key, source := range effective.Meta.KeySources {
-			if source == "db" && strings.HasPrefix(key, "power.") {
-				o.power.UpdateOptions(powerOpts)
-				break
-			}
+	if opts.Runners == nil {
+		var err error
+		opts.Runners, err = runner.BuildRegistry(cfg.Runners)
+		if err != nil {
+			return nil, err
 		}
 	}
-
-	o.sem.SetLimit(effective.Config.MaxConcurrentTasks)
-	state, err := o.makeRuntimeState(effective)
-	if err != nil {
-		return nil, err
+	o := &Orchestrator{
+		cfg: cfg, store: opts.Store, forgejo: opts.Forgejo, worktree: opts.Worktree,
+		docs: opts.Docs, runners: opts.Runners, matrix: opts.Matrix, logger: opts.Logger, power: opts.Power,
 	}
-	o.state.Store(state)
-
+	if o.matrix != nil {
+		o.matrix.SetLogger(o.logger)
+	}
+	if o.power == nil {
+		o.power = power.NewGuard(power.OptionsFromConfig(cfg.Power), o.activeTaskDescriptions, o.notifyMatrix)
+	}
+	o.sem.SetLimit(max(1, cfg.MaxConcurrentTasks))
 	return o, nil
 }
 
-func buildDefaultRegistry(cfg *config.Config) (*runner.Registry, error) {
-	return runner.BuildRegistry(cfg.Runners)
+// persistTask preserves association changes made while an execution held a task snapshot.
+func (o *Orchestrator) persistTask(ctx context.Context, t *store.Task) error {
+	o.taskMu.Lock()
+	defer o.taskMu.Unlock()
+	return o.persistTaskLocked(ctx, t, false)
+}
+
+func (o *Orchestrator) persistTaskLocked(ctx context.Context, t *store.Task, updateAutoShutdown bool) error {
+	current, err := o.store.GetTask(ctx, t.ID)
+	if err == nil {
+		if current.Status != store.StatusCleaned && t.Branch == current.Branch {
+			t.PRNumber, t.PRURL = current.PRNumber, current.PRURL
+		}
+		if t.MatrixThreadID == "" {
+			t.MatrixThreadID = current.MatrixThreadID
+		}
+		if !updateAutoShutdown {
+			t.AutoShutdown = current.AutoShutdown
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return o.store.UpsertTask(ctx, t)
 }
 
 func (o *Orchestrator) daemonContext() context.Context {
@@ -177,28 +138,27 @@ func (o *Orchestrator) daemonContext() context.Context {
 // Run starts all daemon loops (crash recovery, Forgejo polling, Matrix sync,
 // periodic power-when-idle ticks, and IPC Unix socket server) until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
-	state := o.runtime(ctx)
-	if ctx.Value(daemonLockKey{}) == state.Config.DataDir {
-		return o.run(ctx, state)
+	if ctx.Value(daemonLockKey{}) == o.cfg.DataDir {
+		return o.run(ctx)
 	}
-	return WithDaemonLock(ctx, state.Config.DataDir, func(ctx context.Context) error {
-		return o.run(ctx, state)
+	return WithDaemonLock(ctx, o.cfg.DataDir, func(ctx context.Context) error {
+		return o.run(ctx)
 	})
 }
 
-func (o *Orchestrator) run(ctx context.Context, state *runtimeState) error {
+func (o *Orchestrator) run(ctx context.Context) error {
 	o.runCtx.Store(&ctx)
 
 	if err := o.recoverInterruptedTasks(ctx); err != nil {
 		return fmt.Errorf("recover interrupted tasks: %w", err)
 	}
 
-	ipcSrv := ipc.NewServer(state.Config.SocketPath, o)
+	ipcSrv := ipc.NewServer(o.cfg.SocketPath, o)
 	if err := ipcSrv.Start(ctx); err != nil {
 		return fmt.Errorf("start ipc server: %w", err)
 	}
 	defer ipcSrv.Close()
-	o.logger.Printf("IPC listening on %s", state.Config.SocketPath)
+	o.logger.Printf("IPC listening on %s", o.cfg.SocketPath)
 
 	if o.forgejo != nil {
 		o.wg.Add(1)
@@ -208,7 +168,7 @@ func (o *Orchestrator) run(ctx context.Context, state *runtimeState) error {
 		}()
 	}
 
-	if o.matrix != nil && state.Config.Matrix.Enabled {
+	if o.matrix != nil && o.cfg.Matrix.Enabled {
 		o.wg.Add(1)
 		go func() {
 			defer o.wg.Done()
@@ -287,13 +247,13 @@ func (o *Orchestrator) recoverInterruptedTasks(ctx context.Context) error {
 	now := time.Now().UTC()
 	for _, t := range tasks {
 		if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
-			t.Status = store.StatusStopped
+			t.Status = store.StatusIdle
 			t.LastError = "interrupted by daemon restart"
 			t.FinishedAt = &now
 			if err := o.store.UpsertTask(ctx, t); err != nil {
 				return err
 			}
-			o.logger.Printf("marked stale task %s as stopped after restart", t.ID)
+			o.logger.Printf("marked stale task %s as idle after restart", t.ID)
 		}
 	}
 	return nil
@@ -316,7 +276,7 @@ func (o *Orchestrator) stopAllActive(grace time.Duration) {
 }
 
 func (o *Orchestrator) activeTaskDescriptions(ctx context.Context, excludeTaskID string) ([]string, error) {
-	tasks, err := o.store.ListActiveTasks(ctx)
+	tasks, err := o.store.ListOpenTasks(ctx)
 	if err != nil {
 		return nil, err
 	}

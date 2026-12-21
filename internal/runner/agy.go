@@ -162,11 +162,6 @@ func init() {
 	RegisterDriver(DriverSpec{
 		Name:       "agy",
 		DefaultBin: DefaultAgyOptions().Bin,
-		OverrideFields: []OverrideField{
-			{"model", "string", "Agy model"},
-			{"effort", "string", "Agy effort"},
-			{"agent", "string", "Agy agent"},
-		},
 		DefaultOptions: func() map[string]any {
 			d := DefaultAgyOptions()
 			return map[string]any{

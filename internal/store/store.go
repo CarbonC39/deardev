@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -18,42 +19,48 @@ import (
 const (
 	StatusQueued  = "queued"
 	StatusRunning = "running"
-	StatusReview  = "review"
-	StatusStopped = "stopped"
+	StatusWaiting = "waiting"
+	StatusIdle    = "idle"
 	StatusFailed  = "failed"
 	StatusCleaned = "cleaned"
 )
 
+// Task kind values.
+const (
+	TaskKindIssue    = "issue"
+	TaskKindFreeform = "freeform"
+)
+
 const timeFormat = "2006-01-02T15:04:05.000000000Z"
 
-// Task represents an issue-driven coding task managed by deardev.
+// Task represents a coding task managed by deardev.
 type Task struct {
-	DispatchNote    string     `json:"dispatch_note,omitempty"`
-	ID              string     `json:"id"`
-	ShortID         int64      `json:"short_id"`
-	Repo            string     `json:"repo"`
-	IssueNumber     int        `json:"issue_number"`
-	IssueTitle      string     `json:"issue_title"`
-	IssueURL        string     `json:"issue_url"`
-	PRNumber        int        `json:"pr_number"`
-	PRURL           string     `json:"pr_url"`
-	Branch          string     `json:"branch"`
-	BaseBranch      string     `json:"base_branch"`
-	WorktreePath    string     `json:"worktree_path"`
-	Agent           string     `json:"agent"`
-	Model           string     `json:"model"`
-	SessionID       string     `json:"session_id"`
-	Status          string     `json:"status"`
-	AutoShutdown    bool       `json:"auto_shutdown"`
-	LastError       string     `json:"last_error"`
-	LastSummary     string     `json:"last_summary"`
-	DiffStat        string     `json:"diff_stat"`
-	SourceCommentID int64      `json:"source_comment_id"`
-	AllComments     bool       `json:"all_comments"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	DispatchNote   string     `json:"dispatch_note,omitempty"`
+	ID             string     `json:"id"`
+	ShortID        int64      `json:"short_id"`
+	Repo           string     `json:"repo"`
+	IssueNumber    int        `json:"issue_number"`
+	IssueTitle     string     `json:"issue_title"`
+	IssueURL       string     `json:"issue_url"`
+	PRNumber       int        `json:"pr_number"`
+	PRURL          string     `json:"pr_url"`
+	Branch         string     `json:"branch"`
+	BaseBranch     string     `json:"base_branch"`
+	WorktreePath   string     `json:"worktree_path"`
+	Agent          string     `json:"agent"`
+	Model          string     `json:"model"`
+	SessionID      string     `json:"session_id"`
+	Status         string     `json:"status"`
+	AutoShutdown   bool       `json:"auto_shutdown"`
+	LastError      string     `json:"last_error"`
+	LastSummary    string     `json:"last_summary"`
+	DiffStat       string     `json:"diff_stat"`
+	Kind           string     `json:"kind"`
+	MatrixThreadID string     `json:"matrix_thread_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 }
 
 // Run represents a single execution attempt of an agent for a task.
@@ -84,7 +91,6 @@ type Supplement struct {
 
 // Store provides SQLite-backed persistence for tasks, runs, supplements, and key-value state.
 type Store struct {
-	overrideQueries
 	db *sql.DB
 }
 
@@ -124,7 +130,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
 
-	s := &Store{db: db, overrideQueries: overrideQueries{db}}
+	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
@@ -162,8 +168,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 	last_error TEXT NOT NULL DEFAULT '',
 	last_summary TEXT NOT NULL DEFAULT '',
 	diff_stat TEXT NOT NULL DEFAULT '',
-	source_comment_id INTEGER NOT NULL DEFAULT 0,
-	all_comments INTEGER NOT NULL DEFAULT 0,
+	kind TEXT NOT NULL DEFAULT 'issue',
+	matrix_thread_id TEXT NOT NULL DEFAULT '',
+	dispatch_note TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
 	started_at TEXT,
@@ -202,27 +209,13 @@ CREATE TABLE IF NOT EXISTS supplements (
 
 CREATE INDEX IF NOT EXISTS idx_supplements_pending ON supplements(task_id, consumed, id ASC);
 
-CREATE TABLE IF NOT EXISTS config_overrides (
-	key TEXT PRIMARY KEY,
-	value TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS repo_overrides (
-	name_key TEXT PRIMARY KEY,
-	name TEXT NOT NULL,
-	payload TEXT NOT NULL DEFAULT '{}',
-	deleted INTEGER NOT NULL DEFAULT 0,
-	updated_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS kv (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema + templatesSchema + matrixRefsSchema); err != nil {
+	if _, err := s.db.Exec(schema + matrixRefsSchema); err != nil {
 		return err
 	}
 	if err := s.addTaskColumns(); err != nil {
@@ -232,8 +225,13 @@ CREATE TABLE IF NOT EXISTS kv (
 }
 
 func (s *Store) addTaskColumns() error {
-	// Add short_id column on existing databases created before short_id existed.
-	rows, err := s.db.Query(`PRAGMA table_info(tasks)`)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`PRAGMA table_info(tasks)`)
 	if err != nil {
 		return fmt.Errorf("inspect tasks schema: %w", err)
 	}
@@ -254,18 +252,23 @@ func (s *Store) addTaskColumns() error {
 		return err
 	}
 	rows.Close()
-	if !columns["dispatch_note"] {
-		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN dispatch_note TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
+	for _, col := range []struct{ name, definition string }{
+		{"dispatch_note", "TEXT NOT NULL DEFAULT ''"},
+		{"short_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"kind", "TEXT NOT NULL DEFAULT 'issue'"},
+		{"matrix_thread_id", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if !columns[col.name] {
+			if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN " + col.name + " " + col.definition); err != nil {
+				return fmt.Errorf("add tasks.%s column: %w", col.name, err)
+			}
 		}
 	}
-	if !columns["short_id"] {
-		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN short_id INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("add tasks.short_id column: %w", err)
-		}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_matrix_thread
+		ON tasks(matrix_thread_id) WHERE matrix_thread_id <> ''`); err != nil {
+		return fmt.Errorf("index task Matrix threads: %w", err)
 	}
-
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) migrateShortIDs() error {
@@ -308,15 +311,39 @@ func (s *Store) migrateShortIDs() error {
 
 // MakeTaskID builds a deterministic, owner-qualified task ID such as "CarbonC-deardev-42".
 func MakeTaskID(repo string, issueNum int) string {
+	return fmt.Sprintf("%s-%d", repoIDPrefix(repo), issueNum)
+}
+
+// MakeFreeformTaskID builds a path-safe task ID from a supplied suffix or a random one.
+func MakeFreeformTaskID(repo, shortOrRand string) string {
+	suffix := strings.ToLower(strings.TrimSpace(shortOrRand))
+	if suffix == "" {
+		suffix = strings.ToLower(rand.Text())
+	}
+	slug := strings.Trim(taskIDSlug(suffix, false), "-")
+	slug = slug[:min(len(slug), 48)]
+	if slug != suffix {
+		digest := sha256.Sum256([]byte(suffix))
+		slug = fmt.Sprintf("%s-%x", slug, digest[:8])
+	}
+	prefix := strings.TrimLeft(strings.ReplaceAll(repoIDPrefix(repo), ".", "-"), "-")
+	return prefix + "-freeform-" + slug
+}
+
+func repoIDPrefix(repo string) string {
 	owner, name, _ := strings.Cut(strings.ToLower(strings.TrimSpace(repo)), "/")
 	digest := sha256.Sum256([]byte(owner + "\x00" + name))
-	slug := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' {
+	slug := taskIDSlug(owner+"/"+name, true)
+	return fmt.Sprintf("%s-%x", slug[:min(len(slug), 120)], digest[:8])
+}
+
+func taskIDSlug(s string, allowDot bool) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-' || allowDot && r == '.' {
 			return r
 		}
 		return '-'
-	}, owner+"/"+name)
-	return fmt.Sprintf("%s-%x-%d", slug[:min(len(slug), 120)], digest[:8], issueNum)
+	}, s)
 }
 
 // MakeTaskID builds a deterministic, owner-qualified task ID.
@@ -326,6 +353,7 @@ func (s *Store) MakeTaskID(repo string, issueNum int) string {
 
 // UpsertTask inserts or updates a task record, assigning a stable auto-incrementing
 // ShortID on first creation and preserving it on subsequent updates.
+// Use SetTaskMatrixThread to clear a thread binding.
 func (s *Store) UpsertTask(ctx context.Context, t *Task) error {
 	return s.upsertTask(ctx, t, nil)
 }
@@ -339,9 +367,17 @@ func (s *Store) upsertTask(ctx context.Context, t *Task, updateKV func(*sql.Tx) 
 	if t == nil {
 		return errors.New("task must not be nil")
 	}
-	if strings.TrimSpace(t.ID) == "" {
-		t.ID = MakeTaskID(t.Repo, t.IssueNumber)
+	if t.Kind == "" {
+		t.Kind = TaskKindIssue
 	}
+	if strings.TrimSpace(t.ID) == "" {
+		if t.Kind == TaskKindFreeform {
+			t.ID = MakeFreeformTaskID(t.Repo, "")
+		} else {
+			t.ID = MakeTaskID(t.Repo, t.IssueNumber)
+		}
+	}
+	t.Status = taskStatus(t.Status)
 	now := time.Now().UTC()
 	if t.CreatedAt.IsZero() {
 		t.CreatedAt = now
@@ -376,7 +412,7 @@ INSERT INTO tasks (
 	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
-	last_error, last_summary, diff_stat, source_comment_id, all_comments, dispatch_note,
+	last_error, last_summary, diff_stat, kind, matrix_thread_id, dispatch_note,
 	created_at, updated_at, started_at, finished_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?,
@@ -404,9 +440,9 @@ ON CONFLICT(id) DO UPDATE SET
 	last_error = excluded.last_error,
 	last_summary = excluded.last_summary,
 	diff_stat = excluded.diff_stat,
-	source_comment_id = excluded.source_comment_id,
-	all_comments = excluded.all_comments,
- dispatch_note = excluded.dispatch_note,
+	kind = excluded.kind,
+	matrix_thread_id = COALESCE(NULLIF(excluded.matrix_thread_id, ''), tasks.matrix_thread_id),
+	dispatch_note = excluded.dispatch_note,
 	updated_at = excluded.updated_at,
 	started_at = excluded.started_at,
 	finished_at = excluded.finished_at;
@@ -415,7 +451,7 @@ ON CONFLICT(id) DO UPDATE SET
 		t.ID, t.ShortID, t.Repo, t.IssueNumber, t.IssueTitle, t.IssueURL,
 		t.PRNumber, t.PRURL, t.Branch, t.BaseBranch, t.WorktreePath,
 		t.Agent, t.Model, t.SessionID, t.Status, boolToInt(t.AutoShutdown),
-		t.LastError, t.LastSummary, t.DiffStat, t.SourceCommentID, boolToInt(t.AllComments), t.DispatchNote,
+		t.LastError, t.LastSummary, t.DiffStat, t.Kind, t.MatrixThreadID, t.DispatchNote,
 		formatTime(t.CreatedAt), formatTime(t.UpdatedAt), formatNullTime(t.StartedAt), formatNullTime(t.FinishedAt),
 	); err != nil {
 		return fmt.Errorf("upsert task %s: %w", t.ID, err)
@@ -435,7 +471,7 @@ const taskSelectCols = `
 	id, short_id, repo, issue_number, issue_title, issue_url,
 	pr_number, pr_url, branch, base_branch, worktree_path,
 	agent, model, session_id, status, auto_shutdown,
-	last_error, last_summary, diff_stat, source_comment_id, all_comments, dispatch_note,
+	last_error, last_summary, diff_stat, kind, matrix_thread_id, dispatch_note,
 	created_at, updated_at, started_at, finished_at
 `
 
@@ -488,15 +524,35 @@ func (s *Store) GetTaskByRepoIssue(ctx context.Context, repo string, issueNum in
 	return t, nil
 }
 
-func (s *Store) ListReviewTasksByRepo(ctx context.Context, repo string) ([]*Task, error) {
-	q := `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE AND pr_number > 0
-		AND (status = 'review' OR (status = 'cleaned' AND NOT EXISTS (
-			SELECT 1 FROM kv WHERE key = 'forgejo:pr_merged:' || tasks.id
-			AND value = CAST(tasks.pr_number AS TEXT)
-		))) ORDER BY updated_at DESC`
-	rows, err := s.db.QueryContext(ctx, q, repo)
+// GetTaskByMatrixThread returns the task bound to a thread, or sql.ErrNoRows.
+func (s *Store) GetTaskByMatrixThread(ctx context.Context, threadID string) (*Task, error) {
+	const q = `SELECT ` + taskSelectCols + ` FROM tasks WHERE matrix_thread_id = ? AND matrix_thread_id <> ''`
+	return scanTask(s.db.QueryRowContext(ctx, q, threadID))
+}
+
+// SetTaskMatrixThread binds a task to a thread or clears the binding with an empty threadID.
+func (s *Store) SetTaskMatrixThread(ctx context.Context, taskID, threadID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET matrix_thread_id = ? WHERE id = ?`, threadID, taskID)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("set Matrix thread for %s: %w", taskID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// ListPollableTasksByRepo returns non-cleaned tasks with a PR or branch in the repository.
+func (s *Store) ListPollableTasksByRepo(ctx context.Context, repo string) ([]*Task, error) {
+	const q = `SELECT ` + taskSelectCols + ` FROM tasks WHERE repo = ? COLLATE NOCASE
+		AND status <> ? AND (pr_number > 0 OR branch <> '') ORDER BY updated_at DESC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, repo, StatusCleaned)
+	if err != nil {
+		return nil, fmt.Errorf("list pollable tasks for %s: %w", repo, err)
 	}
 	defer rows.Close()
 	return scanTasks(rows)
@@ -526,6 +582,17 @@ func (s *Store) ListActiveTasks(ctx context.Context) ([]*Task, error) {
 	rows, err := s.db.QueryContext(ctx, q, StatusQueued, StatusRunning)
 	if err != nil {
 		return nil, fmt.Errorf("list active tasks: %w", err)
+	}
+	defer rows.Close()
+	return scanTasks(rows)
+}
+
+// ListOpenTasks returns queued, running, and waiting tasks, ordered by updated_at DESC.
+func (s *Store) ListOpenTasks(ctx context.Context) ([]*Task, error) {
+	const q = `SELECT ` + taskSelectCols + ` FROM tasks WHERE status IN (?, ?, ?) ORDER BY updated_at DESC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, StatusQueued, StatusRunning, StatusWaiting)
+	if err != nil {
+		return nil, fmt.Errorf("list open tasks: %w", err)
 	}
 	defer rows.Close()
 	return scanTasks(rows)
@@ -804,7 +871,7 @@ type rowScanner interface {
 
 func scanTask(row rowScanner) (*Task, error) {
 	var t Task
-	var autoShutdown, allComments int
+	var autoShutdown int
 	var createdStr, updatedStr string
 	var startedStr, finishedStr sql.NullString
 
@@ -812,7 +879,7 @@ func scanTask(row rowScanner) (*Task, error) {
 		&t.ID, &t.ShortID, &t.Repo, &t.IssueNumber, &t.IssueTitle, &t.IssueURL,
 		&t.PRNumber, &t.PRURL, &t.Branch, &t.BaseBranch, &t.WorktreePath,
 		&t.Agent, &t.Model, &t.SessionID, &t.Status, &autoShutdown,
-		&t.LastError, &t.LastSummary, &t.DiffStat, &t.SourceCommentID, &allComments, &t.DispatchNote,
+		&t.LastError, &t.LastSummary, &t.DiffStat, &t.Kind, &t.MatrixThreadID, &t.DispatchNote,
 		&createdStr, &updatedStr, &startedStr, &finishedStr,
 	)
 	if err != nil {
@@ -820,7 +887,7 @@ func scanTask(row rowScanner) (*Task, error) {
 	}
 
 	t.AutoShutdown = autoShutdown != 0
-	t.AllComments = allComments != 0
+	t.Status = taskStatus(t.Status)
 
 	t.CreatedAt, err = parseTime(createdStr)
 	if err != nil {
@@ -839,6 +906,16 @@ func scanTask(row rowScanner) (*Task, error) {
 		return nil, fmt.Errorf("parse finished_at: %w", err)
 	}
 	return &t, nil
+}
+
+// Review and stopped tasks can both be resumed in v2.
+func taskStatus(status string) string {
+	switch status {
+	case "review", "stopped":
+		return StatusIdle
+	default:
+		return status
+	}
 }
 
 func scanTasks(rows *sql.Rows) ([]*Task, error) {

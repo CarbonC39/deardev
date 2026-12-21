@@ -3,106 +3,82 @@ package orchestrator
 import (
 	"strings"
 	"testing"
-	"time"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
-func TestFormatTaskCompletedMessage_ReadyWithSummary(t *testing.T) {
+func TestCompletionCard(t *testing.T) {
+	o := &Orchestrator{matrix: matrix.NewClient("", "", "", []string{"@alice:matrix.test", "@bob:matrix.test"})}
 	task := &store.Task{
-		ID:          "cc-demo-42",
-		ShortID:     42,
-		IssueURL:    "https://forge.example/cc/demo/issues/42",
-		PRNumber:    108,
-		PRURL:       "https://forge.example/cc/demo/pulls/108",
-		DiffStat:    "2 files changed, 15 insertions(+)",
-		LastSummary: "  Added <details> helper & \"tests\".\nVerified output.  ",
+		ID: "test-9", ShortID: 9, IssueNumber: 9, IssueURL: "https://forgejo.test/issues/9",
+		PRNumber: 10, PRURL: "https://forgejo.test/pulls/10", DiffStat: "1 file changed",
+		Branch: "deardev/issue-9",
 	}
-
-	plain, html := formatTaskCompletedMessage(task, 12*time.Second, 1, false)
-
-	for _, want := range []string{
-		"✅ [#42 cc-demo-42] Ready (12s)",
-		"2 files changed, 15 insertions(+)",
-		"PR #108: https://forge.example/cc/demo/pulls/108",
-		"Remaining active: 1",
-		"\n\nAgent reply:\nAdded <details> helper & \"tests\".\nVerified output.",
-	} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("plain message missing %q\ngot:\n%s", want, plain)
+	plain, html := o.completionCard(task, "**Ready** <script>")
+	for _, want := range []string{"✅", "@alice:matrix.test", task.PRURL, task.DiffStat} {
+		if !strings.Contains(plain, want) || !strings.Contains(html, want) {
+			t.Fatalf("missing %q in %q or %q", want, plain, html)
 		}
 	}
-
-	for _, want := range []string{
-		"✅",
-		"Ready (12s)",
-		`<a href="https://forge.example/cc/demo/issues/42">[#42 cc-demo-42]</a>`,
-		`<code>2 files changed, 15 insertions(+)</code>`,
-		`<a href="https://forge.example/cc/demo/pulls/108">PR #108</a>`,
-		"Remaining active: 1",
-		"<details><summary>Agent reply</summary>",
-		"<pre><code>Added &lt;details&gt; helper &amp; &#34;tests&#34;.\nVerified output.</code></pre></details>",
-	} {
-		if !strings.Contains(html, want) {
-			t.Errorf("html message missing %q\ngot:\n%s", want, html)
-		}
+	if strings.Contains(plain, "@bob") || strings.Contains(html, "<script>") ||
+		!strings.Contains(html, "<strong>Ready</strong> &lt;script&gt;") {
+		t.Fatalf("unexpected card %s / %s", plain, html)
+	}
+	task.PRURL = ""
+	_, html = o.completionCard(task, "")
+	if !strings.Contains(html, task.IssueURL) {
+		t.Fatalf("missing issue link in %q", html)
+	}
+	task.IssueURL = ""
+	plain, html = o.completionCard(task, "done")
+	if !strings.Contains(plain, task.Branch) || !strings.Contains(html, task.Branch) {
+		t.Fatalf("missing branch fallback in %q / %q", plain, html)
 	}
 }
 
-func TestFormatTaskCompletedMessage_NoCommitsWithQuestion(t *testing.T) {
-	task := &store.Task{
-		ID:          "cc-demo-7",
-		ShortID:     7,
-		IssueURL:    "https://forge.example/cc/demo/issues/7",
-		LastSummary: "Should <config> default to \"strict\" & fail fast?",
+func TestProminentCardHints(t *testing.T) {
+	o := &Orchestrator{matrix: matrix.NewClient("", "", "", []string{"@alice:matrix.test"})}
+	task := &store.Task{ID: "test-1", ShortID: 1}
+	qp, qh := o.prominentCard("❓", "Question from the agent", task, "Which **option**?")
+	if !strings.Contains(qp, "直接在此 Thread 回复即可继续") || !strings.Contains(qh, "直接在此 Thread 回复即可继续") ||
+		!strings.Contains(qh, "https://matrix.to/#/@alice:matrix.test") {
+		t.Fatalf("unexpected question card:\n%s\n%s", qp, qh)
 	}
-
-	plain, html := formatTaskCompletedMessage(task, 5*time.Second, 0, true)
-
-	for _, want := range []string{
-		"⚠️ [#7 cc-demo-7] No new commits (5s)",
-		"https://forge.example/cc/demo/issues/7",
-		"Remaining active: 0",
-		"Reply with !append or !rework to continue.",
-		"\n\nAgent reply:\nShould <config> default to \"strict\" & fail fast?",
-	} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("plain message missing %q\ngot:\n%s", want, plain)
-		}
-	}
-	if strings.Contains(plain, "✅") {
-		t.Errorf("noCommits plain message should not contain ✅: %s", plain)
-	}
-
-	for _, want := range []string{
-		"⚠️",
-		"No new commits (5s)",
-		"<code>!append</code>",
-		"<code>!rework</code>",
-		"<details><summary>Agent reply</summary>",
-		"<pre><code>Should &lt;config&gt; default to &#34;strict&#34; &amp; fail fast?</code></pre></details>",
-	} {
-		if !strings.Contains(html, want) {
-			t.Errorf("html message missing %q\ngot:\n%s", want, html)
-		}
-	}
-	if strings.Contains(html, "✅") {
-		t.Errorf("noCommits html message should not contain ✅: %s", html)
+	fp, fh := o.prominentCard("❌", "Task failed", task, "")
+	if !strings.Contains(fp, "Task failed") || !strings.Contains(fp, "!logs") || !strings.Contains(fh, "!logs") ||
+		!strings.Contains(fh, "https://matrix.to/#/@alice:matrix.test") {
+		t.Fatalf("unexpected failure card:\n%s\n%s", fp, fh)
 	}
 }
 
-func TestFormatTaskCompletedMessage_EmptySummaryOmitsDetails(t *testing.T) {
-	for _, noCommits := range []bool{false, true} {
-		task := &store.Task{
-			ID:          "cc-demo-9",
-			LastSummary: "   \n\t ",
+func TestStatusAndTaskDetailFormatting(t *testing.T) {
+	st := &ipc.StatusResponse{
+		ActiveTasks:          []*store.Task{{ID: "t1", ShortID: 1, Status: store.StatusRunning, Agent: "codex", IssueTitle: "Fix login"}},
+		WaitingTasks:         []*store.Task{{ID: "t2", ShortID: 2, Status: store.StatusWaiting, Agent: "agy", IssueTitle: "Need API spec"}},
+		ActivitySummary:      "idle",
+		ShutdownWhenIdle:     true,
+		ShutdownPending:      true,
+		ShutdownRemainingSec: 45,
+	}
+	sp, sh := formatStatusMessage(st)
+	for _, want := range []string{"运行中 (Running)", "等待回复 (Waiting)", "最近任务 (Recent)", "电源守卫 (Power)", "45s", "Fix login", "Need API spec"} {
+		if !strings.Contains(sp, want) || !strings.Contains(sh, want) {
+			t.Errorf("status message missing %q:\nplain=%s\nhtml=%s", want, sp, sh)
 		}
-		plain, html := formatTaskCompletedMessage(task, 3*time.Second, 0, noCommits)
-		if strings.Contains(plain, "Agent reply:") {
-			t.Errorf("noCommits=%v: plain should not include Agent reply when summary is empty:\n%s", noCommits, plain)
-		}
-		if strings.Contains(html, "<details>") {
-			t.Errorf("noCommits=%v: html should not include <details> when summary is empty:\n%s", noCommits, html)
-		}
+	}
+
+	freeDet := &ipc.TaskDetailResponse{Task: &store.Task{
+		ID: "free-3", ShortID: 3, Kind: store.TaskKindFreeform, Repo: "owner/repo",
+		IssueNumber: 0, IssueTitle: "Refactor parser", Agent: "codex", Model: "gpt-5",
+		Branch: "deardev/free-3", BaseBranch: "main", Status: store.StatusIdle,
+	}}
+	dp, dh := formatTaskDetailMessage(freeDet)
+	if strings.Contains(dp, "#0") || strings.Contains(dh, "#0") {
+		t.Fatalf("freeform task detail must not render #0:\n%s\n%s", dp, dh)
+	}
+	if !strings.Contains(dp, "自由任务") || !strings.Contains(dp, "codex / gpt-5") {
+		t.Fatalf("unexpected freeform task detail:\n%s", dp)
 	}
 }

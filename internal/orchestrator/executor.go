@@ -2,25 +2,26 @@ package orchestrator
 
 import (
 	"context"
-	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
-	"craft.lomia.uk/CarbonC/deardev/internal/config"
-	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
-	"craft.lomia.uk/CarbonC/deardev/internal/power"
-	"craft.lomia.uk/CarbonC/deardev/internal/runner"
-	"craft.lomia.uk/CarbonC/deardev/internal/store"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
-func (o *Orchestrator) launchExecution(state *runtimeState, repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool, docCount int) {
+func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool) {
 	taskCopy := *task
-	baseCtx := context.WithValue(o.daemonContext(), runtimeContextKey{}, state)
-	execCtx, cancel := context.WithCancel(childenv.WithSecrets(baseCtx, state.Config.Forgejo.TokenEnv, state.Config.Matrix.AccessTokenEnv))
-	if o.tracker.queue(taskCopy.ID, state, cancel) {
+	baseCtx := o.daemonContext()
+	execCtx, cancel := context.WithCancel(childenv.WithSecrets(baseCtx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv))
+	if o.tracker.queue(taskCopy.ID, cancel) {
 		cancel()
 	}
 
@@ -28,7 +29,7 @@ func (o *Orchestrator) launchExecution(state *runtimeState, repoCfg *config.Repo
 	go func() {
 		defer o.wg.Done()
 		defer cancel()
-		o.executeTask(execCtx, repoCfg, &taskCopy, kind, prompt, resume, docCount)
+		o.executeTask(execCtx, repoCfg, &taskCopy, kind, prompt, resume)
 	}()
 }
 
@@ -39,7 +40,6 @@ func (o *Orchestrator) executeTask(
 	kind string,
 	initialPrompt string,
 	resume bool,
-	docCount int,
 ) {
 	released := false
 	defer func() {
@@ -55,8 +55,6 @@ func (o *Orchestrator) executeTask(
 	}
 
 	defer o.sem.Release()
-	ctx = o.pinRuntime(ctx)
-	state := o.runtime(ctx)
 
 	ex := o.tracker.start(t.ID)
 
@@ -71,22 +69,30 @@ func (o *Orchestrator) executeTask(
 		return
 	}
 	t.ShortID, t.AutoShutdown = latest.ShortID, latest.AutoShutdown
-	if t.AutoShutdown {
-		o.tracker.setAutoShutdown(ex, o.power.CancelGen())
-	}
 
+	if err := o.ensureTaskThread(ctx, t); err != nil {
+		o.failTask(ctx, t, err)
+		return
+	}
 	startTime := time.Now().UTC()
 	t.Status = store.StatusRunning
 	t.StartedAt = &startTime
 	t.FinishedAt = nil
 	t.LastError = ""
-	if err := o.store.UpsertTask(ctx, t); err != nil {
+	if err := o.persistTask(ctx, t); err != nil {
 		o.failTask(ctx, t, err)
 		return
 	}
 
-	taskDir := state.Config.TaskDir(t.ID)
-	docsDir := filepath.Join(taskDir, "docs")
+	taskDir, err := taskArtifactPath(o.cfg.DataDir, t.ID)
+	if err != nil {
+		o.failTask(ctx, t, err)
+		return
+	}
+	if info, err := os.Lstat(taskDir); err == nil && !info.IsDir() {
+		o.failTask(ctx, t, fmt.Errorf("task artifact path %q must be a directory", taskDir))
+		return
+	}
 	logsDir := filepath.Join(taskDir, "logs")
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		o.failTask(ctx, t, err)
@@ -97,24 +103,9 @@ func (o *Orchestrator) executeTask(
 		o.failTask(ctx, t, fmt.Errorf("prepare worktree: %w", err))
 		return
 	}
-	beforeHead, err := o.worktree.HeadSHA(ctx, t.WorktreePath)
-	if err != nil {
-		o.failTask(ctx, t, fmt.Errorf("read initial HEAD: %w", err))
-		return
-	}
-	if _, err := os.Stat(docsDir); err == nil {
-		if _, err := o.worktree.LinkDocsDir(ctx, t.WorktreePath, docsDir); err != nil {
-			o.failTask(ctx, t, fmt.Errorf("link docs dir: %w", err))
-			return
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		o.failTask(ctx, t, fmt.Errorf("inspect docs: %w", err))
-		return
-	}
+	o.notifyTask(ctx, t, "🚀 Started with "+t.Agent, "")
 
-	o.notifyTaskStarted(ctx, t, kind, docCount)
-
-	r, err := state.runners.Get(t.Agent)
+	r, err := o.runners.Get(t.Agent)
 	if err != nil {
 		o.failTask(ctx, t, err)
 		return
@@ -143,38 +134,38 @@ func (o *Orchestrator) executeTask(
 		}
 		return sups, err
 	}
-	prepareSupplement := func(sups []*store.Supplement) error {
+	prepareSupplement := func(sups []*store.Supplement) {
+		currentKind = "append"
+		messages := make([]string, 0, len(sups))
 		for _, sup := range sups {
 			claims = append(claims, sup.ID)
-		}
-		currentKind = "append"
-		for _, sup := range sups {
+			messages = append(messages, sup.Content)
 			if sup.Kind == "steer" {
 				currentKind = "steer"
-				break
 			}
 		}
-		prompt, err := o.buildSupplementTurnPrompt(ctx, currentKind, sups, t.WorktreePath, docsDir, nil)
-		currentPrompt = prompt
+		currentPrompt = strings.Join(messages, "\n\n")
 		useResume = t.SessionID != ""
-		return err
 	}
 	if currentPrompt == "" && (kind == "append" || kind == "steer") {
 		sups, err := claimPending()
-		if err == nil {
-			err = prepareSupplement(sups)
-		}
 		if err != nil {
 			o.failTask(ctx, t, err)
 			return
 		}
+		prepareSupplement(sups)
 	}
 
 	for {
-		// Check if user requested stop during worktree/docs preparation before launching runner.
+		// Check if user requested stop during worktree preparation before launching the runner.
 		if o.tracker.stopping(ex) || ctx.Err() != nil {
 			o.markStopped(t, "stopped before runner launch")
 			return
+		}
+
+		prompt := currentPrompt
+		if t.SessionID == "" && (currentKind == "append" || currentKind == "steer") {
+			prompt = o.triggerPrompt(t) + "\n\nAdditional guidance:\n" + currentPrompt
 		}
 
 		t.LastSummary = ""
@@ -182,7 +173,7 @@ func (o *Orchestrator) executeTask(
 		promptPath := filepath.Join(taskDir, fmt.Sprintf("prompt-%s-%s.md", currentKind, turnTS))
 		logPath := filepath.Join(logsDir, fmt.Sprintf("run-%s-%s.log", currentKind, turnTS))
 		lastMsgPath := filepath.Join(taskDir, fmt.Sprintf("last-message-%s-%s.md", currentKind, turnTS))
-		if err := os.WriteFile(promptPath, []byte(currentPrompt), 0o600); err != nil {
+		if err := os.WriteFile(promptPath, []byte(prompt), 0o600); err != nil {
 			o.failTask(ctx, t, err)
 			return
 		}
@@ -203,29 +194,36 @@ func (o *Orchestrator) executeTask(
 			return
 		}
 
+		taskToken := o.tracker.resetTurn(ctx, ex)
 		req := runner.RunRequest{
 			TaskID:          t.ID,
 			WorktreePath:    t.WorktreePath,
-			Prompt:          currentPrompt,
+			Prompt:          prompt,
 			SessionID:       t.SessionID,
 			Model:           t.Model,
 			LogPath:         logPath,
 			LastMessagePath: lastMsgPath,
 			ExtraEnv: []string{
+				"DEARDEV_SOCKET=" + o.cfg.SocketPath,
+				"DEARDEV_TASK_TOKEN=" + taskToken,
 				"DEARDEV_TASK_ID=" + t.ID,
 				"DEARDEV_REPO=" + t.Repo,
-				"DEARDEV_ISSUE_URL=" + t.IssueURL,
 			},
 			OnSessionID: func(sid string) {
 				if sid == "" {
 					return
 				}
+				o.taskMu.Lock()
+				defer o.taskMu.Unlock()
 				if err := o.store.SetTaskSession(context.Background(), t.ID, sid); err != nil {
 					o.logger.Printf("persist session for task %s: %v", t.ID, err)
 				}
 			},
 		}
 
+		if t.IssueURL != "" {
+			req.ExtraEnv = append(req.ExtraEnv, "DEARDEV_ISSUE_URL="+t.IssueURL)
+		}
 		var proc *runner.RunningProcess
 		if useResume && t.SessionID != "" {
 			proc, err = r.Resume(ctx, t.SessionID, req)
@@ -233,6 +231,12 @@ func (o *Orchestrator) executeTask(
 			proc, err = r.Start(ctx, req)
 		}
 		if err != nil {
+			o.tracker.endTurn(ex)
+			if o.tracker.stopping(ex) || ctx.Err() != nil {
+				o.finishRun(runID, "stopped", 1, "stopped during runner launch")
+				o.markStopped(t, "stopped during runner launch")
+				return
+			}
 			o.finishRun(runID, "failed", 1, err.Error())
 			o.failTask(ctx, t, fmt.Errorf("launch %s: %w", t.Agent, err))
 			return
@@ -242,6 +246,7 @@ func (o *Orchestrator) executeTask(
 			if stopErr := proc.Stop(time.Second); stopErr != nil {
 				err = errors.Join(err, stopErr)
 			}
+			o.tracker.endTurn(ex)
 			o.finishRun(runID, "failed", 1, err.Error())
 			o.failTask(ctx, t, fmt.Errorf("acknowledge delivered supplements: %w", err))
 			return
@@ -259,6 +264,7 @@ func (o *Orchestrator) executeTask(
 		}
 
 		res, waitErr := proc.Wait()
+		o.tracker.endTurn(ex)
 
 		stopReq, steerPending := o.tracker.clearProcess(ex)
 		stopReq = stopReq || ctx.Err() != nil
@@ -276,7 +282,7 @@ func (o *Orchestrator) executeTask(
 			return
 		}
 
-		if !steerPending && (waitErr != nil || (res != nil && res.ExitCode != 0)) {
+		if !steerPending && (waitErr != nil || exitCodeOf(res) != 0) {
 			errMsg := fmt.Sprintf("exit code %d", exitCodeOf(res))
 			if waitErr != nil {
 				errMsg = waitErr.Error()
@@ -291,7 +297,7 @@ func (o *Orchestrator) executeTask(
 		} else {
 			o.finishRun(runID, "succeeded", 0, "")
 		}
-		if err := o.store.UpsertTask(ctx, t); err != nil {
+		if err := o.persistTask(ctx, t); err != nil {
 			o.failTask(ctx, t, err)
 			return
 		}
@@ -307,7 +313,7 @@ func (o *Orchestrator) executeTask(
 			if len(sups) != 0 {
 				break
 			}
-			stopping, retry, _, _ := o.tracker.checkCompletion(t.ID, ex, seq, false)
+			stopping, retry, _ := o.tracker.checkCompletion(t.ID, ex, seq, false)
 			if stopping || ctx.Err() != nil {
 				o.markStopped(t, "stopped while finalizing")
 				return
@@ -315,32 +321,29 @@ func (o *Orchestrator) executeTask(
 			if retry {
 				continue
 			}
-			if o.beforePrepareSuccess != nil {
-				o.beforePrepareSuccess()
+			asked, doneSent, _ := o.tracker.turnFlags(ex)
+			now := time.Now().UTC()
+			t.Status, t.FinishedAt = store.StatusIdle, &now
+			if asked {
+				t.Status = store.StatusWaiting
+			} else {
+				o.updateDiffStat(ctx, t)
+				if !doneSent {
+					o.discoverTaskPR(ctx, t)
+				}
 			}
-			noCommits, err := o.prepareSuccess(ctx, repoCfg, t, beforeHead)
+			o.taskMu.Lock()
+			if !asked {
+				t.AutoShutdown = false
+			}
+			err := o.persistTaskLocked(ctx, t, !asked)
+			o.taskMu.Unlock()
 			if err != nil {
 				o.failTask(ctx, t, err)
 				return
 			}
-			stopping, retry, after, _ := o.tracker.checkCompletion(t.ID, ex, seq, false)
-			if stopping || ctx.Err() != nil {
-				o.markStopped(t, "stopped while finalizing")
-				return
-			}
-			if retry {
-				continue
-			}
-
-			now := time.Now().UTC()
-			t.Status, t.FinishedAt = store.StatusReview, &now
-			t.AutoShutdown = t.AutoShutdown || after
-			if err := o.store.UpsertTask(ctx, t); err != nil {
-				o.failTask(ctx, t, err)
-				return
-			}
 			for {
-				stopping, retry, _, pending := o.tracker.checkCompletion(t.ID, ex, seq, true)
+				stopping, retry, pending := o.tracker.checkCompletion(t.ID, ex, seq, true)
 				if stopping {
 					o.markStopped(t, "stopped while finalizing")
 					return
@@ -351,21 +354,24 @@ func (o *Orchestrator) executeTask(
 				}
 				if !retry {
 					released = true
-					o.finalizeSuccess(ctx, t, time.Since(startTime), ex, noCommits)
+					if !asked {
+						if !doneSent {
+							plain, html := o.completionCard(t, t.LastSummary)
+							o.notifyTaskMention(ctx, t, plain, html)
+						}
+						o.finishPower(ctx, t, ex)
+					}
 					return
 				}
 				t.Status, t.FinishedAt = store.StatusRunning, nil
-				if err := o.store.UpsertTask(ctx, t); err != nil {
+				if err := o.persistTask(ctx, t); err != nil {
 					o.failTask(ctx, t, err)
 					return
 				}
 				break
 			}
 		}
-		if err := prepareSupplement(sups); err != nil {
-			o.failTask(ctx, t, err)
-			return
-		}
+		prepareSupplement(sups)
 	}
 }
 
@@ -377,93 +383,31 @@ func (o *Orchestrator) finishRun(id int64, status string, exitCode int, detail s
 
 func (o *Orchestrator) markStopped(t *store.Task, reason string) {
 	now := time.Now().UTC()
-	t.Status = store.StatusStopped
+	t.Status = store.StatusIdle
 	t.LastError = reason
 	t.FinishedAt = &now
-	if err := o.store.UpsertTask(context.Background(), t); err != nil {
+	if err := o.persistTask(context.Background(), t); err != nil {
 		o.logger.Printf("persist %s status for %s: %v", t.Status, t.ID, err)
 		return
 	}
-	tag := taskTag(t)
-	o.notifyMatrixRef(context.Background(),
-		fmt.Sprintf("🛑 [%s] Stopped (%s; worktree & session preserved)", tag, reason),
-		fmt.Sprintf("🛑 %s Stopped (%s; worktree & session preserved)", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(reason)),
-		"task", t.ID,
-	)
+	o.notifyTask(context.Background(), t, "🛑 Stopped. "+reason, "")
 	o.power.TickWhenIdle(context.Background())
 }
 
-func (o *Orchestrator) prepareSuccess(ctx context.Context, repoCfg *config.RepoConfig, t *store.Task, beforeHead string) (bool, error) {
-	// Guard against agents that modified files and exited without committing.
-	if dirty, err := o.worktree.HasUncommittedChanges(ctx, t.WorktreePath); err != nil {
-		return false, err
-	} else if dirty {
-		return false, errors.New("agent left uncommitted changes in worktree; review worktree or run rework to commit and push")
-	}
-
-	ahead, err := o.worktree.CommitCountAhead(ctx, t.WorktreePath, t.BaseBranch)
-	if err != nil {
-		return false, err
-	}
-	afterHead, err := o.worktree.HeadSHA(ctx, t.WorktreePath)
-	if err != nil {
-		return false, fmt.Errorf("read final HEAD: %w", err)
-	}
-	noCommits := ahead == 0 || afterHead == beforeHead
-
+func (o *Orchestrator) updateDiffStat(ctx context.Context, t *store.Task) {
 	if diff, err := o.worktree.DiffStat(ctx, t.WorktreePath, t.BaseBranch); err == nil {
 		t.DiffStat = diff
-	} else {
-		o.logger.Printf("read diff stat for %s: %v", t.ID, err)
 	}
-
-	if !noCommits && o.forgejo != nil && config.BoolVal(repoCfg.AutoCreatePR, true) {
-		if owner, repo, ok := splitOwnerRepo(t.Repo); ok {
-			if err := o.ensurePR(ctx, owner, repo, t, ahead); err != nil {
-				return false, err
-			}
-		}
-	}
-
-	return noCommits, nil
 }
 
-func (o *Orchestrator) finalizeSuccess(ctx context.Context, t *store.Task, elapsed time.Duration, ex *activeExecution, noCommits bool) {
-	if o.forgejo != nil && !noCommits {
-		state := o.runtime(ctx)
-		if owner, repo, ok := splitOwnerRepo(t.Repo); ok {
-			// Only remove configured trigger labels after the task and PR delivery actually succeed.
-			triggerLabels := state.Config.TriggerLabels()
-			if !noCommits && len(triggerLabels) > 0 && config.BoolVal(state.Config.Forgejo.RemoveTriggerLabel, true) {
-				if iss, err := o.forgejo.GetIssue(ctx, owner, repo, t.IssueNumber); err != nil {
-					o.logger.Printf("read issue before removing trigger labels for %s: %v", t.ID, err)
-				} else {
-					for _, triggerLabel := range triggerLabels {
-						for _, lbl := range iss.Labels {
-							if strings.EqualFold(lbl.Name, triggerLabel) {
-								if err := o.forgejo.RemoveIssueLabelByName(ctx, owner, repo, t.IssueNumber, triggerLabel); err != nil {
-									o.logger.Printf("remove trigger label %q on %s#%d: %v", triggerLabel, t.Repo, t.IssueNumber, err)
-								} else {
-									seenKey := kvLabelSeenPref + t.Repo + ":" + strings.ToLower(triggerLabel)
-									o.removeLabelSeen(ctx, seenKey, t.IssueNumber)
-								}
-								break
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
+func (o *Orchestrator) finishPower(ctx context.Context, t *store.Task, ex *activeExecution) {
 	shutdownGen, autoGen := o.tracker.shutdownIntents(ex)
-	o.notifyTaskCompleted(ctx, t, elapsed, noCommits)
 	switch {
-	case !noCommits && shutdownGen != nil:
+	case shutdownGen != nil:
 		o.power.Handle(ctx, power.Request{
 			WhenIdle: true, AuthorizedAgent: true, ExpectedCancelGen: shutdownGen, Source: "agent:" + t.ID,
 		})
-	case !noCommits && autoGen != nil:
+	case autoGen != nil:
 		o.power.Handle(ctx, power.Request{
 			WhenIdle: true, ExpectedCancelGen: autoGen, Source: "auto-shutdown:" + t.ID,
 		})
@@ -477,16 +421,12 @@ func (o *Orchestrator) failTask(ctx context.Context, t *store.Task, err error) {
 	t.Status = store.StatusFailed
 	t.LastError = err.Error()
 	t.FinishedAt = &now
-	if persistErr := o.store.UpsertTask(context.Background(), t); persistErr != nil {
+	if persistErr := o.persistTask(context.Background(), t); persistErr != nil {
 		err = errors.Join(err, fmt.Errorf("persist failed status: %w", persistErr))
 	}
 
 	o.logger.Printf("task %s failed: %v", t.ID, err)
-	tag := taskTag(t)
-	o.notifyMatrixRef(context.Background(),
-		fmt.Sprintf("❌ [%s] Failed: %s", tag, err.Error()),
-		fmt.Sprintf("❌ %s Failed: %s", matrix.FormatBold("["+tag+"]"), matrix.EscapeHTML(err.Error())),
-		"task", t.ID,
-	)
+	plain, html := o.prominentCard("❌", "Task failed", t, "")
+	o.notifyTaskMention(context.Background(), t, plain+"\n"+err.Error(), html+matrix.FormatPre(err.Error()))
 	o.power.TickWhenIdle(context.Background())
 }

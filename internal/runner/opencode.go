@@ -119,10 +119,6 @@ func init() {
 	RegisterDriver(DriverSpec{
 		Name:       "opencode",
 		DefaultBin: DefaultOpencodeOptions().Bin,
-		OverrideFields: []OverrideField{
-			{"model", "string", "Opencode model"},
-			{"agent", "string", "Opencode agent"},
-		},
 		DefaultOptions: func() map[string]any {
 			d := DefaultOpencodeOptions()
 			return map[string]any{

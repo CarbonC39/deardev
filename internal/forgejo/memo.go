@@ -15,6 +15,17 @@ type ParsedTarget struct {
 	CommentID   int64
 }
 
+// NoteWithCommentFocus adds guidance when the target points to an issue comment.
+func (t ParsedTarget) NoteWithCommentFocus(note string) string {
+	if t.CommentID <= 0 {
+		return note
+	}
+	if note != "" {
+		note += "\n\n"
+	}
+	return note + "Focus on comment #" + strconv.FormatInt(t.CommentID, 10)
+}
+
 var attachmentURLRegex = regexp.MustCompile(`(?:https?://[^\s\)\]"'<>]+|/[^\s\)\]"'<>]*)?/attachments/[0-9a-zA-Z-]+`)
 
 // StripIgnoredSections removes Markdown ATX sections whose heading title matches

@@ -30,7 +30,8 @@ type RunRequest struct {
 	Effort          string
 	LogPath         string
 	LastMessagePath string
-	ExtraEnv        []string
+	// ExtraEnv supplies task-scoped KEY=value entries to the child process.
+	ExtraEnv []string
 	// OnSessionID is invoked as soon as the runner emits its root session ID.
 	OnSessionID func(sessionID string)
 }
@@ -300,7 +301,7 @@ func startProcess(
 	if len(req.ExtraEnv) > 0 {
 		env = append(env, req.ExtraEnv...)
 	}
-	cmd.Env = childenv.Filter(ctx, env)
+	cmd.Env = childProcessEnv(ctx, env)
 
 	if hasStdin {
 		cmd.Stdin = strings.NewReader(stdinData)
@@ -499,6 +500,11 @@ func startProcess(
 	}
 
 	return rp, nil
+}
+
+func childProcessEnv(ctx context.Context, env []string) []string {
+	env = childenv.Filter(ctx, env)
+	return append(env, "EDITOR=false", "VISUAL=false", "GIT_TERMINAL_PROMPT=0")
 }
 
 func writeLastMessageFile(path, content string) error {

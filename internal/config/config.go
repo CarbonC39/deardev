@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -53,8 +52,7 @@ func (d Duration) String() string {
 
 // Config is the top-level configuration for deardev.
 type Config struct {
-	WorkspaceRoot      string `toml:"workspace_root"`
-	defined            map[string]bool
+	WorkspaceRoot      string        `toml:"workspace_root"`
 	DataDir            string        `toml:"data_dir"`
 	SocketPath         string        `toml:"socket_path"`
 	MaxConcurrentTasks int           `toml:"max_concurrent_tasks"`
@@ -63,36 +61,25 @@ type Config struct {
 	Docs               DocsConfig    `toml:"docs"`
 	Matrix             MatrixConfig  `toml:"matrix"`
 	Runners            RunnersConfig `toml:"runners"`
-	Prompts            PromptsConfig `toml:"prompts"`
 	Power              PowerConfig   `toml:"power"`
 	Repos              []RepoConfig  `toml:"repos"`
 }
 
-// PromptsConfig configures custom Go text/template prompt templates.
-// Values may be a preset name from Presets, a file path (supports ~), or an inline template string.
-type PromptsConfig struct {
-	Initial    string            `toml:"initial"`
-	Rework     string            `toml:"rework"`
-	Supplement string            `toml:"supplement"`
-	Presets    map[string]string `toml:"presets"`
-}
-
 // ForgejoConfig configures Forgejo polling and issue/PR interactions.
 type ForgejoConfig struct {
-	HostAliases        []string          `toml:"host_aliases"`
-	AutoSyncMerged     *bool             `toml:"auto_sync_merged"`
-	AutoCleanupMerged  *bool             `toml:"auto_cleanup_merged"`
-	URL                string            `toml:"url"`
-	Token              string            `toml:"token"`
-	TokenEnv           string            `toml:"token_env"`
-	TokenFile          string            `toml:"token_file"`
-	PollInterval       Duration          `toml:"poll_interval"`
-	AllowedAuthors     []string          `toml:"allowed_authors"`
-	TriggerLabel       string            `toml:"trigger_label"`
-	LabelTemplates     map[string]string `toml:"label_templates"`
-	RemoveTriggerLabel *bool             `toml:"remove_trigger_label"`
-	SolutionReaction   string            `toml:"solution_reaction"`
-	IgnoreSections     []string          `toml:"ignore_sections"`
+	FJBin             string   `toml:"fj_bin"`
+	FJDataDir         string   `toml:"fj_data_dir"`
+	AllowAgentMerge   bool     `toml:"allow_agent_merge"`
+	HostAliases       []string `toml:"host_aliases"`
+	AutoSyncMerged    *bool    `toml:"auto_sync_merged"`
+	AutoCleanupMerged *bool    `toml:"auto_cleanup_merged"`
+	URL               string   `toml:"url"`
+	Token             string   `toml:"token"`
+	TokenEnv          string   `toml:"token_env"`
+	TokenFile         string   `toml:"token_file"`
+	PollInterval      Duration `toml:"poll_interval"`
+	AllowedAuthors    []string `toml:"allowed_authors"`
+	TriggerLabel      string   `toml:"trigger_label"`
 }
 
 // DocsConfig configures external documentation export via rclone.
@@ -137,32 +124,18 @@ type PowerConfig struct {
 
 // RepoConfig configures a managed repository.
 type RepoConfig struct {
-	Alias          string `toml:"alias"`
-	Name           string `toml:"name"`
-	LocalPath      string `toml:"local_path"`
-	DefaultBase    string `toml:"default_base"`
-	DefaultAgent   string `toml:"default_agent"`
-	BranchPrefix   string `toml:"branch_prefix"`
-	BootstrapCmd   string `toml:"bootstrap_cmd"`
-	PromptTemplate string `toml:"prompt_template"`
-	AutoShutdown   bool   `toml:"auto_shutdown"`
-	AutoCreatePR   *bool  `toml:"auto_create_pr"`
+	Alias        string `toml:"alias"`
+	Name         string `toml:"name"`
+	LocalPath    string `toml:"local_path"`
+	DefaultBase  string `toml:"default_base"`
+	DefaultAgent string `toml:"default_agent"`
+	BranchPrefix string `toml:"branch_prefix"`
+	BootstrapCmd string `toml:"bootstrap_cmd"`
+	AutoShutdown bool   `toml:"auto_shutdown"`
 }
 
 // Load reads, parses, applies defaults, expands paths, and validates a TOML configuration file.
 func Load(path string) (*Config, error) {
-	cfg, err := LoadBase(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("validate config %s: %w", path, err)
-	}
-	return cfg, nil
-}
-
-// LoadBase loads TOML and defaults before validation of the merged configuration.
-func LoadBase(path string) (*Config, error) {
 	path, err := ResolveConfigPathStrict(path)
 	if err != nil {
 		return nil, fmt.Errorf("config path: %w", err)
@@ -191,24 +164,18 @@ func LoadBase(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.applyDefaults(&md)
+	cfg.applyDefaults(md)
 	if err := cfg.expandPaths(); err != nil {
 		return nil, err
 	}
 
-	cfg.defined = make(map[string]bool)
-	for _, key := range md.Keys() {
-		if len(key) >= 2 && key[0] == "runners" {
-			spec, _ := runner.LookupDriver(key[1])
-			cfg.defined[strings.Join(append([]string{"runners", spec.Name}, key[2:]...), ".")] = true
-		} else {
-			cfg.defined[strings.Join(key, ".")] = true
-		}
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
 	}
 	return cfg, nil
 }
 
-func (c *Config) applyDefaults(md *toml.MetaData) {
+func (c *Config) applyDefaults(md toml.MetaData) {
 	if strings.TrimSpace(c.DataDir) == "" {
 		c.DataDir = DefaultDataDir()
 	}
@@ -233,20 +200,14 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 	if c.Forgejo.PollInterval == 0 {
 		c.Forgejo.PollInterval = Duration(20 * time.Second)
 	}
-	if (md == nil || !md.IsDefined("forgejo", "trigger_label")) && strings.TrimSpace(c.Forgejo.TriggerLabel) == "" {
+	if !md.IsDefined("forgejo", "trigger_label") && strings.TrimSpace(c.Forgejo.TriggerLabel) == "" {
 		c.Forgejo.TriggerLabel = "ai"
 	}
-	if c.Forgejo.RemoveTriggerLabel == nil {
-		c.Forgejo.RemoveTriggerLabel = new(true)
-	}
-	if strings.TrimSpace(c.Forgejo.SolutionReaction) == "" {
-		c.Forgejo.SolutionReaction = "rocket"
+	if strings.TrimSpace(c.Forgejo.FJBin) == "" {
+		c.Forgejo.FJBin = "fj"
 	}
 	if c.Forgejo.HostAliases == nil {
 		c.Forgejo.HostAliases = []string{}
-	}
-	if c.Forgejo.IgnoreSections == nil {
-		c.Forgejo.IgnoreSections = []string{}
 	}
 
 	// Docs defaults.
@@ -259,10 +220,10 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 	if c.Docs.MaxFiles == nil {
 		c.Docs.MaxFiles = new(int(50))
 	}
-	if (md == nil || !md.IsDefined("docs", "fetch_timeout")) && c.Docs.FetchTimeout == 0 {
+	if !md.IsDefined("docs", "fetch_timeout") && c.Docs.FetchTimeout == 0 {
 		c.Docs.FetchTimeout = Duration(2 * time.Minute)
 	}
-	if (md == nil || !md.IsDefined("docs", "retention")) && c.Docs.Retention == 0 {
+	if !md.IsDefined("docs", "retention") && c.Docs.Retention == 0 {
 		c.Docs.Retention = Duration(7 * 24 * time.Hour)
 	}
 	if strings.TrimSpace(c.Docs.RcloneBin) == "" {
@@ -277,8 +238,6 @@ func (c *Config) applyDefaults(md *toml.MetaData) {
 
 	// Matrix normalization.
 	c.Matrix.HomeserverURL = strings.TrimRight(strings.TrimSpace(c.Matrix.HomeserverURL), "/")
-
-	// Runners defaults.
 
 	// Power defaults.
 	if c.Power.Enabled == nil {
@@ -317,9 +276,6 @@ func (c *Config) applyRepoDefaults() {
 		if strings.TrimSpace(c.Repos[i].BranchPrefix) == "" {
 			c.Repos[i].BranchPrefix = "deardev"
 		}
-		if c.Repos[i].AutoCreatePR == nil {
-			c.Repos[i].AutoCreatePR = new(true)
-		}
 	}
 }
 
@@ -335,6 +291,7 @@ func (c *Config) absolutePaths() []configPath {
 		{"data_dir", &c.DataDir, true},
 		{"socket_path", &c.SocketPath, true},
 		{"forgejo.token_file", &c.Forgejo.TokenFile, false},
+		{"forgejo.fj_data_dir", &c.Forgejo.FJDataDir, false},
 		{"matrix.access_token_file", &c.Matrix.AccessTokenFile, false},
 	}
 	for i := range c.Repos {
@@ -357,6 +314,9 @@ func (c *Config) expandPaths() error {
 			return err
 		}
 	}
+	if err := expand("forgejo.fj_bin", &c.Forgejo.FJBin, expandBinaryPath); err != nil {
+		return err
+	}
 	if err := expand("docs.rclone_bin", &c.Docs.RcloneBin, expandBinaryPath); err != nil {
 		return err
 	}
@@ -371,39 +331,7 @@ func (c *Config) expandPaths() error {
 		}
 		opts["bin"] = bin
 	}
-	templates := []configPath{
-		{"prompts.initial", &c.Prompts.Initial, false},
-		{"prompts.rework", &c.Prompts.Rework, false},
-		{"prompts.supplement", &c.Prompts.Supplement, false},
-	}
-	for i := range c.Repos {
-		templates = append(templates, configPath{fmt.Sprintf("repos[%d].prompt_template", i), &c.Repos[i].PromptTemplate, false})
-	}
-	for _, path := range templates {
-		if err := expand(path.key, path.value, expandTemplatePath); err != nil {
-			return err
-		}
-	}
-	for prefix, group := range map[string]map[string]string{
-		"prompts.presets.":         c.Prompts.Presets,
-		"forgejo.label_templates.": c.Forgejo.LabelTemplates,
-	} {
-		for key, value := range group {
-			if err := expand(prefix+key, &value, expandTemplatePath); err != nil {
-				return err
-			}
-			group[key] = value
-		}
-	}
 	return nil
-}
-
-func expandTemplatePath(s string) (string, error) {
-	trimmed := strings.TrimSpace(s)
-	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") || trimmed == "~" {
-		return expandHomeStrict(trimmed)
-	}
-	return s, nil
 }
 
 func expandBinaryPath(p string) (string, error) {
@@ -550,6 +478,15 @@ func ResolveSecret(direct, envVar, filePath string) (string, error) {
 	return "", errors.New("secret not configured")
 }
 
+// ForgejoHost returns the configured Forgejo hostname and optional port for fj.
+func (c *Config) ForgejoHost() string {
+	u, err := url.Parse(strings.TrimSpace(c.Forgejo.URL))
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
 // ForgejoToken resolves the configured Forgejo API token.
 func (c *Config) ForgejoToken() (string, error) {
 	return ResolveSecret(c.Forgejo.Token, c.Forgejo.TokenEnv, c.Forgejo.TokenFile)
@@ -616,114 +553,6 @@ func (c *Config) WorktreeDir(repo string, issueNum int) string {
 // TaskDir returns <DataDir>/tasks/<taskID>.
 func (c *Config) TaskDir(taskID string) string {
 	return filepath.Join(c.DataDir, "tasks", taskID)
-}
-
-// TriggerLabels returns all configured Forgejo trigger labels, placing specific
-// LabelTemplates keys BEFORE the generic TriggerLabel so a specific template label
-// wins if both are attached to the same issue.
-func (c *Config) TriggerLabels() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	add := func(lbl string) {
-		lbl = strings.TrimSpace(lbl)
-		if lbl == "" {
-			return
-		}
-		key := strings.ToLower(lbl)
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, lbl)
-	}
-	var extra []string
-	for k := range c.Forgejo.LabelTemplates {
-		extra = append(extra, k)
-	}
-	sort.Strings(extra)
-	for _, k := range extra {
-		add(k)
-	}
-	add(c.Forgejo.TriggerLabel)
-	return out
-}
-
-// LabelTemplateFor returns the template preset/spec mapped to labelName in [forgejo.label_templates].
-func (c *Config) LabelTemplateFor(labelName string) (string, bool) {
-	for k, v := range c.Forgejo.LabelTemplates {
-		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(labelName)) {
-			return v, true
-		}
-	}
-	return "", false
-}
-
-// ResolvePromptTemplate resolves a prompt template specification using precedence:
-// override > repoTemplate > globalDefault. Named presets in [prompts.presets] are expanded.
-func (c *Config) ResolvePromptTemplate(override, repoTemplate, globalDefault string) (string, error) {
-	pick := strings.TrimSpace(override)
-	explicit := pick != ""
-	if !explicit {
-		pick = strings.TrimSpace(repoTemplate)
-	}
-	if pick == "" {
-		pick = strings.TrimSpace(globalDefault)
-	}
-	if pick == "" {
-		return "", nil
-	}
-
-	seen := make(map[string]bool)
-	for {
-		preset, ok := c.lookupPreset(strings.TrimSpace(pick))
-		if !ok {
-			break
-		}
-		key := strings.ToLower(strings.TrimSpace(pick))
-		if seen[key] {
-			return "", fmt.Errorf("cyclic prompt preset reference %q", pick)
-		}
-		seen[key] = true
-		pick = preset
-	}
-	if len(seen) == 0 && !looksLikePathOrInlineTemplate(pick) {
-		return "", fmt.Errorf("unknown prompt template preset %q", pick)
-	}
-	return pick, nil
-}
-
-func (c *Config) HasPromptPreset(name string) bool {
-	_, ok := c.lookupPreset(strings.TrimSpace(name))
-	return ok
-}
-
-func (c *Config) lookupPreset(name string) (string, bool) {
-	return lookupFold(c.Prompts.Presets, name)
-}
-
-func lookupFold(values map[string]string, name string) (string, bool) {
-	if v, ok := values[name]; ok {
-		return v, true
-	}
-	for key, value := range values {
-		if strings.EqualFold(key, name) {
-			return value, true
-		}
-	}
-	return "", false
-}
-
-func looksLikePathOrInlineTemplate(s string) bool {
-	if strings.ContainsAny(s, "\r\n") || strings.Contains(s, "{{") {
-		return true
-	}
-	return strings.ContainsAny(s, "/\\") ||
-		strings.HasPrefix(s, "~/") ||
-		strings.HasPrefix(s, "./") ||
-		strings.HasPrefix(s, "../") ||
-		strings.HasSuffix(s, ".tmpl") ||
-		strings.HasSuffix(s, ".md") ||
-		strings.HasSuffix(s, ".txt")
 }
 
 // EffectiveAgent returns the repository's default agent, falling back to globalDefault or the registry default.

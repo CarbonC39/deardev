@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -46,6 +47,11 @@ func TestOpenWALAndIdempotentMigrations(t *testing.T) {
 	if timeout != 5000 {
 		t.Fatalf("busy_timeout = %d, want 5000", timeout)
 	}
+	var retiredTables int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+		AND name IN ('config_overrides', 'repo_overrides', 'templates')`).Scan(&retiredTables); err != nil || retiredTables != 0 {
+		t.Fatalf("retired tables in a fresh database: %d, %v", retiredTables, err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -81,19 +87,18 @@ func TestTasksCRUDAndListing(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	t1 := &Task{
-		Repo:            "CarbonC/deardev",
-		IssueNumber:     1,
-		IssueTitle:      "First issue",
-		IssueURL:        "https://forge.example/CarbonC/deardev/issues/1",
-		Branch:          "deardev/issue-1",
-		BaseBranch:      "main",
-		WorktreePath:    "/tmp/wt1",
-		Agent:           "agy",
-		Status:          StatusQueued,
-		AutoShutdown:    true,
-		SourceCommentID: 123,
-		AllComments:     true,
-		StartedAt:       &now,
+		Repo:         "CarbonC/deardev",
+		IssueNumber:  1,
+		IssueTitle:   "First issue",
+		IssueURL:     "https://forge.example/CarbonC/deardev/issues/1",
+		Branch:       "deardev/issue-1",
+		BaseBranch:   "main",
+		WorktreePath: "/tmp/wt1",
+		Agent:        "agy",
+		Status:       StatusQueued,
+		AutoShutdown: true,
+		Kind:         TaskKindIssue,
+		StartedAt:    &now,
 	}
 	if err := st.UpsertTask(ctx, t1); err != nil {
 		t.Fatalf("UpsertTask t1: %v", err)
@@ -106,7 +111,7 @@ func TestTasksCRUDAndListing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if got.IssueTitle != "First issue" || !got.AutoShutdown || !got.AllComments || got.SourceCommentID != 123 {
+	if got.IssueTitle != "First issue" || !got.AutoShutdown || got.Kind != TaskKindIssue {
 		t.Fatalf("unexpected task: %+v", got)
 	}
 	if got.StartedAt == nil || !got.StartedAt.Equal(now) || got.FinishedAt != nil {
@@ -115,7 +120,7 @@ func TestTasksCRUDAndListing(t *testing.T) {
 
 	// Update t1 to review, insert t2 (running) and t3 (failed).
 	fin := now.Add(5 * time.Second)
-	t1.Status = StatusReview
+	t1.Status = StatusIdle
 	t1.PRNumber = 10
 	t1.PRURL = "https://forge.example/CarbonC/deardev/pulls/10"
 	t1.LastSummary = "Implemented"
@@ -141,7 +146,7 @@ func TestTasksCRUDAndListing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTaskByRepoIssue: %v", err)
 	}
-	if byIssue.PRNumber != 10 || byIssue.Status != StatusReview {
+	if byIssue.PRNumber != 10 || byIssue.Status != StatusIdle {
 		t.Fatalf("unexpected byIssue: %+v", byIssue)
 	}
 
@@ -224,14 +229,14 @@ func TestRunsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected latest run: %+v", latest)
 	}
 
-	if err := st.FinishRun(ctx, id2, StatusReview, 0, ""); err != nil {
+	if err := st.FinishRun(ctx, id2, StatusIdle, 0, ""); err != nil {
 		t.Fatalf("FinishRun r2: %v", err)
 	}
 	latest, err = st.LatestRun(ctx, "CarbonC-deardev-1")
 	if err != nil {
 		t.Fatalf("LatestRun after finish: %v", err)
 	}
-	if latest.Status != StatusReview || latest.ExitCode != 0 || latest.FinishedAt == nil {
+	if latest.Status != StatusIdle || latest.ExitCode != 0 || latest.FinishedAt == nil {
 		t.Fatalf("unexpected finished run: %+v", latest)
 	}
 }
@@ -378,9 +383,9 @@ func TestShortIDAssignmentPreservationAndMigration(t *testing.T) {
 			started_at TEXT,
 			finished_at TEXT
 		);
-		INSERT INTO tasks (id, repo, issue_number, created_at, updated_at) VALUES
-			('owner-repo-2', 'owner/repo', 2, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z'),
-			('owner-repo-1', 'owner/repo', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+		INSERT INTO tasks (id, repo, issue_number, status, created_at, updated_at) VALUES
+			('owner-repo-2', 'owner/repo', 2, 'stopped', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z'),
+			('owner-repo-1', 'owner/repo', 1, 'review', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 	`)
 	if err != nil {
 		t.Fatalf("seed legacy table: %v", err)
@@ -394,11 +399,11 @@ func TestShortIDAssignmentPreservationAndMigration(t *testing.T) {
 	defer migrated.Close()
 
 	first, err := migrated.GetTaskByShortID(ctx, 1)
-	if err != nil || first.ID != "owner-repo-1" {
+	if err != nil || first.ID != "owner-repo-1" || first.Kind != TaskKindIssue || first.Status != StatusIdle || first.MatrixThreadID != "" {
 		t.Fatalf("backfilled #1 = (%+v, %v), want owner-repo-1", first, err)
 	}
 	second, err := migrated.GetTaskByShortID(ctx, 2)
-	if err != nil || second.ID != "owner-repo-2" {
+	if err != nil || second.ID != "owner-repo-2" || second.Kind != TaskKindIssue || second.Status != StatusIdle {
 		t.Fatalf("backfilled #2 = (%+v, %v), want owner-repo-2", second, err)
 	}
 	t3 := &Task{Repo: "owner/repo", IssueNumber: 3, Status: StatusQueued}
@@ -407,49 +412,6 @@ func TestShortIDAssignmentPreservationAndMigration(t *testing.T) {
 	}
 	if t3.ShortID != 3 {
 		t.Fatalf("new task after migration got ShortID=%d, want 3", t3.ShortID)
-	}
-}
-
-func TestOverrideCRUD(t *testing.T) {
-	ctx := context.Background()
-	st, err := Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	for _, val := range []string{"agy", "codex"} {
-		if err := st.SetConfigOverride(ctx, "default_agent", val); err != nil {
-			t.Fatal(err)
-		}
-	}
-	keys, err := st.GetConfigOverrides(ctx)
-	if err != nil || len(keys) != 1 || keys["default_agent"] != "codex" {
-		t.Fatalf("config overrides = %v, %v", keys, err)
-	}
-	r := RepoOverride{NameKey: "a/b", Name: "A/B", Payload: `{"Alias":"b"}`}
-	if err := st.UpsertRepoOverride(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := st.ListRepoOverrides(ctx)
-	if err != nil || len(rows) != 1 || rows[0].Name != r.Name || rows[0].Payload != r.Payload || rows[0].Deleted || rows[0].UpdatedAt.IsZero() {
-		t.Fatalf("repo overrides = %+v, %v", rows, err)
-	}
-	r.Deleted = true
-	r.Payload = ""
-	if err := st.UpsertRepoOverride(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = st.ListRepoOverrides(ctx)
-	if err != nil || len(rows) != 1 || !rows[0].Deleted || rows[0].Payload != "{}" {
-		t.Fatalf("repo tombstones = %+v, %v", rows, err)
-	}
-	for _, want := range []bool{true, false} {
-		if deleted, err := st.DeleteConfigOverride(ctx, "default_agent"); err != nil || deleted != want {
-			t.Fatalf("config delete = %v, %v, want %v", deleted, err, want)
-		}
-		if deleted, err := st.DeleteRepoOverride(ctx, r.NameKey); err != nil || deleted != want {
-			t.Fatalf("repo delete = %v, %v, want %v", deleted, err, want)
-		}
 	}
 }
 
@@ -520,7 +482,7 @@ func TestMigrateLabelKeysOnce(t *testing.T) {
 	}
 }
 
-func TestListReviewTasksByRepoIncludesOlderTasks(t *testing.T) {
+func TestListPollableTasksByRepoIncludesOlderTasks(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	for i := range 120 {
@@ -528,17 +490,17 @@ func TestListReviewTasksByRepoIncludesOlderTasks(t *testing.T) {
 		if i == 0 || i == 119 {
 			repo = "OWNER/Repo"
 		}
-		task := &Task{Repo: repo, IssueNumber: i + 1, Status: StatusReview, PRNumber: i + 1}
+		task := &Task{Repo: repo, IssueNumber: i + 1, Status: StatusIdle, PRNumber: i + 1}
 		if err := st.UpsertTask(ctx, task); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := st.UpsertTask(ctx, &Task{Repo: "owner/repo", IssueNumber: 121, Status: StatusFailed, PRNumber: 121}); err != nil {
+	if err := st.UpsertTask(ctx, &Task{Repo: "owner/repo", IssueNumber: 121, Status: StatusCleaned, PRNumber: 121}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.ListReviewTasksByRepo(ctx, "owner/repo")
+	got, err := st.ListPollableTasksByRepo(ctx, "owner/repo")
 	if err != nil || len(got) != 2 || got[0].IssueNumber != 120 || got[1].IssueNumber != 1 {
-		t.Fatalf("review tasks = %v, %v", got, err)
+		t.Fatalf("pollable tasks = %v, %v", got, err)
 	}
 }
 
@@ -549,18 +511,15 @@ func TestWorkflowPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task := &Task{Repo: "owner/repo", IssueNumber: 7, Status: StatusReview, DispatchNote: "  dispatch\n    guidance"}
+	task := &Task{Repo: "owner/repo", IssueNumber: 7, Status: StatusIdle, DispatchNote: "  dispatch\n    guidance"}
 	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskMatrixThread(ctx, task.ID, "$root"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveMatrixRef(ctx, "!room", "$note", "task", task.ID); err != nil {
 		t.Fatal(err)
-	}
-	if err := st.UpsertTemplate(ctx, Template{Name: "Sample", Body: "README.md"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpsertTemplate(ctx, Template{Name: "sample", Kind: "rework", Body: "{{.Goal}}"}); err == nil {
-		t.Fatal("saved an invalid rework template")
 	}
 	if claimed, err := st.ClaimKV(ctx, "matrix:issue_ev:$event", "pending"); err != nil || !claimed {
 		t.Fatalf("claim = %t, %v", claimed, err)
@@ -573,7 +532,7 @@ func TestWorkflowPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if got, err := st.GetTask(ctx, task.ID); err != nil || got.DispatchNote != task.DispatchNote {
+	if got, err := st.GetTaskByMatrixThread(ctx, "$root"); err != nil || got.ID != task.ID || got.DispatchNote != task.DispatchNote {
 		t.Fatalf("task = %+v, %v", got, err)
 	}
 	if ref, err := st.GetMatrixRef(ctx, "!room", "$note"); err != nil || ref.Target != task.ID || ref.Kind != "task" {
@@ -581,9 +540,6 @@ func TestWorkflowPersistence(t *testing.T) {
 	}
 	if _, err := st.GetMatrixRef(ctx, "!other", "$note"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("cross-room lookup: %v", err)
-	}
-	if tmpl, err := st.GetTemplate(ctx, "sAMPLE"); err != nil || tmpl.Body != "README.md" || tmpl.Kind != "initial" {
-		t.Fatalf("template = %+v, %v", tmpl, err)
 	}
 	if claimed, err := st.ClaimKV(ctx, "matrix:issue_ev:$event", "pending"); err != nil || claimed {
 		t.Fatalf("duplicate claim = %t, %v", claimed, err)
@@ -621,41 +577,104 @@ func TestUpdateKVTx(t *testing.T) {
 	}
 }
 
-func TestListReviewTasksByRepoIncludesPendingMergeReconciliation(t *testing.T) {
+func TestFreeformTaskID(t *testing.T) {
+	id := MakeFreeformTaskID("Owner/Repo", "AbC123")
+	if id != MakeFreeformTaskID("owner/repo", "abc123") || id == MakeTaskID("owner/repo", 123) {
+		t.Fatalf("unexpected freeform task ID %q", id)
+	}
+	if id == MakeFreeformTaskID("other/repo", "abc123") {
+		t.Fatal("freeform task ID collision across repos")
+	}
+	dirty := MakeFreeformTaskID("../bad/repo", strings.Repeat("../:漢", 100))
+	if strings.ContainsAny(dirty, "/\\:") || strings.Contains(dirty, "..") || len(dirty) > 255 {
+		t.Fatalf("unsafe freeform task ID %q", dirty)
+	}
+	if MakeFreeformTaskID("o/r", "") == MakeFreeformTaskID("o/r", "") {
+		t.Fatal("expected unique generated suffixes")
+	}
+}
+
+func TestTaskMatrixThread(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
-	for i, tc := range []struct {
+	task := &Task{Repo: "owner/repo", Kind: TaskKindFreeform, Status: StatusWaiting}
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskMatrixThread(ctx, task.ID, "$thread"); err != nil {
+		t.Fatal(err)
+	}
+	// Updating the task from a snapshot taken before the binding preserves the thread.
+	task.Status = StatusRunning
+	if err := st.UpsertTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetTaskByMatrixThread(ctx, "$thread")
+	if err != nil || got.ID != task.ID || got.Kind != TaskKindFreeform || got.Status != StatusRunning {
+		t.Fatalf("thread task = %+v, %v", got, err)
+	}
+	other := &Task{Repo: task.Repo, IssueNumber: 2, Status: StatusQueued, MatrixThreadID: "$thread"}
+	if err := st.UpsertTask(ctx, other); err == nil {
+		t.Fatal("assigned the same thread to two tasks")
+	}
+	if err := st.SetTaskMatrixThread(ctx, task.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, thread := range []string{"$thread", ""} {
+		if _, err := st.GetTaskByMatrixThread(ctx, thread); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("lookup %q = %v, want sql.ErrNoRows", thread, err)
+		}
+	}
+	if err := st.SetTaskMatrixThread(ctx, "missing", "$thread"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("bind missing task = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestListOpenAndPollableTasks(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	cases := []struct {
 		status string
+		branch string
 		pr     int
-		marker string
-		want   bool
+		open   bool
+		poll   bool
 	}{
-		{StatusReview, 10, "10", true},
-		{StatusCleaned, 10, "", true},
-		{StatusCleaned, 10, "9", true},
-		{StatusCleaned, 10, "10", false},
-		{StatusCleaned, 0, "", false},
-		{StatusFailed, 10, "", false},
-	} {
-		task := &Task{Repo: "owner/repo", IssueNumber: i + 1, PRNumber: tc.pr, Status: tc.status}
+		{StatusQueued, "", 0, true, false},
+		{StatusRunning, "running", 0, true, true},
+		{StatusWaiting, "", 12, true, true},
+		{StatusIdle, "idle", 0, false, true},
+		{StatusFailed, "", 34, false, true},
+		{StatusCleaned, "cleaned", 56, false, false},
+	}
+	wantOpen, wantPoll := map[string]bool{}, map[string]bool{}
+	for i, tc := range cases {
+		task := &Task{Repo: "owner/repo", IssueNumber: i + 1, Status: tc.status, Branch: tc.branch, PRNumber: tc.pr}
 		if err := st.UpsertTask(ctx, task); err != nil {
 			t.Fatal(err)
 		}
-		if tc.marker != "" {
-			if err := st.SetKV(ctx, "forgejo:pr_merged:"+task.ID, tc.marker); err != nil {
-				t.Fatal(err)
-			}
+		if tc.open {
+			wantOpen[task.ID] = true
 		}
-		got, err := st.ListReviewTasksByRepo(ctx, "OWNER/REPO")
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, item := range got {
-			found = found || item.ID == task.ID
-		}
-		if found != tc.want {
-			t.Errorf("status %s, PR %d, marker %q: listed = %t, want %t", tc.status, tc.pr, tc.marker, found, tc.want)
+		if tc.poll {
+			wantPoll[task.ID] = true
 		}
 	}
+
+	check := func(tasks []*Task, err error, want map[string]bool) {
+		t.Helper()
+		if err != nil || len(tasks) != len(want) {
+			t.Fatalf("listed %d tasks, want %d: %v", len(tasks), len(want), err)
+		}
+		for _, task := range tasks {
+			if !want[task.ID] {
+				t.Errorf("unexpected task %+v", task)
+			}
+			delete(want, task.ID)
+		}
+	}
+	open, err := st.ListOpenTasks(ctx)
+	check(open, err, wantOpen)
+	pollable, err := st.ListPollableTasksByRepo(ctx, "OWNER/Repo")
+	check(pollable, err, wantPoll)
 }

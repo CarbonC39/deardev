@@ -6,8 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-
-	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 )
 
 // CodexOptions configures the codex CLI adapter.
@@ -98,7 +96,7 @@ func (r *CodexRunner) Inject(ctx context.Context, sessionID, worktreePath, messa
 	if worktreePath != "" {
 		cmd.Dir = worktreePath
 	}
-	cmd.Env = childenv.Filter(ctx, cmd.Environ())
+	cmd.Env = childProcessEnv(ctx, cmd.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -191,10 +189,6 @@ func init() {
 	RegisterDriver(DriverSpec{
 		Name:       "codex",
 		DefaultBin: DefaultCodexOptions().Bin,
-		OverrideFields: []OverrideField{
-			{"model", "string", "Codex model"},
-			{"reasoning_effort", "string", "Codex reasoning effort"},
-		},
 		DefaultOptions: func() map[string]any {
 			d := DefaultCodexOptions()
 			return map[string]any{

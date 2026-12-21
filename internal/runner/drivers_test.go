@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ func TestDriverRegistration(t *testing.T) {
 	}
 	for _, name := range []string{"agy", "codex", "opencode"} {
 		spec, ok := LookupDriver(" " + strings.ToUpper(name) + " ")
-		if !ok || spec.Name != name || spec.DefaultBin == "" || len(spec.OverrideFields) == 0 {
+		if !ok || spec.Name != name || spec.DefaultBin == "" {
 			t.Fatalf("missing or incomplete driver %q: %+v", name, spec)
 		}
 	}
@@ -99,6 +100,41 @@ func TestDriverRegistrationRejectsIncompleteSpec(t *testing.T) {
 				}
 			}()
 			RegisterDriver(spec)
+		})
+	}
+}
+func TestDriverRegistryPropagatesTaskEnvironment(t *testing.T) {
+	t.Setenv("EDITOR", "interactive-editor")
+	t.Setenv("VISUAL", "interactive-editor")
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	dir := t.TempDir()
+	bin := writeFakeScript(t, dir, "runner", `
+test "$EDITOR" = false
+test "$VISUAL" = false
+test "$GIT_TERMINAL_PROMPT" = 0
+test "$DEARDEV_TASK_TOKEN" = test-token
+`)
+	registry, err := BuildRegistry(map[string]map[string]any{
+		"agy": {"bin": bin}, "codex": {"bin": bin}, "opencode": {"bin": bin},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"agy", "codex", "opencode"} {
+		t.Run(name, func(t *testing.T) {
+			driver, err := registry.Get(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proc, err := driver.Start(context.Background(), RunRequest{
+				WorktreePath: dir, Prompt: "test", ExtraEnv: []string{"DEARDEV_TASK_TOKEN=test-token"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result, err := proc.Wait(); err != nil || result.ExitCode != 0 {
+				t.Fatalf("runner result = %+v, %v", result, err)
+			}
 		})
 	}
 }

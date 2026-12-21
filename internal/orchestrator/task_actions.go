@@ -2,16 +2,7 @@ package orchestrator
 
 import (
 	"context"
-	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
-	"craft.lomia.uk/CarbonC/deardev/internal/config"
-	"craft.lomia.uk/CarbonC/deardev/internal/docs"
-	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
-	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
-	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
-	"craft.lomia.uk/CarbonC/deardev/internal/power"
-	"craft.lomia.uk/CarbonC/deardev/internal/runner"
-	"craft.lomia.uk/CarbonC/deardev/internal/store"
-	"craft.lomia.uk/CarbonC/deardev/internal/worktree"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -20,16 +11,43 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
+	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
+	"craft.lomia.uk/CarbonC/deardev/internal/worktree"
 )
 
 func (o *Orchestrator) Status(ctx context.Context) (*ipc.StatusResponse, error) {
-	active, err := o.store.ListActiveTasks(ctx)
+	open, err := o.store.ListOpenTasks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	recent, err := o.store.ListTasks(ctx, 10)
+	var active, waiting []*store.Task
+	for _, t := range open {
+		if t.Status == store.StatusWaiting {
+			waiting = append(waiting, t)
+		} else {
+			active = append(active, t)
+		}
+	}
+	tasks, err := o.store.ListTasks(ctx, 10+len(open))
 	if err != nil {
 		return nil, err
+	}
+	var recent []*store.Task
+	for _, t := range tasks {
+		if t.Status != store.StatusRunning && t.Status != store.StatusQueued && t.Status != store.StatusWaiting {
+			recent = append(recent, t)
+			if len(recent) == 10 {
+				break
+			}
+		}
 	}
 	pState := o.power.State()
 	report := o.power.CheckActivity(ctx, "", 0)
@@ -39,6 +57,7 @@ func (o *Orchestrator) Status(ctx context.Context) (*ipc.StatusResponse, error) 
 	}
 	return &ipc.StatusResponse{
 		ActiveTasks:          active,
+		WaitingTasks:         waiting,
 		RecentTasks:          recent,
 		ShutdownWhenIdle:     pState.WhenIdleArmed,
 		ShutdownPending:      pState.CountdownActive,
@@ -88,267 +107,213 @@ func (o *Orchestrator) TaskLogs(ctx context.Context, taskID string, lines int) (
 	}, nil
 }
 
-func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ipc.ActionResponse, error) {
-	return o.runTask(ctx, req, dispatchOptions{})
-}
-
-type dispatchOptions struct {
-	matrix         bool
-	allowTitleOnly bool
-}
-
-func (o *Orchestrator) runTask(ctx context.Context, req ipc.RunTaskRequest, opts dispatchOptions) (*ipc.ActionResponse, error) {
-	ctx = o.pinRuntime(ctx)
-	state := o.runtime(ctx)
-	if o.forgejo == nil {
-		return nil, errors.New("forgejo client is not configured")
-	}
-	repoCfg, ok := state.Config.ResolveRepo(req.Repo)
+func (o *Orchestrator) repoAgent(repo, agent string) (*config.RepoConfig, string, error) {
+	repoCfg, ok := o.cfg.ResolveRepo(repo)
 	if !ok {
-		return nil, fmt.Errorf("%w: repository %q not found (or ambiguous) in config", ipc.ErrBadRequest, req.Repo)
+		return nil, "", fmt.Errorf("%w: unknown or ambiguous repository %q", ipc.ErrBadRequest, repo)
+	}
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		agent = repoCfg.EffectiveAgent(o.cfg.DefaultAgent)
+	}
+	if _, err := o.runners.Get(agent); err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
+	}
+	return repoCfg, agent, nil
+}
+
+func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ipc.ActionResponse, error) {
+	if o.forgejo == nil {
+		return nil, errors.New("Forgejo client is not configured")
+	}
+	repoCfg, agent, err := o.repoAgent(req.Repo, req.Agent)
+	if err != nil {
+		return nil, err
 	}
 	owner, repo, ok := splitOwnerRepo(repoCfg.Name)
-	if !ok {
-		return nil, fmt.Errorf("%w: invalid repository name %q", ipc.ErrBadRequest, repoCfg.Name)
+	if !ok || req.IssueNumber <= 0 {
+		return nil, fmt.Errorf("%w: a repository and positive issue number are required", ipc.ErrBadRequest)
 	}
-	if req.IssueNumber <= 0 {
-		return nil, fmt.Errorf("%w: issue number must be > 0", ipc.ErrBadRequest)
-	}
-
-	agentName := strings.TrimSpace(req.Agent)
-	if agentName == "" {
-		agentName = repoCfg.EffectiveAgent(state.Config.DefaultAgent)
-	}
-	if _, err := state.runners.Get(agentName); err != nil {
-		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
-	}
-
-	templateSpec, err := o.resolveInitialTemplate(ctx, req.Template, repoCfg, opts.matrix)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
-	}
-
 	existing, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, req.IssueNumber)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	taskID := store.MakeTaskID(repoCfg.Name, req.IssueNumber)
+	id := store.MakeTaskID(repoCfg.Name, req.IssueNumber)
 	if existing != nil {
-		taskID = existing.ID
+		id = existing.ID
 	}
-	if !o.reserveRepoTask(taskID, repoCfg.Name) {
-		return nil, fmt.Errorf("%w: task %s is already queued or running", ipc.ErrBadRequest, taskID)
+	if !o.tracker.ReserveRun(id) {
+		return nil, fmt.Errorf("%w: task %s is busy", ipc.ErrBadRequest, id)
 	}
 	launched := false
 	defer func() {
 		if !launched {
-			o.tracker.release(taskID)
+			o.tracker.release(id)
 		}
 	}()
 
-	existing, err = o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, req.IssueNumber)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if o.forgejo != nil && config.BoolVal(repoCfg.AutoCreatePR, true) {
-		if err := o.checkPRCapability(ctx, owner, repo); err != nil {
-			return nil, err
-		}
-	}
 	issue, err := o.forgejo.GetIssue(ctx, owner, repo, req.IssueNumber)
 	if err != nil {
-		return nil, fmt.Errorf("fetch forgejo issue %s#%d: %w", repoCfg.Name, req.IssueNumber, err)
+		return nil, fmt.Errorf("fetch issue %s#%d: %w", repoCfg.Name, req.IssueNumber, err)
 	}
-	if issue.PullRequest != nil {
-		return nil, fmt.Errorf("%w: %s#%d is a pull request, not an issue", ipc.ErrBadRequest, repoCfg.Name, req.IssueNumber)
+	if issue.PullRequest != nil || !strings.EqualFold(issue.State, "open") {
+		return nil, fmt.Errorf("%w: %s#%d must be an open issue", ipc.ErrBadRequest, repoCfg.Name, req.IssueNumber)
 	}
-	if issue.State != "" && !strings.EqualFold(issue.State, "open") {
-		return nil, fmt.Errorf("%w: issue %s#%d is %s (must be open)", ipc.ErrBadRequest, repoCfg.Name, req.IssueNumber, issue.State)
+	t, err := o.store.GetTask(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		t = &store.Task{ID: id}
+	} else if err != nil {
+		return nil, err
 	}
+	if t.Status == store.StatusCleaned {
+		t.PRNumber, t.PRURL = 0, ""
+	}
+	t.Kind, t.Repo, t.IssueNumber = store.TaskKindIssue, repoCfg.Name, req.IssueNumber
+	t.IssueTitle, t.IssueURL = issue.Title, issue.HTMLURL
+	if t.Branch == "" {
+		t.Branch = worktree.BranchName(repoCfg.BranchPrefix, req.IssueNumber, issue.Title)
+	}
+	if t.WorktreePath == "" {
+		t.WorktreePath = o.cfg.WorktreeDir(repoCfg.Name, req.IssueNumber)
+	}
+	if t.BaseBranch == "" {
+		t.BaseBranch = repoBaseBranch(repoCfg)
+	}
+	t.Agent, t.Model, t.SessionID = agent, req.Model, ""
+	t.DispatchNote = req.Note
+	t.AutoShutdown = req.AutoShutdown || repoCfg.AutoShutdown
+	resp, err := o.queueTask(ctx, repoCfg, t, "initial", o.triggerPrompt(t), false)
+	launched = err == nil
+	return resp, err
+}
 
-	baseBranch := repoCfg.DefaultBase
-	if baseBranch == "" {
-		baseBranch = "main"
+func (o *Orchestrator) NewTask(ctx context.Context, req ipc.NewTaskRequest) (*ipc.ActionResponse, error) {
+	if strings.TrimSpace(req.Goal) == "" {
+		return nil, fmt.Errorf("%w: a goal is required", ipc.ErrBadRequest)
 	}
-	branch := worktree.BranchName(repoCfg.BranchPrefix, req.IssueNumber, issue.Title)
-	wtPath := state.Config.WorktreeDir(repoCfg.Name, req.IssueNumber)
-
-	if existing != nil && existing.Status != store.StatusCleaned {
-		if existing.Branch != "" {
-			branch = existing.Branch
-		}
-		if existing.WorktreePath != "" {
-			wtPath = existing.WorktreePath
-		}
-	}
-
-	autoShutdown := req.AutoShutdown || repoCfg.AutoShutdown
-	taskDir := state.Config.TaskDir(taskID)
-	docsDir := filepath.Join(taskDir, "docs")
-	snap, err := o.prepareIssueSnapshot(ctx, owner, repo, issue, req.CommentID, req.AllComments, docsDir, branch, baseBranch, wtPath, templateSpec, req.Note, opts.allowTitleOnly, autoShutdown || state.Config.Power.AllowAgentShutdown)
+	repoCfg, agent, err := o.repoAgent(req.Repo, req.Agent)
 	if err != nil {
 		return nil, err
 	}
-
-	task := &store.Task{
-		ID:              taskID,
-		Repo:            repoCfg.Name,
-		IssueNumber:     req.IssueNumber,
-		IssueTitle:      issue.Title,
-		IssueURL:        issue.HTMLURL,
-		Branch:          branch,
-		BaseBranch:      baseBranch,
-		WorktreePath:    wtPath,
-		Agent:           agentName,
-		Model:           req.Model,
-		Status:          store.StatusQueued,
-		AutoShutdown:    autoShutdown,
-		SourceCommentID: req.CommentID,
-		AllComments:     req.AllComments,
-		DispatchNote:    req.Note,
+	suffix := rand.Text()
+	id := store.MakeFreeformTaskID(repoCfg.Name, suffix)
+	if !o.tracker.ReserveRun(id) {
+		return nil, fmt.Errorf("task %s is busy", id)
 	}
-	if existing != nil {
-		task.CreatedAt = existing.CreatedAt
-		if existing.Status != store.StatusCleaned {
-			task.PRNumber = existing.PRNumber
-			task.PRURL = existing.PRURL
-		}
+	// Put the unique suffix first so the branch remains unique after slug truncation.
+	t := &store.Task{
+		ID: id, Kind: store.TaskKindFreeform, Repo: repoCfg.Name, IssueTitle: truncateString(req.Goal, 80),
+		Branch: worktree.BranchName(repoCfg.BranchPrefix, 0, suffix+" "+req.Goal), BaseBranch: repoBaseBranch(repoCfg),
+		WorktreePath: filepath.Join(filepath.Dir(o.cfg.WorktreeDir(repoCfg.Name, 0)), id),
+		Agent:        agent, Model: req.Model, DispatchNote: req.Goal, AutoShutdown: req.AutoShutdown || repoCfg.AutoShutdown,
 	}
-
-	if err := o.store.UpsertTask(ctx, task); err != nil {
-		return nil, fmt.Errorf("persist queued task %s: %w", taskID, err)
+	resp, err := o.queueTask(ctx, repoCfg, t, "initial", o.triggerPrompt(t), false)
+	if err != nil {
+		o.tracker.release(id)
 	}
-
-	o.launchExecution(state, repoCfg, task, "initial", snap.prompt, false, snap.docCount)
-	launched = true
-
-	return &ipc.ActionResponse{
-		OK:      true,
-		TaskID:  taskID,
-		Message: fmt.Sprintf("Queued %s (%s#%d) with %s (%d docs)", taskTag(task), repoCfg.Name, req.IssueNumber, agentName, snap.docCount),
-	}, nil
+	return resp, err
 }
 
-func (o *Orchestrator) ReworkTask(ctx context.Context, taskID string, req ipc.ReworkRequest) (*ipc.ActionResponse, error) {
-	ctx = o.pinRuntime(ctx)
-	state := o.runtime(ctx)
+func repoBaseBranch(repo *config.RepoConfig) string {
+	if repo.DefaultBase == "" {
+		return "main"
+	}
+	return repo.DefaultBase
+}
+
+func (o *Orchestrator) triggerPrompt(t *store.Task) string {
+	var hint string
+	if t.AutoShutdown || o.cfg.Power.AllowAgentShutdown {
+		hint = "You may request shutdown after the task completes using deardev shutdown."
+	}
+	if t.Kind == store.TaskKindFreeform {
+		goal := t.DispatchNote
+		if goal == "" {
+			goal = t.IssueTitle
+		}
+		return runner.BuildFreeformTriggerPrompt(runner.FreeformTriggerInput{
+			Repo: t.Repo, Goal: goal, Branch: t.Branch, BaseBranch: t.BaseBranch,
+			WorktreePath: t.WorktreePath, AutoShutdownHint: hint,
+		})
+	}
+	return runner.BuildIssueTriggerPrompt(runner.IssueTriggerInput{
+		Repo: t.Repo, IssueNumber: t.IssueNumber, IssueURL: t.IssueURL, Branch: t.Branch,
+		BaseBranch: t.BaseBranch, WorktreePath: t.WorktreePath, Note: t.DispatchNote, AutoShutdownHint: hint,
+	})
+}
+
+func (o *Orchestrator) queueTask(ctx context.Context, repo *config.RepoConfig, t *store.Task, kind, prompt string, resume bool) (*ipc.ActionResponse, error) {
+	if err := o.daemonContext().Err(); err != nil {
+		return nil, err
+	}
+	if !validArtifactID(t.ID) {
+		return nil, fmt.Errorf("invalid task ID %q", t.ID)
+	}
+	t.Status, t.LastError, t.FinishedAt = store.StatusQueued, "", nil
+	o.shutdownMu.Lock()
+	o.taskMu.Lock()
+	err := o.persistTaskLocked(ctx, t, true)
+	if err == nil && t.AutoShutdown {
+		o.tracker.setAutoShutdown(t.ID, o.power.CancelGen())
+	}
+	o.taskMu.Unlock()
+	o.shutdownMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := o.ensureTaskThread(ctx, t); err != nil {
+		// Execution retries the root before starting the agent.
+		o.logger.Printf("create Matrix thread for %s: %v", t.ID, err)
+	}
+	o.launchExecution(repo, t, kind, prompt, resume)
+	return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Queued %s with %s", taskTag(t), t.Agent)}, nil
+}
+
+func (o *Orchestrator) FreshTask(ctx context.Context, taskID string, req ipc.FreshRequest) (*ipc.ActionResponse, error) {
 	t, err := o.resolveTask(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if !o.reserveRepoTask(t.ID, t.Repo) {
-		return nil, fmt.Errorf("%w: task %s is currently active; use append, steer, or stop first", ipc.ErrBadRequest, t.ID)
+	if !o.tracker.ReserveRun(t.ID) {
+		return nil, fmt.Errorf("%w: task %s is busy; stop it before starting a fresh session", ipc.ErrBadRequest, t.ID)
 	}
+	id := t.ID
 	launched := false
 	defer func() {
 		if !launched {
-			o.tracker.release(t.ID)
+			o.tracker.release(id)
 		}
 	}()
-
-	t, err = o.store.GetTask(ctx, t.ID)
+	t, err = o.store.GetTask(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	repoCfg, ok := state.Config.ResolveRepo(t.Repo)
-	if !ok {
-		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	if t.Status == store.StatusCleaned {
+		return nil, fmt.Errorf("%w: task %s has been cleaned", ipc.ErrBadRequest, t.ID)
 	}
-
-	agentName := strings.TrimSpace(req.Agent)
-	if agentName == "" {
-		agentName = t.Agent
+	agent := req.Agent
+	if strings.TrimSpace(agent) == "" {
+		agent = t.Agent
 	}
-	if agentName == "" {
-		agentName = repoCfg.EffectiveAgent(state.Config.DefaultAgent)
+	repo, agent, err := o.repoAgent(t.Repo, agent)
+	if err != nil {
+		return nil, err
 	}
-	if _, err := state.runners.Get(agentName); err != nil {
-		return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
-	}
-
-	useFresh := req.Fresh || (agentName != t.Agent) || t.SessionID == ""
-	if useFresh {
-		t.SessionID = ""
-	}
-	if req.Model != "" {
+	if agent != t.Agent || req.Model != "" {
 		t.Model = req.Model
 	}
-	t.Agent = agentName
-	t.Status = store.StatusQueued
-	t.LastError = ""
-
-	docsDir := filepath.Join(state.Config.TaskDir(t.ID), "docs")
-	var reviewContexts []runner.ReviewCommentContext
-	var reviewTexts []string
-	var maxReviewID int64
-
-	owner, repo, hasSplit := splitOwnerRepo(t.Repo)
-	if o.forgejo != nil && config.BoolVal(repoCfg.AutoCreatePR, true) && t.PRNumber == 0 {
-		if !hasSplit {
-			return nil, fmt.Errorf("invalid repository name %q", t.Repo)
-		}
-		if err := o.checkPRCapability(ctx, owner, repo); err != nil {
-			return nil, err
-		}
+	t.Agent, t.SessionID = agent, ""
+	t.AutoShutdown = repo.AutoShutdown
+	prompt := o.triggerPrompt(t)
+	if strings.TrimSpace(req.Note) != "" {
+		prompt += "\n\nAdditional guidance:\n" + req.Note
 	}
-	if o.forgejo != nil && hasSplit && t.PRNumber > 0 {
-		revs, maxID, texts, err := o.collectNewPRReviews(ctx, owner, repo, t)
-		if err != nil {
-			return nil, fmt.Errorf("collect PR #%d review feedback: %w", t.PRNumber, err)
-		}
-		reviewContexts = revs
-		maxReviewID = maxID
-		reviewTexts = texts
-	}
-
-	if len(reviewContexts) == 0 && strings.TrimSpace(req.Note) == "" {
-		return nil, fmt.Errorf("%w: no new PR review comments or rework note provided for %s", ipc.ErrBadRequest, t.ID)
-	}
-	markdown := strings.Join(append(reviewTexts, req.Note), "\n")
-	refs := docs.ExtractRefs(markdown, state.Config.Docs.GDriveRemote)
-	newDocFiles, _, err := o.publishStagedDocs(ctx, docsDir, refs, nil, markdown, true, nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(newDocFiles) > 0 {
-		if err := o.ensureDocsLinked(ctx, t.WorktreePath, docsDir); err != nil {
-			return nil, err
-		}
-	}
-
-	reworkTmpl, err := o.resolveTemplate(ctx, "rework", state.Config.Prompts.Rework)
-	if err != nil {
-		return nil, err
-	}
-	prompt, err := runner.RenderReworkPromptSource(reworkTmpl, t.Branch, t.BaseBranch, t.WorktreePath, reviewContexts, req.Note, newDocFiles)
-	if err != nil {
-		return nil, err
-	}
-	if maxReviewID > 0 {
-		err = o.store.UpsertTaskAndSetKV(ctx, t, kvLastReviewPref+t.ID, strconv.FormatInt(maxReviewID, 10))
-	} else {
-		err = o.store.UpsertTask(ctx, t)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	o.launchExecution(state, repoCfg, t, "rework", prompt, !useFresh, len(newDocFiles))
-	launched = true
-
-	modeLabel := "resuming session"
-	if useFresh {
-		modeLabel = "fresh session in existing worktree"
-	}
-	return &ipc.ActionResponse{
-		OK:      true,
-		TaskID:  t.ID,
-		Message: fmt.Sprintf("Queued rework for %s with %s (%s, %d review items)", taskTag(t), agentName, modeLabel, len(reviewContexts)),
-	}, nil
+	resp, err := o.queueTask(ctx, repo, t, "fresh", prompt, false)
+	launched = err == nil
+	return resp, err
 }
 
 func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.SupplementRequest) (*ipc.ActionResponse, error) {
-	ctx = o.pinRuntime(ctx)
 	if strings.TrimSpace(req.Content) == "" {
 		return nil, fmt.Errorf("%w: supplement content cannot be empty", ipc.ErrBadRequest)
 	}
@@ -358,45 +323,33 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 	}
 
 	if !req.AfterTurn {
-		if !o.tracker.beginSupplement(t.ID, t.Repo, true) {
-			return nil, fmt.Errorf("%w: cleanup or repository removal in progress for %s", ipc.ErrBadRequest, t.ID)
+		if !o.tracker.beginSupplement(t.ID, true) {
+			return nil, fmt.Errorf("%w: cleanup in progress for %s", ipc.ErrBadRequest, t.ID)
 		}
 		defer o.tracker.endSupplement(t.ID, true)
-		gen, turnState, activeRunner, proc := o.tracker.liveSnapshot(t.ID)
+		gen, activeRunner, proc := o.tracker.liveSnapshot(t.ID)
 		if injector, ok := activeRunner.(runner.LiveInjector); ok && proc != nil {
-			turnCtx := context.WithValue(ctx, runtimeContextKey{}, turnState)
-			state := o.runtime(turnCtx)
 			sid := proc.WaitSessionID(3 * time.Second)
 			if sid == "" {
 				sid = t.SessionID
 			}
 			if sid != "" {
-				stillLive := func() bool { return o.tracker.isLiveGen(t.ID, gen, proc) }
-				if !stillLive() {
+				injectCtx := childenv.WithSecrets(ctx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv)
+				if !o.tracker.isLiveGen(t.ID, gen, proc) {
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
-				docsDir := filepath.Join(state.Config.TaskDir(t.ID), "docs")
-				rendered, err := o.buildSupplementTurnPrompt(turnCtx, "append", []*store.Supplement{{Content: req.Content}}, t.WorktreePath, docsDir, stillLive)
-				if err != nil {
-					return nil, err
-				}
-				injectCtx := childenv.WithSecrets(turnCtx, state.Config.Forgejo.TokenEnv, state.Config.Matrix.AccessTokenEnv)
-				if !stillLive() {
-					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
-				}
-				if err := injector.Inject(injectCtx, sid, t.WorktreePath, rendered); err != nil {
+				if err := injector.Inject(injectCtx, sid, t.WorktreePath, req.Content); err != nil {
 					return nil, fmt.Errorf("live inject for %s: %w", t.ID, err)
 				}
 				return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t))}, nil
 			}
 		}
-		return o.queueSupplement(ctx, t.ID, "append", req.Content, true)
+		return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 	}
 	return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 }
 
 func (o *Orchestrator) SteerTask(ctx context.Context, taskID string, content string) (*ipc.ActionResponse, error) {
-	ctx = o.pinRuntime(ctx)
 	if strings.TrimSpace(content) == "" {
 		return nil, fmt.Errorf("%w: steer content cannot be empty", ipc.ErrBadRequest)
 	}
@@ -412,12 +365,18 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if err != nil {
 		return nil, err
 	}
-	if !o.tracker.beginSupplement(id, t.Repo, false) {
-		return nil, fmt.Errorf("%w: cleanup or repository removal in progress for %s", ipc.ErrBadRequest, id)
+	if !o.tracker.beginSupplement(id, false) {
+		return nil, fmt.Errorf("%w: cleanup in progress for %s", ipc.ErrBadRequest, id)
 	}
 	defer o.tracker.endSupplement(id, false)
-	state := o.state.Load()
-	if _, ok := state.Config.ResolveRepo(t.Repo); !ok {
+	t, err = o.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if t.Status == store.StatusCleaned {
+		return nil, fmt.Errorf("%w: task %s has been cleaned", ipc.ErrBadRequest, id)
+	}
+	if _, ok := o.cfg.ResolveRepo(t.Repo); !ok {
 		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
 	supID, err := o.store.EnqueueSupplement(ctx, id, kind, content)
@@ -425,15 +384,11 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 		return nil, err
 	}
 
-	if o.afterEnqueueSupplement != nil {
-		o.afterEnqueueSupplement(supID)
-	}
-
 	// Finish handing off an already committed supplement even if the caller leaves.
 	ctx = context.WithoutCancel(ctx)
 	for {
 		o.tracker.claimMu.Lock()
-		launch, ready, proc := o.tracker.announceSupplement(id, t.Repo, supID, interrupt)
+		launch, ready, proc := o.tracker.announceSupplement(id, supID, interrupt)
 		o.tracker.claimMu.Unlock()
 		if ready != nil {
 			<-ready
@@ -463,18 +418,17 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if err != nil {
 		return nil, err
 	}
-	state = o.state.Load()
-	repoCfg, ok := state.Config.ResolveRepo(t.Repo)
+	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
 	if !ok {
 		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
-	t.Status, t.LastError = store.StatusQueued, ""
-	if err := o.store.UpsertTask(ctx, t); err != nil {
-		return nil, err
+	t.AutoShutdown = repoCfg.AutoShutdown
+	resp, err := o.queueTask(ctx, repoCfg, t, kind, "", t.SessionID != "")
+	launched = err == nil
+	if resp != nil {
+		resp.Message = fmt.Sprintf("Resuming %s with %s instruction", taskTag(t), kind)
 	}
-	o.launchExecution(state, repoCfg, t, kind, "", t.SessionID != "", 0)
-	launched = true
-	return &ipc.ActionResponse{OK: true, TaskID: id, Message: fmt.Sprintf("Resuming %s with %s instruction", taskTag(t), kind)}, nil
+	return resp, err
 }
 
 func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.ActionResponse, error) {
@@ -489,14 +443,20 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 		if err != nil {
 			return nil, err
 		}
-		if t.Status == store.StatusQueued {
+		switch t.Status {
+		case store.StatusWaiting, store.StatusQueued, store.StatusRunning:
 			now := time.Now().UTC()
-			t.Status, t.LastError, t.FinishedAt = store.StatusStopped, "stopped while queued", &now
-			if err := o.store.UpsertTask(ctx, t); err != nil {
+			t.LastError = "stopped while " + t.Status
+			t.Status, t.FinishedAt = store.StatusIdle, &now
+			if err := o.persistTask(ctx, t); err != nil {
 				return nil, err
 			}
-			return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Cancelled queued task %s", taskTag(t))}, nil
+			o.power.TickWhenIdle(ctx)
+			return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Stopped task %s", taskTag(t))}, nil
 		}
+	}
+	if !active && !orphan {
+		return nil, fmt.Errorf("%w: task %s is busy; retry stop", ipc.ErrBadRequest, t.ID)
 	}
 	if signal.cancel != nil {
 		signal.cancel()
@@ -515,8 +475,6 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 }
 
 func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.ActionResponse, error) {
-	ctx = o.pinRuntime(ctx)
-	state := o.runtime(ctx)
 	t, err := o.resolveTask(ctx, taskID)
 	if err != nil {
 		return nil, err
@@ -533,21 +491,20 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	if t.Status == store.StatusRunning || t.Status == store.StatusQueued {
 		return nil, fmt.Errorf("%w: cannot cleanup active task %s; stop it first", ipc.ErrBadRequest, t.ID)
 	}
-	repoCfg, ok := state.Config.ResolveRepo(t.Repo)
+	if t.Status == store.StatusWaiting {
+		return nil, fmt.Errorf("%w: cannot cleanup waiting task; stop it first", ipc.ErrBadRequest)
+	}
+	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
 	if !ok {
 		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
 	if t.WorktreePath != "" {
-		if _, statErr := os.Lstat(t.WorktreePath); statErr == nil {
-			dirty, err := o.worktree.HasUncommittedChanges(ctx, t.WorktreePath)
-			if err != nil {
-				return nil, err
-			}
-			if dirty {
-				return nil, fmt.Errorf("%w: worktree %s has uncommitted changes; commit or discard them before cleanup", ipc.ErrBadRequest, t.WorktreePath)
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("inspect worktree %s: %w", t.WorktreePath, statErr)
+		dirty, err := o.worktreeDirty(ctx, t.WorktreePath, false)
+		if err != nil {
+			return nil, err
+		}
+		if dirty {
+			return nil, fmt.Errorf("%w: worktree %s has uncommitted changes", ipc.ErrBadRequest, t.WorktreePath)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -556,11 +513,11 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 			return nil, fmt.Errorf("remove worktree for %s: %w", t.ID, err)
 		}
 	}
-	if err := removeTaskArtifacts(state.Config.DataDir, t.ID, false); err != nil {
+	if err := removeTaskArtifacts(o.cfg.DataDir, t.ID); err != nil {
 		return nil, fmt.Errorf("remove task artifacts for %s: %w", t.ID, err)
 	}
 	t.Status = store.StatusCleaned
-	if err := o.store.UpsertTask(ctx, t); err != nil {
+	if err := o.persistTask(ctx, t); err != nil {
 		return nil, err
 	}
 
@@ -571,8 +528,21 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	}, nil
 }
 
+func (o *Orchestrator) worktreeDirty(ctx context.Context, path string, protectIgnored bool) (bool, error) {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !protectIgnored {
+		return o.worktree.HasUncommittedChanges(ctx, path)
+	}
+	dirty, ignored, err := o.worktree.HasProtectedChanges(ctx, path)
+	return dirty || ignored, err
+}
+
 func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*ipc.ShutdownResponse, error) {
-	state := o.runtime(ctx)
 	after := req.AfterTask != ""
 	if req.Cancel && (req.WhenIdle || after || req.Force || req.DryRun) ||
 		req.DryRun && (req.WhenIdle || after || req.Force) ||
@@ -580,43 +550,67 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 		return nil, fmt.Errorf("%w: conflicting shutdown options", ipc.ErrBadRequest)
 	}
 
-	intentGen := o.power.CancelGen()
-	authorizedAgent := false
 	if req.FromTask != "" {
+		if req.Force || req.Cancel || req.DryRun || after {
+			return nil, fmt.Errorf("%w: task-originated shutdown can only arm shutdown after its own task", ipc.ErrBadRequest)
+		}
+		o.shutdownMu.Lock()
+		defer o.shutdownMu.Unlock()
 		t, err := o.resolveTask(ctx, req.FromTask)
 		if err != nil {
 			return nil, err
 		}
-		if !t.AutoShutdown && !state.Config.Power.AllowAgentShutdown {
+		if !o.tracker.validateToolAuth(t.ID, req.TaskToken) {
+			return nil, ipc.ErrUnauthorized
+		}
+		if !t.AutoShutdown && !o.cfg.Power.AllowAgentShutdown {
 			return &ipc.ShutdownResponse{
 				Busy:    true,
 				Reasons: []string{"agent-initiated shutdown is not enabled for this task or globally"},
 				Message: fmt.Sprintf("Shutdown denied for task %s (auto_shutdown is disabled)", t.ID),
 			}, nil
 		}
-		authorizedAgent = true
-		if !req.Cancel && !req.DryRun && !req.Force && !after {
-			if o.tracker.armShutdown(t.ID, &intentGen, false) {
-				return &ipc.ShutdownResponse{Accepted: true, ArmedWhenIdle: true,
-					Message: fmt.Sprintf("Shutdown armed for after task %s completes and system is idle", t.ID)}, nil
-			}
+		if !config.BoolVal(o.cfg.Power.Enabled, true) {
+			return &ipc.ShutdownResponse{Message: "power guard is disabled"}, nil
 		}
+		if !o.tracker.armShutdown(t.ID, req.TaskToken, o.power.CancelGen()) {
+			return nil, ipc.ErrUnauthorized
+		}
+		return &ipc.ShutdownResponse{Accepted: true, ArmedWhenIdle: true,
+			Message: fmt.Sprintf("Shutdown armed for after task %s completes and system is idle", t.ID)}, nil
 	}
+	if req.Cancel {
+		o.shutdownMu.Lock()
+		defer o.shutdownMu.Unlock()
+	}
+	intentGen := o.power.CancelGen()
 	if after {
-		t, err := o.resolveTask(ctx, req.AfterTask)
-		if err != nil {
-			return nil, err
-		}
-		o.tracker.armShutdown(t.ID, nil, true)
-		if err := o.store.EnableTaskAutoShutdown(ctx, t.ID); err != nil {
+		if _, err := o.resolveTask(ctx, req.AfterTask); err != nil {
 			return nil, err
 		}
 	}
 	res := o.power.Handle(ctx, power.Request{
 		WhenIdle: req.WhenIdle || after, Cancel: req.Cancel, DryRun: req.DryRun, Force: req.Force,
-		CallerPID: req.CallerPID, Source: req.Source, AuthorizedAgent: authorizedAgent,
+		CallerPID: req.CallerPID, Source: req.Source,
 		ExpectedCancelGen: &intentGen,
 	})
+	if req.Cancel {
+		o.taskMu.Lock()
+		defer o.taskMu.Unlock()
+		ctx = context.WithoutCancel(ctx)
+		tasks, err := o.store.ListTasks(ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range tasks {
+			if t.AutoShutdown {
+				t.AutoShutdown = false
+				if err := o.store.UpsertTask(ctx, t); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	return &ipc.ShutdownResponse{
 		Accepted:      res.Accepted,
 		ArmedWhenIdle: res.ArmedWhenIdle,
@@ -626,12 +620,7 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 	}, nil
 }
 
-// =============================================================================
-// Task Execution Engine
-// =============================================================================
-
 func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Task, error) {
-	state := o.runtime(ctx)
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil, fmt.Errorf("%w: task ID is required", ipc.ErrBadRequest)
@@ -652,7 +641,7 @@ func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Ta
 		return nil, err
 	}
 	if parsed, err := forgejo.ParseIssueTarget(q); err == nil {
-		if repoCfg, ok := state.Config.ResolveRepo(parsed.Repo); ok {
+		if repoCfg, ok := o.cfg.ResolveRepo(parsed.Repo); ok {
 			if t, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, parsed.IssueNumber); err == nil {
 				return t, nil
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -678,7 +667,3 @@ func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Ta
 	}
 	return nil, fmt.Errorf("%w: task %q", ipc.ErrNotFound, query)
 }
-
-// =============================================================================
-// Formatting & Utilities (Human-readable Matrix & CLI notifications)
-// =============================================================================

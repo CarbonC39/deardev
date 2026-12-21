@@ -1,68 +1,102 @@
-# `deardev` 设计文档
+# `deardev` v2 设计文档
 
-## 1. 产品定位
+## 1. 核心理念：将工作流最大程度还给 Agent
 
-`deardev` 是一个面向单人的**异步开发委托系统**（跑在 NixOS 本地工作站上的 Go CLI + 常驻 Daemon），不是通用 Agent 框架，也不打算在终端或聊天室里再造一个全功能 IDE。
+`deardev` v2 是一个跑在本地工作站（如 NixOS）上的单二进制 Go CLI + 常驻 Daemon。相比 v1 把「拉上下文、拼 Prompt 模板、提 PR、改标签、判返工、发动态配置」都硬编码进 Go 后端，v2 做了一次彻底的**大减法**：
 
-它的职责很克制——把三件事接成一条顺手的流水线：
+- **`deardev` 只做薄管道（Plumbing）**：负责会话宿主、双向通信总线、能力网关与极简事件路由。
+- **真正的工作流写在 Agent Skill 里**：通过内置标准 Skill（`skills/deardev/SKILL.md` + `references/cli-reference.md`），教 `agy` / `codex` / `opencode` 自主阅读 Issue 与评论、下载私有附件、按需拉取 Google Docs、遇事发消息提问、完成后提交 PR 并主动报喜。
 
-- **Forgejo**：工作记录的事实来源与 PR 交付门禁
-- **Matrix**：移动端与远程遥控平面（下发指令、收状态、紧急叫停/关机）
-- **本地 Git Worktree**：隔离的执行环境（通过驱动注册表 `[runners.<driver>]` 调度 `agy` / `codex` / `opencode`、保留现场与会话）
-
----
-
-## 2. 六条核心设计原则
-
-### 1) Forgejo 是工作的事实来源（Issue 为锚点，PR 为交付门禁）
-所有开发任务都锚定在 Forgejo Issue 上，成果通过 PR 交付与 Review。`deardev` 不自建另一套任务追踪系统，也不在 Forgejo 评论区刷机器指令或 YAML 元数据；仓库本身保持干净，半年后翻看仍是一份可读的工程记录。
-
-### 2) 区分「需求」与「委托」
-- **半年后仍有价值的内容**（背景、验收标准、统一收拢在 `## Comments` 下带 `(approved)` / `(selected)` 标注的方案评论、PR Review）留在 Forgejo。
-- **一次性的 AI 委托指导**（例如「先只改 parser、补单测、别动迁移文件」）通过本地 `--note` / Matrix `-- 附言` 或 `!append` / `!steer` 原样传入，**不强加刻板小标题（如 `## Follow-up` / `## Steering Update`），也不写回 Forgejo** 污染 Issue 正文。
-
-### 3) 四组件各司其职
-| 组件 | 职责边界 |
-| :--- | :--- |
-| **TOML (`config.toml`)** | 只读启动基线与信任边界（遵循 XDG Base Directory 查找；数据目录、Token/凭证、Runner 驱动注册表 `[runners.<driver>]` 与沙箱权限、`allowed_users` 等，仅改文件+重启/重载生效） |
-| **SQLite (`state.db`)** | 动态配置覆盖、仓库注册、Prompt 模板与任务运行态（支持在线 `!config`/`!repo`/`!template` 热改；`cleanup` 后仍保留任务历史） |
-| **Forgejo** | Issue 归档、触发标签与原生 PR Review（Request Changes / Merge） |
-| **Matrix** | 移动端低摩擦入口、带 `<details>` 最终回复的进度通知与幂等控制面（仅未加密私有房间） |
-
-### 4) 信任主人，防止事故
-系统只服务单人主人，不做层层确认弹窗。安全重心放在防误操作与防越权：
-- `matrix.allowed_users` 与 `forgejo.allowed_authors` 显式配置且 **fail-closed**（空列表直接拒绝指令）。
-- 动态配置接口禁止覆盖凭证、二进制路径、沙箱模式与权限边界。
-- 派发前置校验：启用 `auto_create_pr` 时，`run`、`rework`、`doctor` 与 `!repo add` 先做 PR 权限预检；Google Docs / Drive / `rclone` 受 `[docs]` 单文件 50 MiB / 总计 200 MiB / 50 文件 / 2m 超时限制（`lsjson` 预检 + 暂存期实时监控 + 拉取后复核），Forgejo 附件则采用独立的固定 256 MiB 单附件 / 2m 下载限制，二者在初始、返工与补充拉取中均通过 `.docs-stage-*` 事务性暂存与回滚实现 fail-fast；轮询失败按退避节奏去重告警。
-- 零提交任务标记 `⚠️ No new commits`、保留触发标签且不触发自动关机；自动清理 worktree / 自动关机前严格检查未提交改动、活跃进程与登录会话，宁可跳过/拦截也不丢数据。
-
-### 5) 显式命令，隐式定位
-- **显式命令**：所有 Matrix 操作必须以 `!` 开头，普通聊天永远不会误触发，也绝不靠 LLM 去“猜”你想操作哪个任务。
-- **隐式定位**：在 Matrix 中对 Issue 卡片或任务消息使用**引用回复（Quote-Reply）**，即可省略 `<target>` 或 `#id`；若同时写了显式 ID 且与引用目标冲突，直接报错拒绝。
-
-### 6) 一个能力，两种入口，一套语义
-CLI 与 Matrix 共享同一套业务语义与配置解析，但各自贴合使用场景：
-- **CLI** 面向键盘与脚本：支持 `$VISUAL` / `$EDITOR`（自动回退常见终端编辑器）编辑模板/Issue（`deardev template edit`、`deardev issue new`）、`--note` / `--note-file -` 管道输入与 `--json` 输出。
-- **Matrix** 面向手机端单手输入：优先支持单行 `-- <正文/附言>` 分隔符（同时兼容换行多行正文与引用回复）。
+这样做的直接好处是：
+1. **代码极简、好维护**：去掉了 Prompt 模板引擎（`prompt.go`）、上下文预装配器（`context_prepare.go`）、SQLite 动态配置/仓库/模板覆盖层、PR 自动代建状态机（`pr_lifecycle.go`）等沉重胶水代码。
+2. **Agent 更聪明**：不再被写死的 Go 模板束缚，Agent 可以根据任务实际需要自主决定看哪些评论、拉哪份文档、何时向你确认需求。
+3. **单一配置真相源**：所有行为以一份严格校验的 `config.toml`（拒绝未知键）为准，没有隐藏在 `state.db` 里的覆盖层。
 
 ---
 
-## 3. 端到端闭环示例
+## 2. 四个薄层 + 一个 Skill
 
-下面是一次典型的手机端远程委托流程：
+| 层 | 负责什么 | 不负责什么 |
+| :--- | :--- | :--- |
+| **Session Host** | 创建与管理隔离 Git Worktree、通过驱动注册表（`[runners.<driver>]`）启动与 `Resume` `agy` / `codex` / `opencode`、持久化 `session_id`、记录日志 | 不拼接复杂 Prompt 模板、不代 Agent 猜提交意图 |
+| **Matrix Thread Bus** | 为每个任务创建独立 Matrix Thread；入站接收 `!` 指令与 Thread 内普通文字回复；出站发送进度、提问与完成提醒（Markdown → 安全 HTML）以及 Emoji Reaction 反馈 | 不做复杂自然语言路由、不接未授权用户 |
+| **CLI Capability Gateway** | 通过 Daemon Unix Socket（`/tool/*`）与 Per-Task Token 暴露受控的纯 CLI 能力（**零 MCP**）：`mx`、`fj`、`fj-api`、`fj-download`、`doc pull`、`shutdown` | 不把宿主机凭证直接暴露进 Agent 工作区 |
+| **Thin Event Router** | 极简 Forgejo 轮询（新贴触发标签的 Issue、PR 合并后快进基线与清理干净 worktree、过期产物 GC）与安全关机守卫（`power`） | 不再自动代建 PR、不解析备忘录章节、不做评论 Reaction 审批流 |
+| **Agent Skill (`skills/deardev/`)** | 通过 `//go:embed` 内置在二进制中，由 `deardev skill install` 安装到标准目录，指导 Agent 完整的协作习惯与非交互式 CLI 用法 | 不需要改 Go 代码即可迭代工作流规范 |
 
-1. **建单**：在 Matrix 发出单行指令创建 Forgejo Issue（返回带引用锚点的 Issue 卡片）：
-   ```text
-   !issue deardev 支持导出 JSON 报告 -- 需要包含任务耗时与 PR 链接
-   ```
-2. **带附言派发**：直接**引用回复**那张 Issue 卡片（无需手打 `owner/repo#42`）：
-   ```text
-   !run codex -t foreman -- 先补单测，保持 CLI 输出兼容
-   ```
-3. **中途补充 / 返工**：
-   - 跑的过程中引用任务通知回复：`!append -- 顺便更新 docs/usage.md`
-   - 若 PR Review 需要返工，引用同一条任务消息回复：`!rework --fresh -- 按 PR 第 2 条意见拆小函数`
-4. **合并后自动收尾与定期 GC**：在 Forgejo 合并该 PR 后，daemon 轮询检测到 `merged`：
-   - 自动 `git fetch` 并快进同步本地基线分支（如 `main`）
-   - 若对应 worktree 无未提交改动，立即移除 worktree 与 `tasks/<id>/docs/` 并标记为 `cleaned`（日志保留至 `docs.retention` 到期）
-   - 向 Matrix 发送一条带同步与清理结果的合并通知（日常完成卡片也会附带可折叠 `<details>` 最终回复）；手动 `cleanup <id>` 会同时删除 worktree 与整个 `tasks/<id>/`（保留 SQLite 元数据）。`deardev gc` 与 daemon 每小时 GC（默认 `168h`）会先清理非活跃任务下残留的 `.docs-stage-*` 目录（通过 `os.OpenRoot` 拒绝符号链接根目录/祖先路径），再回收过期的 `cleaned`/`failed`/`stopped` 任务及 PR 已确认 `merged`/`closed` 的 `review` 任务（`closed` 会向 Forgejo 复核以防误删重开 PR，open 或无 PR 的 `review` 任务不回收；若 worktree 仍在磁盘上，仅删 `docs/` 与悬空 `.deardev-docs` 软链而不删 worktree 与其余日志，待 worktree 消失或已 `cleaned` 后再移除整个 `tasks/<id>/`）。
+---
+
+## 3. 能力网关设计（纯 CLI，零 MCP）
+
+Agent 运行在隔离的 Git Worktree 中，Daemon 通过环境变量注入三个变量：
+- `DEARDEV_TASK_ID`
+- `DEARDEV_SOCKET`
+- `DEARDEV_TASK_TOKEN`
+
+所有工具子命令都通过 Daemon IPC（`X-Deardev-Task-Id` + `X-Deardev-Task-Token`）转发执行，无需在 worktree 里配置任何 Token 或 `rclone` 凭证：
+
+| CLI 命令 | IPC 端点 | 设计意图 |
+| :--- | :--- | :--- |
+| `deardev mx send <msg \| ->` | `POST /tool/mx/send` | 向任务 Thread 发送静默进度更新（无 `@mention`） |
+| `deardev mx ask <question \| ->` | `POST /tool/mx/ask` | 发送带 `@mention` 的明显提问卡片，标记当前轮次 `asked = true`；Agent 结束本轮后任务进入 `waiting`，等待用户直接在 Thread 回复自动 `Resume` |
+| `deardev mx done <summary \| ->` | `POST /tool/mx/done` | 发送带 `@mention` 的明显完成卡片，标记 `doneSent = true`（抑制 Daemon 重复兜底提醒） |
+| `deardev fj [--] <args...>` | `POST /tool/fj/exec` | 包装本机 `fj`（v0.7.0），自动设 `Dir=worktree`、`EDITOR=false`、`VISUAL=false`、`GIT_TERMINAL_PROMPT=0`、`FJ_FALLBACK_HOST`，拦截 `auth`、`repo delete` 及默认禁止的 `pr merge`（受 `forgejo.allow_agent_merge` 控制） |
+| `deardev fj-api <METHOD> <PATH> [--body ...]` | `POST /tool/fj/api` | 通用 Forgejo REST API 逃生舱，补齐 `fj v0.7.0` 缺失的附件列表、Reaction、PR 行内 Review 评论等接口 |
+| `deardev fj-download <URL> [-o path]` | `POST /tool/fj/download` | 通过 Daemon 认证下载 Forgejo 私有附件到 worktree 内指定路径（避免 Agent 直接拿 Token） |
+| `deardev doc pull <url\|gdrive:path> [-o out]` | `POST /tool/doc/pull` | 保留 `internal/docs`（`rclone`）按需拉取 Google Docs / Drive 文档到 worktree；有 `DEARDEV_TASK_TOKEN` 时走 IPC，本地手动运行时直连 `rclone` |
+| `deardev shutdown [--from-task <id>]` | Power Guard | 保留安全关机能力（受 `power.allow_agent_shutdown` 控制），自动读取当前任务 ID/Token 排除自身活跃检测，进入可取消的宽限期倒计时 |
+
+---
+
+## 4. 绝不静默结束：明显的提醒与兜底机制
+
+异步委托最怕「Agent 早就停了，你却不知道它卡在问题上还是已经做完」。v2 用四条明确规则兜底：
+
+1. **Agent 主动提问 (`mx ask`)**：发带 `@mention` 的提问卡片 → 本轮退出后任务状态置为 `waiting` → 你在 Thread 直接回消息（无需 `!`）即自动 `Resume` 继续执行。
+2. **Agent 主动报喜 (`mx done`)**：发带 `@mention` 的完成卡片（摘要 + PR 链接等），同时通知 Daemon 本轮已完成提示，不重复刷屏。
+3. **正常退出兜底**：如果 Agent 进程 exit 0 但既没调 `mx done` 也没调 `mx ask`，Daemon 自动补发一条带 `@mention` 的兜底完成卡片（Markdown 渲染 `LastSummary` + diff stat），**绝不静默结束**。
+4. **异常报错提醒**：进程非零退出或启动失败时，Daemon 立即发送带 `@mention` 的报错卡片，保留 worktree 与会话方便排查或 `!fresh` / `!steer` 恢复。
+
+---
+
+## 5. Matrix Thread 交互模型
+
+v2 把每个任务映射到一条独立的 **Matrix Thread**，彻底告别在主房间里刷屏、反复引用消息找 `#id` 的摩擦：
+
+- **主房间保持清爽**：只有任务启动根消息与 `!status` 等全局命令落在主房间；同一任务的所有进度、提问、完成、日志和你的回复都聚合在它的 Thread 内。
+- **自然对话即续跑**：在任务 Thread 中直接发普通文字（不带 `!`）即可回复 Agent 的提问或追加指示，任务自动 `Resume`；需要显式控制时才用 `!` 命令（Thread 内自动省略 `[id]`）。
+- **低噪声即时反馈**：入站命令与消息配合 Emoji Reaction（如 `👀` 已收到、`🚀` 已启动、`🛑` 已停止、`❌` 出错）直观反馈处理状态。
+- **自由任务与 Issue 任务并重**：既能用 `!run <repo#issue|URL>` 处理 Forgejo Issue，也能直接用 `!new <repo> <目标>` 开启无需提前建单的自由任务（任务通过 `kind` 区分 `issue` / `freeform`）。
+
+---
+
+## 6. 安全边界
+
+- **严格配置校验**：`config.Load` 拒绝未知 TOML 键，避免拼错字段导致保护失效。
+- **鉴权 Fail-Closed**：`matrix.allowed_users` 为空时直接拒绝启动 Matrix 集成；`forgejo.allowed_authors` 控制允许自动触发的 Issue 作者。
+- **非交互与防误删**：`deardev fj` 强制关闭编辑器和 Git 交互提示，默认禁止 `auth`、`repo delete` 和 `pr merge`。
+- **凭证隔离**：Forgejo Token、Matrix Token 与 `rclone` 配置仅保存在宿主机 Daemon 侧，Agent 只能通过带 Per-Task Token 的 Unix Socket 调用白名单能力。
+- **按需文档与体积限制**：`[docs]` 限制单文件、总大小、文件数与超时，防止误拉大文件撑爆磁盘；推荐放到 `.deardev-docs/` 避免误提交进 Git。
+- **安全关机守卫**：无论是 `!shutdown` 还是 Agent 调用 `deardev shutdown`，都要依次通过内部任务、活跃进程（`/proc`）、SSH/桌面空闲（`loginctl`）以及可选 `pre_shutdown_check_cmd` 检查，进入宽限期并在执行前二次复检。
+
+---
+
+## 7. 任务状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> running
+    running --> waiting: Agent calls mx ask
+    waiting --> running: User replies in Matrix Thread
+    running --> idle: Turn exits cleanly (mx done / fallback card)
+    idle --> running: User replies / !steer / !fresh
+    running --> failed: Process error
+    failed --> running: User replies / !steer / !fresh
+    queued --> idle: !stop
+    running --> idle: !stop
+    idle --> cleaned: !clean or PR merged auto-cleanup
+    failed --> cleaned: !clean
+```
+
+（读取旧版 SQLite 数据库时，历史 `review` / `stopped` 状态会平滑兼容处理。）
