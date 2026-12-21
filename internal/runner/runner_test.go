@@ -750,3 +750,151 @@ func TestTriggerPrompts(t *testing.T) {
 		t.Fatal("unexpected optional note or doubled reviewer prefix")
 	}
 }
+
+func TestPiStartAndResume(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	lastMessage := filepath.Join(dir, "last-message")
+	bin := writeFakeScript(t, dir, "pi", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+printf '%%s\n' '{"type":"session","id":"pi-session"}'
+printf '%%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hidden"}}'
+printf '%%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"finished"}],"stopReason":"stop"}}'
+`, argsFile))
+	r := NewPiRunner(PiOptions{Bin: bin, Provider: "provider", Model: "model", Thinking: "low", ExtraArgs: []string{"--no-extensions"}})
+
+	for _, prompt := range []string{"-leading-dash", "@leading-at"} {
+		for _, resume := range []bool{false, true} {
+			req := RunRequest{Prompt: prompt, LastMessagePath: lastMessage}
+			var notified string
+			req.OnSessionID = func(id string) { notified = id }
+			var proc *RunningProcess
+			var err error
+			want := []string{"--mode", "json", "-p"}
+			if resume {
+				req.Model, req.Effort = "override", "high"
+				proc, err = r.Resume(context.Background(), "pi-session", req)
+				want = append(want, "--session-id", "pi-session", "--provider", "provider", "--model", "override", "--thinking", "high")
+			} else {
+				proc, err = r.Start(context.Background(), req)
+				want = append(want, "--provider", "provider", "--model", "model", "--thinking", "low")
+			}
+			want = append(want, "--no-extensions", "--", prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := proc.WaitSessionID(time.Second); got != "pi-session" {
+				t.Fatalf("live session ID = %q", got)
+			}
+			res, err := proc.Wait()
+			if err != nil || res.ExitCode != 0 || res.SessionID != "pi-session" || notified != "pi-session" || res.LastMessage != "finished" {
+				t.Fatalf("result = %+v, notified = %q, error = %v", res, notified, err)
+			}
+			for path, expected := range map[string]string{argsFile: strings.Join(want, "\n") + "\n", lastMessage: "finished"} {
+				got, err := os.ReadFile(path)
+				if err != nil || string(got) != expected {
+					t.Fatalf("%s = %q, %v, want %q", path, got, err, expected)
+				}
+			}
+		}
+	}
+	for _, sid := range []string{"", "  ", " --bad"} {
+		if _, err := r.Resume(context.Background(), sid, RunRequest{Prompt: "test", SessionID: "fallback"}); err == nil {
+			t.Errorf("accepted invalid session ID %q", sid)
+		}
+	}
+	if _, err := r.Start(context.Background(), RunRequest{Prompt: "  "}); err == nil {
+		t.Error("accepted empty start prompt")
+	}
+	if _, err := r.Resume(context.Background(), "pi-session", RunRequest{}); err == nil {
+		t.Error("accepted empty resume prompt")
+	}
+}
+
+func TestPiSpillsOversizedPrompt(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	bin := writeFakeScript(t, dir, "pi", fmt.Sprintf(`
+test "$#" = 5
+test "$4" = --
+tick=$(printf "\140")
+path=$(printf '%%s' "$5" | cut -d "$tick" -f 2)
+test "$(dirname "$path")" = %q
+test "$(wc -c < "$path")" -eq %d
+test "$5" = "Read and follow the full task instructions in ${tick}$path${tick}."
+`, logDir, maxArgvPromptBytes+1))
+	req := RunRequest{Prompt: strings.Repeat("a", maxArgvPromptBytes+1), LogPath: filepath.Join(logDir, "agent.log")}
+	proc, err := NewPiRunner(PiOptions{Bin: bin}).Start(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := proc.Wait(); err != nil || res.ExitCode != 0 {
+		t.Fatalf("oversized run = %+v, %v", res, err)
+	}
+	if _, err := NewPiRunner(PiOptions{Bin: filepath.Join(dir, "missing")}).Start(context.Background(), req); err == nil {
+		t.Fatal("expected launch error")
+	}
+	if files, err := filepath.Glob(filepath.Join(logDir, "pi-prompt-*")); err != nil || len(files) != 0 {
+		t.Fatalf("prompt files left after run and launch failure: %v, %v", files, err)
+	}
+}
+
+func TestPiJSONStream(t *testing.T) {
+	p := newJSONStreamParser()
+	p.parseLine(`{"type":"session","id":"pi-session"}`)
+	p.parseLine(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hidden"},"text":"also hidden"}`)
+	p.parseLine(`{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","delta":"hidden"}}`)
+	p.parseLine(`{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","delta":"hidden"}}`)
+	p.parseLine(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello"}}`)
+	p.parseLine(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":" world"}}`)
+	p.parseLine(`{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"hidden"}],"stopReason":"error"}}`)
+	if sid, msg := p.result(); sid != "pi-session" || msg != "hello world" || p.streamError != "" {
+		t.Fatalf("stream result = %q, %q, error = %q", sid, msg, p.streamError)
+	}
+	p.parseLine(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"final response"}],"stopReason":"error","errorMessage":"API rejected the request"}}`)
+	if sid, msg := p.result(); sid != "pi-session" || msg != "final response" || p.streamError != "API rejected the request" {
+		t.Fatalf("final stream result = %q, %q, error = %q", sid, msg, p.streamError)
+	}
+}
+
+func TestPiStreamFailureDespiteZeroExitStatus(t *testing.T) {
+	for _, tc := range []struct{ reason, message, want string }{
+		{"error", "API rejected the request", "API rejected the request"},
+		{"aborted", "", "aborted"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			bin := writeFakeScript(t, t.TempDir(), "pi", fmt.Sprintf(
+				"printf '%%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":%q,\"errorMessage\":%q}}'\n",
+				tc.reason, tc.message,
+			))
+			proc, err := NewPiRunner(PiOptions{Bin: bin}).Start(context.Background(), RunRequest{Prompt: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := proc.Wait()
+			if err == nil || !strings.Contains(err.Error(), tc.want) || res.ExitCode == 0 {
+				t.Fatalf("result = %+v, error = %v, want failure containing %q", res, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPiStoppedTurnIgnoresStreamAbort(t *testing.T) {
+	bin := writeFakeScript(t, t.TempDir(), "pi", `
+trap 'printf "%s\n" "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"aborted\"}}"; exit 0' INT
+printf '%s\n' '{"type":"session","id":"running"}'
+while true; do sleep 1; done
+`)
+	proc, err := NewPiRunner(PiOptions{Bin: bin}).Start(context.Background(), RunRequest{Prompt: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := proc.WaitSessionID(time.Second)
+	if err := proc.Stop(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	res, err := proc.Wait()
+	if sid != "running" || err != nil || !res.Stopped || res.ExitCode != 0 {
+		t.Fatalf("session = %q, result = %+v, error = %v", sid, res, err)
+	}
+}

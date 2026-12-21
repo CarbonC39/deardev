@@ -1002,3 +1002,26 @@ func TestDoRawTaskPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRepoCloneMetadata(t *testing.T) {
+	const cloneURL = "https://forge.example.com/Owner/Repo.git"
+	const sshURL = "git@forge.example.com:Owner/Repo.git"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/Owner/Repo" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "token test-token" {
+			t.Errorf("Authorization = %q", got)
+		}
+		fmt.Fprintf(w, `{"full_name":"Owner/Repo","clone_url":%q,"ssh_url":%q,"default_branch":"trunk","archived":true}`, cloneURL, sshURL)
+	}))
+	defer server.Close()
+
+	repo, err := NewClient(server.URL, "test-token").GetRepo(context.Background(), "Owner", "Repo")
+	if err != nil || repo.FullName != "Owner/Repo" || repo.CloneURL != cloneURL || repo.SSHURL != sshURL ||
+		repo.DefaultBranch != "trunk" || !repo.Archived {
+		t.Fatalf("repository = %+v, %v", repo, err)
+	}
+}

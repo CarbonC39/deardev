@@ -231,7 +231,7 @@ local_path = "~/src/deardev"
 	if !BoolVal(cfg.Power.CheckSSH, false) || !BoolVal(cfg.Power.CheckDesktopIdle, false) || !BoolVal(cfg.Power.NotifyDesktop, false) {
 		t.Errorf("Power bool defaults mismatch: %+v", cfg.Power)
 	}
-	wantWatch := []string{"agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone"}
+	wantWatch := []string{"agy", "codex", "opencode", "pi", "vim", "nvim", "nano", "vi", "emacs", "rclone"}
 	if !reflect.DeepEqual(cfg.Power.WatchProcesses, wantWatch) {
 		t.Errorf("Power.WatchProcesses = %v, want %v", cfg.Power.WatchProcesses, wantWatch)
 	}
@@ -636,5 +636,36 @@ func TestBlankConfiguredRunnerBinaryRejected(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "runners.agy.bin must not be blank") {
 		t.Fatalf("Load = %v", err)
+	}
+}
+
+func TestForgejoCloneProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting, want string
+	}{
+		{"default", "", "ssh"},
+		{"explicit empty", "clone_protocol = \"\"\n", ""},
+		{"ssh", "clone_protocol = \"ssh\"\n", "ssh"},
+		{"https", "clone_protocol = \"https\"\n", "https"},
+		{"invalid", "clone_protocol = \"file\"\n", "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.toml")
+			contents := fmt.Sprintf("data_dir = %q\n[forgejo]\n%s", dir, tc.setting)
+			if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tc.want == "invalid" {
+				if err == nil || !strings.Contains(err.Error(), "forgejo.clone_protocol") {
+					t.Fatalf("invalid clone protocol error = %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.Forgejo.CloneProtocol != tc.want {
+				t.Fatalf("config = %+v, %v, want clone protocol %q", cfg, err, tc.want)
+			}
+		})
 	}
 }

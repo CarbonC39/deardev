@@ -558,6 +558,18 @@ func (s *Store) ListPollableTasksByRepo(ctx context.Context, repo string) ([]*Ta
 	return scanTasks(rows)
 }
 
+// ListAllPollableTasks returns non-cleaned tasks with a PR or branch across all repositories.
+func (s *Store) ListAllPollableTasks(ctx context.Context) ([]*Task, error) {
+	const q = `SELECT ` + taskSelectCols + ` FROM tasks WHERE status <> ?
+		AND (pr_number > 0 OR branch <> '') ORDER BY updated_at DESC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, StatusCleaned)
+	if err != nil {
+		return nil, fmt.Errorf("list pollable tasks: %w", err)
+	}
+	defer rows.Close()
+	return scanTasks(rows)
+}
+
 // ListTasks returns tasks ordered by updated_at DESC. If limit > 0, at most limit tasks are returned.
 func (s *Store) ListTasks(ctx context.Context, limit int) ([]*Task, error) {
 	q := `SELECT ` + taskSelectCols + ` FROM tasks ORDER BY updated_at DESC, id ASC`

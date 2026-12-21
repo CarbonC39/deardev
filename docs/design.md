@@ -5,7 +5,7 @@
 `deardev` v2 是一个跑在本地工作站（如 NixOS）上的单二进制 Go CLI + 常驻 Daemon。相比 v1 把「拉上下文、拼 Prompt 模板、提 PR、改标签、判返工、发动态配置」都硬编码进 Go 后端，v2 做了一次彻底的**大减法**：
 
 - **`deardev` 只做薄管道（Plumbing）**：负责会话宿主、双向通信总线、能力网关与极简事件路由。
-- **真正的工作流写在 Agent Skill 里**：通过内置标准 Skill（`skills/deardev/SKILL.md` + `references/cli-reference.md`），教 `agy` / `codex` / `opencode` 自主阅读 Issue 与评论、下载私有附件、按需拉取 Google Docs、遇事发消息提问、完成后提交 PR 并主动报喜。
+- **真正的工作流写在 Agent Skill 里**：通过内置标准 Skill（`skills/deardev/SKILL.md` + `references/cli-reference.md`），教 `agy` / `codex` / `opencode` / `pi` 自主阅读 Issue 与评论、下载私有附件、按需拉取 Google Docs、遇事发消息提问、完成后提交 PR 并主动报喜。
 
 这样做的直接好处是：
 1. **代码极简、好维护**：去掉了 Prompt 模板引擎（`prompt.go`）、上下文预装配器（`context_prepare.go`）、SQLite 动态配置/仓库/模板覆盖层、PR 自动代建状态机（`pr_lifecycle.go`）等沉重胶水代码。
@@ -18,7 +18,7 @@
 
 | 层 | 负责什么 | 不负责什么 |
 | :--- | :--- | :--- |
-| **Session Host** | 创建与管理隔离 Git Worktree、通过驱动注册表（`[runners.<driver>]`）启动与 `Resume` `agy` / `codex` / `opencode`、持久化 `session_id`、记录日志 | 不拼接复杂 Prompt 模板、不代 Agent 猜提交意图 |
+| **Session Host** | 按需解析仓库（`[[repos]]` 优先，其次按目录名/`origin` 远端懒发现 `workspace_root`，缺失的 Forgejo `owner/repo` 自动 `git clone`）、创建与管理隔离 Git Worktree、通过驱动注册表（`[runners.<driver>]`）启动与 `Resume` `agy` / `codex` / `opencode` / `pi`、持久化 `session_id`、记录日志 | 不拼接复杂 Prompt 模板、不代 Agent 猜提交意图 |
 | **Matrix Thread Bus** | 为每个任务创建独立 Matrix Thread；入站接收 `!` 指令与 Thread 内普通文字回复；出站发送进度、提问与完成提醒（Markdown → 安全 HTML）以及 Emoji Reaction 反馈 | 不做复杂自然语言路由、不接未授权用户 |
 | **CLI Capability Gateway** | 通过 Daemon Unix Socket（`/tool/*`）与 Per-Task Token 暴露受控的纯 CLI 能力（**零 MCP**）：`mx`、`fj`、`fj-api`、`fj-download`、`doc pull`、`shutdown` | 不把宿主机凭证直接暴露进 Agent 工作区 |
 | **Thin Event Router** | 极简 Forgejo 轮询（新贴触发标签的 Issue、PR 合并后快进基线与清理干净 worktree、过期产物 GC）与安全关机守卫（`power`） | 不再自动代建 PR、不解析备忘录章节、不做评论 Reaction 审批流 |

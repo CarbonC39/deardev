@@ -179,13 +179,32 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 	if o.forgejo == nil {
 		return errors.New("Forgejo client is not configured")
 	}
-	repoCfg, ok := o.cfg.ResolveRepo(cmd.Target)
-	if !ok {
-		return fmt.Errorf("unknown or ambiguous repository %q", cmd.Target)
+	repoCfg, err := o.resolveRepo(ctx, cmd.Target, false)
+	repoName := strings.TrimSpace(cmd.Target)
+	switch {
+	case err == nil:
+		repoName = repoCfg.Name
+	case errors.Is(err, errRepoNotFound):
+		owner, repo, ok := safeOwnerRepo(repoName)
+		if !ok {
+			return err
+		}
+		info, err := o.forgejo.GetRepo(ctx, owner, repo)
+		if err != nil {
+			return fmt.Errorf("look up repository %s: %w", repoName, err)
+		}
+		if info.FullName != "" {
+			if _, _, ok := safeOwnerRepo(info.FullName); !ok {
+				return fmt.Errorf("Forgejo returned an invalid repository name %q", info.FullName)
+			}
+			repoName = info.FullName
+		}
+	default:
+		return err
 	}
-	owner, repo, ok := splitOwnerRepo(repoCfg.Name)
+	owner, repo, ok := splitOwnerRepo(repoName)
 	if !ok {
-		return fmt.Errorf("invalid repository name %q", repoCfg.Name)
+		return fmt.Errorf("invalid repository name %q", repoName)
 	}
 	claimed, err := o.store.ClaimKV(ctx, key, "pending")
 	if err != nil {
@@ -212,7 +231,7 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 		}
 		return fmt.Errorf("creation pending confirmation: %w", err)
 	}
-	target := fmt.Sprintf("%s#%d", repoCfg.Name, issue.Number)
+	target := fmt.Sprintf("%s#%d", repoName, issue.Number)
 	if err := o.store.SetKV(context.WithoutCancel(ctx), key, "created:"+target); err != nil {
 		return fmt.Errorf("created %s but could not record the result: %w", target, err)
 	}
@@ -224,7 +243,7 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 		fmt.Fprintf(&html, "<br>🔗 %s", matrix.FormatLink(issue.HTMLURL, issue.HTMLURL))
 	}
 	if cmd.RunIssue {
-		_, err := o.RunTask(ctx, ipc.RunTaskRequest{Repo: repoCfg.Name, IssueNumber: issue.Number})
+		_, err := o.RunTask(ctx, ipc.RunTaskRequest{Repo: repoName, IssueNumber: issue.Number})
 		if err == nil {
 			return o.store.SetKV(context.WithoutCancel(ctx), key, "dispatched:"+target)
 		}

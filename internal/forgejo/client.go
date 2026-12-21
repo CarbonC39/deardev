@@ -871,6 +871,8 @@ type RepoPermissions struct {
 }
 
 type Repository struct {
+	CloneURL        string          `json:"clone_url"`
+	SSHURL          string          `json:"ssh_url"`
 	FullName        string          `json:"full_name"`
 	DefaultBranch   string          `json:"default_branch"`
 	Archived        bool            `json:"archived"`

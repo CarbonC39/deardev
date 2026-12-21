@@ -29,11 +29,12 @@ cp docs/config.example.toml ~/.config/deardev/config.toml
 deardev skill install
 ```
 
-默认会安装到以下四个标准目录：
+默认会安装到以下五个标准目录：
 - `~/.agents/skills/deardev`
 - `~/.codex/skills/deardev`
 - `~/.gemini/config/skills/deardev`
 - `~/.config/opencode/skills/deardev`
+- `~/.pi/agent/skills/deardev`
 
 也可以查看内容或检查安装状态：
 
@@ -42,12 +43,18 @@ deardev skill check
 deardev skill show
 ```
 
-### 1.3 配置 `fj` 与 `rclone`
+### 1.3 仓库解析（懒发现与自动克隆）
+
+`[[repos]]` 只用于需要自定义配置（如默认分支、引导命令、`auto_shutdown`）或开启 Forgejo 触发标签轮询的仓库。配置 `workspace_root` 后：
+- **本地懒发现**：执行 `!new` / `!run` 等命令时，未在 `[[repos]]` 显式声明的仓库会按目录名或 `origin` 远端（`owner/repo`）在 `workspace_root` 下按需自动匹配。
+- **自动 `git clone`**：如果引用了 `owner/repo` 且 Forgejo 上存在该仓库、但本地 `workspace_root` 下尚未克隆，`deardev` 会自动按 `forgejo.clone_protocol`（`"ssh"` 或 `"https"`，默认 `"ssh"`）克隆到 `workspace_root`。
+
+### 1.4 配置 `fj` 与 `rclone`
 
 - **Forgejo CLI (`fj`)**：在宿主机安装 `fj`（推荐 v0.7.0）并完成认证（`fj auth add-token --host <host>`），让 Daemon 可以通过 `deardev fj` 安全代理调用；若 `fj` 不在默认 `PATH` 或使用自定义数据目录，请在 `config.toml` 的 `[forgejo]` 下设置 `fj_bin` 与 `fj_data_dir`。
 - **Google Docs / Drive (`rclone`)**：如需拉取 Google Docs 或 Drive 文件，请配置名为 `gdrive`（或 `docs.gdrive_remote` 指定的名字）的 `rclone` remote。
 
-### 1.4 自检与启动
+### 1.5 自检与启动
 
 ```bash
 deardev doctor
@@ -204,6 +211,6 @@ deardev shutdown [--from-task <id>]               # 安全关机检查与触发
 ## 6. 排障小贴士
 
 - **查看原始日志**：`$XDG_DATA_HOME/deardev/tasks/<task-id>/logs/`（默认 `~/.local/share/deardev/tasks/<task-id>/logs/`）。
-- **检查 Skill 是否过期**：升级 `deardev` 二进制后重新执行 `deardev skill install`，并用 `deardev doctor` 确认四个目录均为最新。
-- **手动接管 Agent 会话**：先 `!stop <id>` 或等任务结束，从 `!task <id>` 获取 `Session` ID，进入 worktree 后运行 `agy -r <session_id>`、`codex resume <session_id>` 或 `opencode -s <session_id>`。
+- **检查 Skill 是否过期**：升级 `deardev` 二进制后重新执行 `deardev skill install`，并用 `deardev doctor` 确认五个目录均为最新。
+- **手动接管 Agent 会话**：先 `!stop <id>` 或等任务结束，从 `!task <id>` 获取 `Session` ID，进入 worktree 后运行对应的 resume 命令（`agy -r <session_id>`、`codex resume <session_id>`、`opencode -s <session_id>` 或 `pi` 对应的会话恢复命令）。
 - **禁止 Agent 合并 PR 或关机**：默认 `forgejo.allow_agent_merge = false`、`power.allow_agent_shutdown = false`，仅在你明确需要时再于 `config.toml` 中开启。

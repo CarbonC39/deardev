@@ -6,10 +6,10 @@
 # Full usage guide: docs/usage.md
 
 # data_dir = "~/.local/share/deardev"  # defaults to $XDG_DATA_HOME/deardev (fallback ~/.local/share/deardev)
-# workspace_root = "~/workspace"  # optional workspace base path (does NOT auto-discover repos; configure each repo under [[repos]] with local_path)
+# workspace_root = "~/workspace"  # enables lazy repo discovery by directory name or origin remote (owner/repo), and auto-clones missing Forgejo repos here
 # socket_path = "/run/user/1000/deardev.sock"  # defaults to $XDG_RUNTIME_DIR/deardev.sock (fallback <TempDir>/deardev-<uid>.sock)
 max_concurrent_tasks = 2
-default_agent = "agy" # agy | codex | opencode
+default_agent = "agy" # agy | codex | opencode | pi
 
 [forgejo]
 url = "https://forge.example.com"
@@ -19,6 +19,8 @@ fj_bin = "fj"
 # fj_data_dir = "~/.local/share/forgejo-cli"
 # Block `deardev fj pr merge` by default so humans remain the merge gate.
 allow_agent_merge = false
+# Protocol used when auto-cloning missing Forgejo repos into workspace_root ("ssh" | "https", default "ssh").
+# clone_protocol = "ssh"
 # Optional hostnames/aliases (e.g. separate SSH host or port) used when matching configured repos' git remotes to this Forgejo instance.
 # host_aliases = ["git.forge.example.com", "forge-ssh:2222"]
 # Prefer token_file (e.g. sops-nix/agenix) or token_env over plaintext token.
@@ -80,15 +82,22 @@ standalone = true
 # agent = ""
 # extra_args = []
 
+[runners.pi]
+bin = "pi"
+# provider = ""
+# model = ""
+# thinking = ""
+# extra_args = []
+
 [power]
 enabled = true
 grace_period = "60s"
 idle_threshold = "10m"
 check_ssh = true
 check_desktop_idle = true
-watch_processes = ["agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone"]
+watch_processes = ["agy", "codex", "opencode", "pi", "vim", "nvim", "nano", "vi", "emacs", "rclone"]
 # Optional example (e.g. include "nix" on NixOS):
-# watch_processes = ["agy", "codex", "opencode", "vim", "nvim", "nano", "vi", "emacs", "rclone", "nix"]
+# watch_processes = ["agy", "codex", "opencode", "pi", "vim", "nvim", "nano", "vi", "emacs", "rclone", "nix"]
 # Optional custom check script: exit non-zero to block automatic shutdown.
 # pre_shutdown_check_cmd = "~/.config/deardev/check-busy.sh"
 poweroff_cmd = "systemctl poweroff"
@@ -96,7 +105,10 @@ poweroff_cmd = "systemctl poweroff"
 allow_agent_shutdown = false
 notify_desktop = true
 
-# Every managed repository must be declared explicitly with `local_path`.
+# [[repos]] is only needed for repos with custom settings or Forgejo trigger-label polling.
+# Any repo under `workspace_root` is automatically discovered on demand by directory name
+# or `origin` remote (`owner/repo`). If an `owner/repo` exists on Forgejo and isn't cloned
+# under `workspace_root` yet, `deardev` automatically `git clone`s it into `workspace_root`.
 [[repos]]
 alias = "deardev"
 name = "CarbonC/deardev"

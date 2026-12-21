@@ -63,6 +63,7 @@ func TestDefaultInstallTargets(t *testing.T) {
 		{Name: "codex", Dir: filepath.Join(home, ".codex", "skills", "deardev")},
 		{Name: "agy", Dir: filepath.Join(home, ".gemini", "config", "skills", "deardev")},
 		{Name: "opencode", Dir: filepath.Join(home, ".config", "opencode", "skills", "deardev")},
+		{Name: "pi", Dir: filepath.Join(home, ".pi", "agent", "skills", "deardev")},
 	}
 	if !slices.Equal(targets, want) {
 		t.Fatalf("DefaultInstallTargets mismatch:\n got: %+v\nwant: %+v", targets, want)
@@ -77,8 +78,8 @@ func TestInstallDefaultAndCheckInstalled(t *testing.T) {
 	if len(installed) != 0 {
 		t.Fatalf("expected 0 installed initially, got %v", installed)
 	}
-	if len(missing) != 4 {
-		t.Fatalf("expected 4 missing initially, got %v", missing)
+	if len(missing) != 5 {
+		t.Fatalf("expected 5 missing initially, got %v", missing)
 	}
 
 	// Install into all defaults.
@@ -86,8 +87,8 @@ func TestInstallDefaultAndCheckInstalled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallDefault: %v", err)
 	}
-	if len(dirs) != 4 {
-		t.Fatalf("expected 4 installed dirs, got %v", dirs)
+	if len(dirs) != 5 {
+		t.Fatalf("expected 5 installed dirs, got %v", dirs)
 	}
 
 	// Verify file contents and permissions.
@@ -117,7 +118,7 @@ func TestInstallDefaultAndCheckInstalled(t *testing.T) {
 
 	// After install, all targets are reported installed.
 	installed, missing = CheckInstalled(home)
-	if len(installed) != 4 || len(missing) != 0 {
+	if len(installed) != 5 || len(missing) != 0 {
 		t.Fatalf("after install: installed=%v missing=%v", installed, missing)
 	}
 
@@ -131,13 +132,13 @@ func TestInstallDefaultAndCheckInstalled(t *testing.T) {
 	}
 
 	installed, missing = CheckInstalled(home)
-	if len(installed) != 2 || len(missing) != 2 {
+	if len(installed) != 3 || len(missing) != 2 {
 		t.Fatalf("after tamper: installed=%v missing=%v", installed, missing)
 	}
 	if missing[0].Name != "agents" || missing[1].Name != "codex" {
 		t.Fatalf("unexpected missing targets: %+v", missing)
 	}
-	if installed[0].Name != "agy" || installed[1].Name != "opencode" {
+	if installed[0].Name != "agy" || installed[1].Name != "opencode" || installed[2].Name != "pi" {
 		t.Fatalf("unexpected installed targets: %+v", installed)
 	}
 
@@ -146,7 +147,7 @@ func TestInstallDefaultAndCheckInstalled(t *testing.T) {
 		t.Fatalf("re-install: %v", err)
 	}
 	installed, missing = CheckInstalled(home)
-	if len(installed) != 4 || len(missing) != 0 {
+	if len(installed) != 5 || len(missing) != 0 {
 		t.Fatalf("after re-install: installed=%v missing=%v", installed, missing)
 	}
 }
@@ -159,7 +160,7 @@ func TestInstallToEdgeCases(t *testing.T) {
 		t.Fatal("expected error for empty home dir")
 	}
 	installed, missing := CheckInstalled("")
-	if len(installed) != 0 || len(missing) != 4 {
+	if len(installed) != 0 || len(missing) != 5 {
 		t.Fatalf("CheckInstalled empty home: installed=%v missing=%v", installed, missing)
 	}
 

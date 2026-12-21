@@ -12,7 +12,7 @@ func TestDriverRegistration(t *testing.T) {
 	if !slices.IsSorted(names) || DefaultDriverName() != "agy" {
 		t.Fatalf("unexpected driver names or default: %v, %q", names, DefaultDriverName())
 	}
-	for _, name := range []string{"agy", "codex", "opencode"} {
+	for _, name := range []string{"agy", "codex", "opencode", "pi"} {
 		spec, ok := LookupDriver(" " + strings.ToUpper(name) + " ")
 		if !ok || spec.Name != name || spec.DefaultBin == "" {
 			t.Fatalf("missing or incomplete driver %q: %+v", name, spec)
@@ -35,6 +35,7 @@ func TestBuildDriverRegistry(t *testing.T) {
 		"agy":      {"bin": "/custom/agy", "extra_args": []any{"--test"}},
 		"codex":    {"approve_for_me": false},
 		"opencode": {"auto": false, "standalone": false},
+		"pi":       {"provider": "test-provider", "model": "test-model", "thinking": "low", "extra_args": []any{"--no-session"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +46,14 @@ func TestBuildDriverRegistry(t *testing.T) {
 	agy, _ := registry.Get("agy")
 	if opts := agy.(*AgyRunner).opts; opts.Bin != "/custom/agy" || opts.Mode != "auto" || !slices.Equal(opts.ExtraArgs, []string{"--test"}) {
 		t.Fatalf("unexpected agy options: %+v", opts)
+	}
+	pi, err := registry.Get("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts := pi.(*PiRunner).opts; opts.Bin != "pi" || opts.Provider != "test-provider" ||
+		opts.Model != "test-model" || opts.Thinking != "low" || !slices.Equal(opts.ExtraArgs, []string{"--no-session"}) {
+		t.Fatalf("unexpected pi options: %+v", opts)
 	}
 	codex, _ := registry.Get("codex")
 	opencode, _ := registry.Get("opencode")
@@ -115,12 +124,12 @@ test "$GIT_TERMINAL_PROMPT" = 0
 test "$DEARDEV_TASK_TOKEN" = test-token
 `)
 	registry, err := BuildRegistry(map[string]map[string]any{
-		"agy": {"bin": bin}, "codex": {"bin": bin}, "opencode": {"bin": bin},
+		"agy": {"bin": bin}, "codex": {"bin": bin}, "opencode": {"bin": bin}, "pi": {"bin": bin},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"agy", "codex", "opencode"} {
+	for _, name := range []string{"agy", "codex", "opencode", "pi"} {
 		t.Run(name, func(t *testing.T) {
 			driver, err := registry.Get(name)
 			if err != nil {

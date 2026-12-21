@@ -1,6 +1,6 @@
 # deardev
 
-A single-binary Go CLI and daemon that connects **Forgejo** (via host `fj`), **Google Docs via `rclone`**, isolated **git worktrees**, **`agy` / `codex` / `opencode`** agents, a **Matrix thread bus**, and **activity-aware safe shutdown**.
+A single-binary Go CLI and daemon that connects **Forgejo** (via host `fj`), **Google Docs via `rclone`**, isolated **git worktrees**, **`agy` / `codex` / `opencode` / `pi`** agents, a **Matrix thread bus**, and **activity-aware safe shutdown**.
 
 In **v2**, `deardev` gets out of the agent's way: the daemon stays thin plumbing (session host, Matrix thread bus, pure-CLI IPC gateway, minimal Forgejo event router), while the actual workflow lives in the embedded Agent Skill ([`skills/deardev/SKILL.md`](skills/deardev/SKILL.md)).
 
@@ -23,7 +23,11 @@ deardev daemon
 
 > Defaults follow XDG Base Directory rules (ignoring non-absolute env paths): `$XDG_CONFIG_HOME/deardev/config.toml`, `$XDG_DATA_HOME/deardev` for `data_dir`, and `$XDG_RUNTIME_DIR/deardev.sock` for `socket_path`. `config.toml` is strictly validated and rejects unknown keys.
 
-`deardev skill install` installs the embedded `deardev` skill into `~/.agents/skills/deardev`, `~/.codex/skills/deardev`, `~/.gemini/config/skills/deardev`, and `~/.config/opencode/skills/deardev`.
+`deardev skill install` installs the embedded `deardev` skill into `~/.agents/skills/deardev`, `~/.codex/skills/deardev`, `~/.gemini/config/skills/deardev`, `~/.config/opencode/skills/deardev`, and `~/.pi/agent/skills/deardev`.
+
+### Zero-Boilerplate Repository Resolution
+
+`[[repos]]` is only needed for repos with custom settings or Forgejo trigger-label polling. With `workspace_root` configured, `deardev` lazily discovers local repos on demand by directory name or `origin` remote (`owner/repo`); if a referenced `owner/repo` exists on Forgejo and is not cloned locally yet, `deardev` automatically `git clone`s it into `workspace_root` using `forgejo.clone_protocol` (`"ssh"` by default, or `"https"`).
 
 ## Matrix Commands (Unencrypted Private Room)
 

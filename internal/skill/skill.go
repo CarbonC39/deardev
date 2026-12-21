@@ -16,7 +16,7 @@ const embedRoot = "deardev"
 
 // InstallTarget identifies a standard directory where the deardev skill lives.
 type InstallTarget struct {
-	Name string // e.g. "agents", "codex", "agy", "opencode"
+	Name string // e.g. "agents", "codex", "agy", "opencode", "pi"
 	Dir  string // full path to .../skills/deardev
 }
 
@@ -73,6 +73,7 @@ func DefaultInstallTargets(homeDir string) []InstallTarget {
 		{Name: "codex", Dir: filepath.Join(homeDir, ".codex", "skills", "deardev")},
 		{Name: "agy", Dir: filepath.Join(homeDir, ".gemini", "config", "skills", "deardev")},
 		{Name: "opencode", Dir: filepath.Join(homeDir, ".config", "opencode", "skills", "deardev")},
+		{Name: "pi", Dir: filepath.Join(homeDir, ".pi", "agent", "skills", "deardev")},
 	}
 }
 

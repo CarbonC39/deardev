@@ -530,6 +530,38 @@ func ensureParentDir(path string) error {
 	return nil
 }
 
+const maxArgvPromptBytes = 96 * 1024
+
+func spillPrompt(req RunRequest, prefix string) (promptArg, spill string, err error) {
+	if len(req.Prompt) <= maxArgvPromptBytes {
+		return req.Prompt, "", nil
+	}
+
+	// Avoid Linux MAX_ARG_STRLEN (128 KiB). Use an absolute path because the
+	// runner may start in a different working directory.
+	dir := filepath.Dir(req.LogPath)
+	if req.LogPath == "" {
+		dir = os.TempDir()
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve oversized prompt directory: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create oversized prompt directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, prefix+"-prompt-*.md")
+	if err != nil {
+		return "", "", fmt.Errorf("create oversized prompt file: %w", err)
+	}
+	_, writeErr := f.WriteString(req.Prompt)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
+		return "", "", fmt.Errorf("save oversized prompt file: %w", err)
+	}
+	return fmt.Sprintf("Read and follow the full task instructions in `%s`.", f.Name()), f.Name(), nil
+}
+
 type jsonStreamParser struct {
 	mu           sync.Mutex
 	sessionID    string
@@ -537,6 +569,7 @@ type jsonStreamParser struct {
 	finalText    string
 	deltaBuf     strings.Builder
 	lastWasDelta bool
+	streamError  string
 }
 
 func newJSONStreamParser() *jsonStreamParser {
@@ -563,6 +596,14 @@ func (p *jsonStreamParser) parseLine(line string) {
 			p.sessionID = sid
 			notifySID = sid
 			notifyFn = p.onSessionID
+		}
+	}
+
+	if stringField(obj, "type") == "message_end" {
+		msg, _ := obj["message"].(map[string]any)
+		reason := stringField(msg, "stopReason")
+		if stringField(msg, "role") == "assistant" && (reason == "error" || reason == "aborted") {
+			p.streamError = firstNonEmpty(strings.TrimSpace(stringField(msg, "errorMessage")), reason)
 		}
 	}
 
@@ -615,6 +656,11 @@ var nestedSessionContainers = []string{
 }
 
 func extractSessionID(obj map[string]any) string {
+	if stringField(obj, "type") == "session" {
+		if id := strings.TrimSpace(stringField(obj, "id")); id != "" {
+			return id
+		}
+	}
 	for _, key := range sessionIDKeys {
 		if s, ok := obj[key].(string); ok && strings.TrimSpace(s) != "" {
 			return strings.TrimSpace(s)
@@ -640,6 +686,18 @@ func extractAssistantText(obj map[string]any) (isDelta bool, text string) {
 		return false, ""
 	}
 	switch typeStr {
+	case "message_update":
+		event, _ := obj["assistantMessageEvent"].(map[string]any)
+		if stringField(event, "type") == "text_delta" {
+			return true, stringField(event, "delta")
+		}
+		return false, ""
+	case "message_end":
+		msg, _ := obj["message"].(map[string]any)
+		if stringField(msg, "role") == "assistant" {
+			return false, extractTextValue(msg["content"])
+		}
+		return false, ""
 	case "user", "user_message", "error", "system", "tool", "tool_use", "tool_result",
 		"reasoning", "thinking", "command_execution", "mcp_tool_call", "file_change",
 		"turn.failed", "turn.started", "turn.completed", "thread.started", "step_start", "step_finish":

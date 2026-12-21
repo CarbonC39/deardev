@@ -44,6 +44,7 @@ type Orchestrator struct {
 	taskMu     sync.Mutex // Serializes full task writes with PR discovery.
 	shutdownMu sync.Mutex // Serializes shutdown intent creation with cancellation.
 	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
+	cloneMu    sync.Mutex // Serializes publishing workspace clones.
 	pollMu     sync.Mutex
 	wg         sync.WaitGroup
 }

@@ -4,11 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 )
-
-const maxArgvPromptBytes = 96 * 1024
 
 // AgyOptions configures the agy CLI adapter.
 type AgyOptions struct {
@@ -100,32 +97,9 @@ func (r *AgyRunner) buildArgs(sessionID string, req RunRequest) ([]string, strin
 		args = append(args, "-r", sessionID)
 	}
 
-	promptArg := req.Prompt
-	var spill string
-	if len(promptArg) > maxArgvPromptBytes {
-		// Avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG by spilling oversized prompts to disk.
-		spillDir := filepath.Dir(req.LogPath)
-		if spillDir == "." || spillDir == "" {
-			spillDir = os.TempDir()
-		}
-		if err := os.MkdirAll(spillDir, 0o700); err != nil {
-			return nil, "", fmt.Errorf("create spill dir for oversized prompt: %w", err)
-		}
-		spillFile, err := os.CreateTemp(spillDir, "agy-prompt-*.md")
-		if err != nil {
-			return nil, "", fmt.Errorf("create oversized prompt file: %w", err)
-		}
-		if _, err := spillFile.WriteString(promptArg); err != nil {
-			_ = spillFile.Close()
-			_ = os.Remove(spillFile.Name())
-			return nil, "", fmt.Errorf("write oversized prompt file: %w", err)
-		}
-		spill = spillFile.Name()
-		if err := spillFile.Close(); err != nil {
-			_ = os.Remove(spill)
-			return nil, "", fmt.Errorf("close oversized prompt file: %w", err)
-		}
-		promptArg = fmt.Sprintf("Read and follow the full task instructions in `%s`.", spillFile.Name())
+	promptArg, spill, err := spillPrompt(req, "agy")
+	if err != nil {
+		return nil, "", err
 	}
 
 	// -p is a string flag in agy (-p=<prompt>); attaching with '=' avoids

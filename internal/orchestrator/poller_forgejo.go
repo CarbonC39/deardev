@@ -43,7 +43,7 @@ func (o *Orchestrator) runForgejoLoop(ctx context.Context) {
 	}
 }
 
-// PollForgejoOnce routes label, review, and merge events for each configured repository.
+// PollForgejoOnce routes configured label events and review and merge events for all tasks.
 func (o *Orchestrator) PollForgejoOnce(ctx context.Context) {
 	if o.forgejo == nil {
 		return
@@ -63,18 +63,22 @@ func (o *Orchestrator) PollForgejoOnce(ctx context.Context) {
 				o.logger.Printf("poll %s label %q: %v", repoCfg.Name, label, err)
 			}
 		}
-		tasks, err := o.store.ListPollableTasksByRepo(ctx, repoCfg.Name)
-		if err != nil {
-			o.logger.Printf("list pollable tasks in %s: %v", repoCfg.Name, err)
+	}
+	tasks, err := o.store.ListAllPollableTasks(ctx)
+	if err != nil {
+		o.logger.Printf("list pollable tasks: %v", err)
+		return
+	}
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		owner, repo, ok := splitOwnerRepo(t.Repo)
+		if !ok {
 			continue
 		}
-		for _, t := range tasks {
-			if ctx.Err() != nil {
-				return
-			}
-			if err := o.pollTaskPR(ctx, repoCfg, owner, repo, t); err != nil {
-				o.logger.Printf("poll PR for %s: %v", t.ID, err)
-			}
+		if err := o.pollTaskPR(ctx, owner, repo, t); err != nil {
+			o.logger.Printf("poll PR for %s: %v", t.ID, err)
 		}
 	}
 }
@@ -201,7 +205,7 @@ func (o *Orchestrator) discoverTaskPR(ctx context.Context, t *store.Task) bool {
 	return true
 }
 
-func (o *Orchestrator) pollTaskPR(ctx context.Context, repoCfg config.RepoConfig, owner, repo string, t *store.Task) error {
+func (o *Orchestrator) pollTaskPR(ctx context.Context, owner, repo string, t *store.Task) error {
 	if !o.discoverTaskPR(ctx, t) {
 		return nil
 	}
@@ -234,12 +238,17 @@ func (o *Orchestrator) pollTaskPR(ctx context.Context, repoCfg config.RepoConfig
 			return err
 		}
 		if config.BoolVal(o.cfg.Forgejo.AutoSyncMerged, true) {
+			repoCfg, err := o.resolveRepo(ctx, t.Repo, false)
+			if err != nil {
+				o.logger.Printf("resolve repository to sync merged base for %s: %v", t.ID, err)
+				return o.maybeCleanupMerged(ctx, t)
+			}
 			base := pr.Base.Ref
 			if base == "" {
 				base = t.BaseBranch
 			}
 			if base == "" {
-				base = repoBaseBranch(&repoCfg)
+				base = repoBaseBranch(repoCfg)
 			}
 			if _, err := o.worktree.SyncMergedBase(ctx, repoCfg.LocalPath, base); err != nil {
 				o.logger.Printf("sync merged base for %s: %v", t.ID, err)
@@ -326,9 +335,9 @@ func (o *Orchestrator) maybeCleanupMerged(ctx context.Context, t *store.Task) er
 		if dirty, err := o.worktreeDirty(ctx, current.WorktreePath, true); err != nil || dirty {
 			return err
 		}
-		repo, ok := o.cfg.ResolveRepo(current.Repo)
-		if !ok {
-			return fmt.Errorf("repository %q is not configured", current.Repo)
+		repo, err := o.resolveRepo(ctx, current.Repo, false)
+		if err != nil {
+			return err
 		}
 		if err := o.worktree.RemoveWorktree(ctx, repo.LocalPath, current.WorktreePath); err != nil {
 			return err

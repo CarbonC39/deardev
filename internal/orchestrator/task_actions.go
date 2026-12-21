@@ -107,10 +107,10 @@ func (o *Orchestrator) TaskLogs(ctx context.Context, taskID string, lines int) (
 	}, nil
 }
 
-func (o *Orchestrator) repoAgent(repo, agent string) (*config.RepoConfig, string, error) {
-	repoCfg, ok := o.cfg.ResolveRepo(repo)
-	if !ok {
-		return nil, "", fmt.Errorf("%w: unknown or ambiguous repository %q", ipc.ErrBadRequest, repo)
+func (o *Orchestrator) repoAgent(ctx context.Context, repo, agent string, allowClone bool) (*config.RepoConfig, string, error) {
+	repoCfg, err := o.resolveRepo(ctx, repo, allowClone)
+	if err != nil {
+		return nil, "", err
 	}
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
@@ -126,12 +126,15 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 	if o.forgejo == nil {
 		return nil, errors.New("Forgejo client is not configured")
 	}
-	repoCfg, agent, err := o.repoAgent(req.Repo, req.Agent)
+	if req.IssueNumber <= 0 {
+		return nil, fmt.Errorf("%w: a repository and positive issue number are required", ipc.ErrBadRequest)
+	}
+	repoCfg, agent, err := o.repoAgent(ctx, req.Repo, req.Agent, true)
 	if err != nil {
 		return nil, err
 	}
 	owner, repo, ok := splitOwnerRepo(repoCfg.Name)
-	if !ok || req.IssueNumber <= 0 {
+	if !ok {
 		return nil, fmt.Errorf("%w: a repository and positive issue number are required", ipc.ErrBadRequest)
 	}
 	existing, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, req.IssueNumber)
@@ -191,7 +194,7 @@ func (o *Orchestrator) NewTask(ctx context.Context, req ipc.NewTaskRequest) (*ip
 	if strings.TrimSpace(req.Goal) == "" {
 		return nil, fmt.Errorf("%w: a goal is required", ipc.ErrBadRequest)
 	}
-	repoCfg, agent, err := o.repoAgent(req.Repo, req.Agent)
+	repoCfg, agent, err := o.repoAgent(ctx, req.Repo, req.Agent, true)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +298,7 @@ func (o *Orchestrator) FreshTask(ctx context.Context, taskID string, req ipc.Fre
 	if strings.TrimSpace(agent) == "" {
 		agent = t.Agent
 	}
-	repo, agent, err := o.repoAgent(t.Repo, agent)
+	repo, agent, err := o.repoAgent(ctx, t.Repo, agent, false)
 	if err != nil {
 		return nil, err
 	}
@@ -376,8 +379,9 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if t.Status == store.StatusCleaned {
 		return nil, fmt.Errorf("%w: task %s has been cleaned", ipc.ErrBadRequest, id)
 	}
-	if _, ok := o.cfg.ResolveRepo(t.Repo); !ok {
-		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	repoCfg, err := o.resolveRepo(ctx, t.Repo, false)
+	if err != nil {
+		return nil, err
 	}
 	supID, err := o.store.EnqueueSupplement(ctx, id, kind, content)
 	if err != nil {
@@ -417,10 +421,6 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	t, err = o.store.GetTask(ctx, id)
 	if err != nil {
 		return nil, err
-	}
-	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
-	if !ok {
-		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
 	}
 	t.AutoShutdown = repoCfg.AutoShutdown
 	resp, err := o.queueTask(ctx, repoCfg, t, kind, "", t.SessionID != "")
@@ -494,9 +494,9 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	if t.Status == store.StatusWaiting {
 		return nil, fmt.Errorf("%w: cannot cleanup waiting task; stop it first", ipc.ErrBadRequest)
 	}
-	repoCfg, ok := o.cfg.ResolveRepo(t.Repo)
-	if !ok {
-		return nil, fmt.Errorf("repo %q not found in config", t.Repo)
+	repoCfg, err := o.resolveRepo(ctx, t.Repo, false)
+	if err != nil {
+		return nil, err
 	}
 	if t.WorktreePath != "" {
 		dirty, err := o.worktreeDirty(ctx, t.WorktreePath, false)
@@ -641,12 +641,18 @@ func (o *Orchestrator) resolveTask(ctx context.Context, query string) (*store.Ta
 		return nil, err
 	}
 	if parsed, err := forgejo.ParseIssueTarget(q); err == nil {
-		if repoCfg, ok := o.cfg.ResolveRepo(parsed.Repo); ok {
-			if t, err := o.store.GetTaskByRepoIssue(ctx, repoCfg.Name, parsed.IssueNumber); err == nil {
-				return t, nil
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
+		name := parsed.Repo
+		repo, err := o.resolveRepo(ctx, name, false)
+		switch {
+		case err == nil:
+			name = repo.Name
+		case !errors.Is(err, errRepoNotFound):
+			return nil, err
+		}
+		if t, err := o.store.GetTaskByRepoIssue(ctx, name, parsed.IssueNumber); err == nil {
+			return t, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
 		}
 	}
 	tasks, err := o.store.ListTasks(ctx, 0)

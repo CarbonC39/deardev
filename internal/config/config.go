@@ -67,6 +67,7 @@ type Config struct {
 
 // ForgejoConfig configures Forgejo polling and issue/PR interactions.
 type ForgejoConfig struct {
+	CloneProtocol     string   `toml:"clone_protocol"`
 	FJBin             string   `toml:"fj_bin"`
 	FJDataDir         string   `toml:"fj_data_dir"`
 	AllowAgentMerge   bool     `toml:"allow_agent_merge"`
@@ -205,6 +206,9 @@ func (c *Config) applyDefaults(md toml.MetaData) {
 	}
 	if strings.TrimSpace(c.Forgejo.FJBin) == "" {
 		c.Forgejo.FJBin = "fj"
+	}
+	if !md.IsDefined("forgejo", "clone_protocol") {
+		c.Forgejo.CloneProtocol = "ssh"
 	}
 	if c.Forgejo.HostAliases == nil {
 		c.Forgejo.HostAliases = []string{}
@@ -367,6 +371,11 @@ func (c *Config) validate() error {
 	}
 	if c.Forgejo.PollInterval < 0 {
 		return fmt.Errorf("forgejo.poll_interval must be >= 0, got %s", c.Forgejo.PollInterval)
+	}
+	switch c.Forgejo.CloneProtocol {
+	case "", "ssh", "https":
+	default:
+		return fmt.Errorf("forgejo.clone_protocol must be ssh or https, got %q", c.Forgejo.CloneProtocol)
 	}
 	if c.Forgejo.URL != "" {
 		if err := validateHTTPURL(c.Forgejo.URL); err != nil {

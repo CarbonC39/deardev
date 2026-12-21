@@ -678,3 +678,28 @@ func TestListOpenAndPollableTasks(t *testing.T) {
 	pollable, err := st.ListPollableTasksByRepo(ctx, "OWNER/Repo")
 	check(pollable, err, wantPoll)
 }
+
+func TestListAllPollableTasks(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UTC()
+	for _, task := range []*Task{
+		{ID: "pr", Repo: "owner/first", PRNumber: 1, Status: StatusIdle, UpdatedAt: now.Add(-time.Hour)},
+		{ID: "branch", Repo: "other/second", Branch: "dev/task", Status: StatusRunning, UpdatedAt: now},
+		{ID: "cleaned", Repo: "owner/first", Branch: "dev/old", PRNumber: 2, Status: StatusCleaned, UpdatedAt: now},
+		{ID: "empty", Repo: "other/second", Status: StatusIdle, UpdatedAt: now},
+	} {
+		updatedAt := task.UpdatedAt
+		if err := st.UpsertTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		// Set timestamps explicitly so ordering is independent of clock precision.
+		if _, err := st.db.ExecContext(ctx, "UPDATE tasks SET updated_at = ? WHERE id = ?", formatTime(updatedAt), task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks, err := st.ListAllPollableTasks(ctx)
+	if err != nil || len(tasks) != 2 || tasks[0].ID != "branch" || tasks[1].ID != "pr" {
+		t.Fatalf("pollable tasks = %+v, %v", tasks, err)
+	}
+}
