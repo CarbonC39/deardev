@@ -169,7 +169,7 @@ allowed_users = ["@me:example.com"]
 access_token_env = "MATRIX_ACCESS_TOKEN"
 ```
 
-用户可以在连接对应的 Matrix 线程内随时补充要求。要回答 `ask`，请在问题消息上选「回复」。以 `!` 开头的指令不会作为答复或补充投递。关闭连接会清空未读消息，请先检查收件箱。
+用户可以在连接对应的 Matrix 线程内随时补充要求。要回答 `ask`，请在问题消息上选「回复」。以 `!` 开头的指令不会作为答复或补充投递。关闭连接会清空未读消息，请先检查收件箱。Daemon 需要保持在线。断线重连时，现有同步机制会跳过超过两分钟的旧消息。若没有收到入箱或排队回执，请检查连接。
 
 - **托管 vs 独立**：只要 `DEARDEV_TASK_ID` 或 `DEARDEV_TASK_TOKEN` 任意一个存在，`send` / `ask` / `done` 都会锁定在托管任务模式，**绝不会降级**为独立模式。
 - **跨 shell 传递连接 ID（有效期 24h）**：`deardev mx connect` 会在 stdout 输出可直接复制的连接 ID（stderr 提示模式与有效期）。由于每次 shell 调用可能是全新进程，后续命令请显式传 `--connection <id>` 或先 `export DEARDEV_CONNECTION=<id>`。

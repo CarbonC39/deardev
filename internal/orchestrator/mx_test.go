@@ -43,7 +43,7 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	cmd.EventID, cmd.Body, cmd.IsCommand = "$command", "!status", true
 	o.HandleMatrixMessage(ctx, cmd)
 	events := rec.snapshot()
-	if len(events) != 2 || events[1].Body != "Saved to the inbox." || events[1].Rel.Event != binding.ThreadID {
+	if len(events) != 2 || !strings.Contains(events[0].Body, "Inbox connected") || events[1].Body != "Saved to the inbox." || events[1].Rel.Event != binding.ThreadID {
 		t.Fatalf("Matrix events = %+v", events)
 	}
 
@@ -225,5 +225,11 @@ func TestMXExpiredConnection(t *testing.T) {
 		ThreadRootID: c.ThreadID, Body: "!status", IsCommand: true})
 	if len(rec.snapshot()) != 0 {
 		t.Fatal("expired thread leaked into task command handling")
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$late",
+		ThreadRootID: c.ThreadID, Body: "More information"})
+	events := rec.snapshot()
+	if len(events) != 1 || events[0].Rel.Event != c.ThreadID || !strings.Contains(events[0].Body, "not delivered") {
+		t.Fatalf("missing expiry notice: %+v", events)
 	}
 }

@@ -190,7 +190,10 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 		return nil, err
 	}
 	c.ID = hex.EncodeToString(token[:])
-	plain := "Independent Matrix connection"
+	plain := "Inbox connected for 24 hours. Reply in this thread. The agent must check its inbox to read your messages."
+	if c.Mode == "codex" {
+		plain = "Codex connected for 24 hours. Reply in this thread to queue a message. If queueing fails, the message goes to the inbox."
+	}
 	if req.Message != "" {
 		plain += "\n\n" + req.Message
 	}
@@ -282,7 +285,10 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if ref.Target != "" {
 		c, err = o.store.GetMXConnection(ctx, roomID, ref.Target)
 		if errors.Is(err, sql.ErrNoRows) {
-			return true, "", "", nil
+			if msg.ThreadRootID != "" && msg.ThreadRootID != root {
+				return true, "", "", nil
+			}
+			return true, root, "Message not delivered. This connection has closed or expired.", nil
 		}
 		if err != nil {
 			return true, "", "", err
