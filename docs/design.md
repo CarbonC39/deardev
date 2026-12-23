@@ -46,6 +46,14 @@ Agent 运行在隔离的 Git Worktree 中，Daemon 通过环境变量注入三�
 | `deardev doc pull <url\|gdrive:path> [-o out]` | `POST /tool/doc/pull` | 保留 `internal/docs`（`rclone`）按需拉取 Google Docs / Drive 文档到 worktree；有 `DEARDEV_TASK_TOKEN` 时走 IPC，本地手动运行时直连 `rclone` |
 | `deardev shutdown [--from-task <id>]` | Power Guard | 保留安全关机能力（受 `power.allow_agent_shutdown` 控制），自动读取当前任务 ID/Token 排除自身活跃检测，进入可取消的宽限期倒计时 |
 
+### 独立模式 `deardev mx`
+
+除托管任务外，`deardev mx` 也支持独立用户 / Agent 通过已配置 Matrix 的 Daemon 通信，**不要求任务、仓库或 git 操作**，绑定有效期 24h：
+
+- **严格防降级**：只要 `DEARDEV_TASK_ID` 或 `DEARDEV_TASK_TOKEN` 任一存在，`send` / `ask` / `done` 固定走托管任务端点（`/tool/mx/*`），绝不降级到独立模式。
+- **连接与消费**：`connect` 返回可复制的连接 ID，默认 `inbox` 模式（**不会自动唤醒** Agent，需主动调 `inbox` 消费未读）；显式 `--codex` 才携带 `Agent=codex`、`SessionID=CODEX_THREAD_ID` 与 `Directory=cwd` 尝试原生 queue 投递（无 resume，失败回落 `inbox`）。跨 shell 调用通过 `--connection <id>` 或 `DEARDEV_CONNECTION=<id>` 传递。
+- **单次发送与生命周期**：`send` / `ask` / `done` 允许无连接单次调用；`ask --timeout` 默认 `30m` 阻塞等待且 stdout 仅输出答复；`done` 通知并关闭绑定；`disconnect` 主动关闭绑定；全部支持 `--json`。
+
 ---
 
 ## 4. 绝不静默结束：明显的提醒与兜底机制

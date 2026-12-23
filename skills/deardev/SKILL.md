@@ -2,12 +2,35 @@
 name: deardev
 description: >-
   Use this skill whenever running inside a deardev-managed git worktree or
-  session (when DEARDEV_TASK_ID, DEARDEV_SOCKET, or DEARDEV_TASK_TOKEN is set),
-  or when asked to interact with Forgejo issues/PRs, Matrix task threads,
+  session (when DEARDEV_TASK_ID or DEARDEV_TASK_TOKEN is set),
+  or when asked to interact with Forgejo issues/PRs, Matrix task threads or
+  standalone Matrix connections (deardev mx connect/inbox/send/ask/done/disconnect),
   Google Docs/Drive references, or host shutdown through the deardev CLI.
 ---
 
 # deardev Agent Workflow
+
+Check `DEARDEV_TASK_ID` and `DEARDEV_TASK_TOKEN` first. If either is nonempty,
+use the managed workflow below. Never retry failed task credentials in standalone mode.
+`DEARDEV_SOCKET` alone only selects a daemon.
+
+## Standalone Matrix messaging
+
+When both task variables are empty, follow only this section for Matrix requests.
+Use a running Matrix-enabled daemon. No repository or Git operations are required.
+For a one-off notification or question, use `deardev mx send "<text>"` or
+`deardev mx ask "<question>"` directly.
+
+1. Create a 24h binding with `deardev mx connect` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` explicitly to attempt Codex native queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
+2. Because each shell invocation may be isolated, carry the ID across calls with `--connection <id>` or `export DEARDEV_CONNECTION=<id>`.
+3. **`inbox` does not auto-wake you.** Call `deardev mx inbox --connection <id>` to consume unread replies, or use blocking `deardev mx ask --timeout 30m "<question>"` (stdout outputs only the answer).
+4. `send`, `ask`, and `done` can also be called one-off without a connection ID. `done` notifies and closes the binding; `disconnect` closes it without a summary. Add `--json` on any `mx` subcommand for structured output.
+
+Check the inbox between milestones and before closing. For a blocking question,
+pass the connection ID to keep it in the thread and wait for a direct reply.
+Continue with the answer in this same turn. A timeout grants no approval.
+
+## Managed tasks
 
 Inside a `deardev` session, you work in an isolated git worktree while the host
 daemon brokers external access over a Unix socket via CLI commands (no MCP

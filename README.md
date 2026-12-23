@@ -9,6 +9,8 @@ In **v2**, `deardev` gets out of the agent's way: the daemon stays thin plumbing
 - **Configuration Example**: [docs/config.example.toml](docs/config.example.toml)
 - **NixOS (`systemd` + `polkit`) Setup**: [docs/nixos-setup.md](docs/nixos-setup.md)
 
+For notifications and questions from an existing agent, see [standalone messaging](#standalone-matrix-messaging-deardev-mx).
+
 ## Quick Start
 
 ```bash
@@ -54,7 +56,7 @@ Agents call `deardev mx ask` / `deardev mx done` for prominent `@mention` alerts
 
 Inside a `deardev`-managed worktree, agents automatically receive `DEARDEV_SOCKET`, `DEARDEV_TASK_ID`, and `DEARDEV_TASK_TOKEN` and interact with host capabilities over Unix-socket IPC (no MCP, no credentials inside the worktree):
 
-- `deardev mx send|ask|done <text | ->` — Thread progress updates, human-input prompts (`waiting` → auto-resume on reply), and completion cards.
+- `deardev mx send|ask|done <text | ->` — Thread progress updates, human-input prompts (`waiting` → auto-resume on reply), and completion cards. (Outside a managed task, `deardev mx` switches to standalone mode; see below.)
 - `deardev fj [--] <args...>` — Non-interactive proxy to host `fj` (`EDITOR=false`, `VISUAL=false`, `GIT_TERMINAL_PROMPT=0`; blocks `auth`, `repo delete`, and `pr merge` unless `forgejo.allow_agent_merge = true`).
 - `deardev fj-api <METHOD> <PATH> [--body <json> | --body-file <file|->]` — Authenticated Forgejo REST API escape hatch.
 - `deardev fj-download <URL> [-o path]` — Download private Forgejo attachments into the worktree.
@@ -62,6 +64,24 @@ Inside a `deardev`-managed worktree, agents automatically receive `DEARDEV_SOCKE
 - `deardev shutdown [--from-task <id>]` — Guarded host shutdown (requires `power.allow_agent_shutdown = true`; still enforces all idle checks and grace period).
 
 See [skills/deardev/references/cli-reference.md](skills/deardev/references/cli-reference.md) for full agent CLI examples.
+
+## Standalone Matrix Messaging (`deardev mx`)
+
+Outside a `deardev`-managed task (when **neither** `DEARDEV_TASK_ID` nor `DEARDEV_TASK_TOKEN` is set), users and independent agents can talk to Matrix through a running daemon with Matrix configured — **no task, managed repo, or git operations required**:
+
+- **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode.
+- **24h binding & passing the ID across shells**: `deardev mx connect` prints a copyable connection ID on stdout (default `inbox` mode). Pass it on later shell calls with `--connection <id>` or `export DEARDEV_CONNECTION=<id>`.
+- **No auto-wake in `inbox` mode**: `inbox` is pull-only — it consumes unread replies without waking an agent. Pass `--codex` to `connect` to request native Codex queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
+- **One-off & blocking calls**: `send`, `ask`, and `done` work with or without a connection ID. `ask --timeout <dur>` (default `30m`) waits for a direct Matrix reply to the question and prints only the answer to stdout. `done` notifies and closes the binding; `disconnect` closes it directly. All `mx` subcommands support `--json`.
+
+```bash
+CONN=$(deardev mx connect) || exit 1              # or use connect --codex inside Codex
+deardev mx send --connection "$CONN" "Started"
+deardev mx inbox --connection "$CONN"              # consumes unread replies (does not auto-wake)
+ANSWER=$(deardev mx ask --connection "$CONN" --timeout 30m "Proceed?")
+deardev mx done --connection "$CONN" "Finished"    # notifies and closes binding
+# deardev mx disconnect --connection "$CONN"         # alternative to done
+```
 
 ## Host CLI Overview
 
@@ -81,5 +101,6 @@ deardev stop <id>                                 # Stop a task
 deardev clean <id>                                # Clean up worktree and task artifacts (alias: cleanup)
 deardev gc [--dry-run]                            # Collect expired task artifacts
 deardev doc pull <url|gdrive:path> [-o out]       # Pull Google Docs / Drive files
+deardev mx connect|inbox|send|ask|done|disconnect # Standalone Matrix messaging (no task/git required)
 deardev shutdown [--from-task <id>]               # Request activity-checked shutdown
 ```

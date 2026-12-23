@@ -154,6 +154,37 @@ deardev daemon
 
 完整参数与 Forgejo REST API 示例见 [skills/deardev/references/cli-reference.md](../skills/deardev/references/cli-reference.md)。
 
+### 3.1 独立模式：`deardev mx`（无需托管任务与 git）
+
+在**未设置** `DEARDEV_TASK_ID` 和 `DEARDEV_TASK_TOKEN` 时，独立用户或外部 Agent 也可以通过已配置 Matrix 的常驻 Daemon 使用 `deardev mx` 通信——**不需要任务、托管仓库或任何 git 操作**。
+
+只用通信功能时，`config.toml` 可以只保留以下配置。设置 `MATRIX_ACCESS_TOKEN` 后运行 `deardev daemon`。请使用专用的未加密私密房间，只允许可信用户发消息。
+
+```toml
+[matrix]
+enabled = true
+homeserver_url = "https://matrix.example.com"
+room_id = "!room:example.com"
+allowed_users = ["@me:example.com"]
+access_token_env = "MATRIX_ACCESS_TOKEN"
+```
+
+用户可以在连接对应的 Matrix 线程内随时补充要求。要回答 `ask`，请在问题消息上选「回复」。以 `!` 开头的指令不会作为答复或补充投递。关闭连接会清空未读消息，请先检查收件箱。
+
+- **托管 vs 独立**：只要 `DEARDEV_TASK_ID` 或 `DEARDEV_TASK_TOKEN` 任意一个存在，`send` / `ask` / `done` 都会锁定在托管任务模式，**绝不会降级**为独立模式。
+- **跨 shell 传递连接 ID（有效期 24h）**：`deardev mx connect` 会在 stdout 输出可直接复制的连接 ID（stderr 提示模式与有效期）。由于每次 shell 调用可能是全新进程，后续命令请显式传 `--connection <id>` 或先 `export DEARDEV_CONNECTION=<id>`。
+- **收件箱不会自动唤醒**：默认 `inbox` 模式是拉取式的，收到回复**不会自动唤醒** Agent，需要主动运行 `deardev mx inbox` 消费未读消息。显式传 `--codex` 时会携带 `CODEX_THREAD_ID` 与当前目录尝试原生 Codex queue 投递（无 resume），失败自动回落到 `inbox`。
+- **单次发送、阻塞提问与关闭**：`send` / `ask` / `done` 允许不带连接 ID 单次发送。`ask --timeout <dur>`（默认 `30m`）会阻塞等待用户在 Matrix 中直接回复该问题。非 `--json` 模式下 stdout 只输出答复本身。`done` 发送完成通知并关闭绑定；`disconnect` 直接关闭绑定。所有子命令均支持 `--json`。
+
+```bash
+CONN=$(deardev mx connect) || exit 1                            # 默认 inbox；加 --codex 尝试原生 queue（失败回落 inbox）
+deardev mx send --connection "$CONN" "开始检查日志"
+deardev mx inbox --connection "$CONN"                 # 消费未读回复（不会自动唤醒 Agent）
+ANSWER=$(deardev mx ask --timeout 30m "是否继续？")    # 可无连接单次阻塞提问，stdout 仅输出答复
+deardev mx done --connection "$CONN" "处理完成"        # 通知并关闭绑定
+# deardev mx disconnect --connection "$CONN"            # 可代替 done，仅关闭绑定
+```
+
 ---
 
 ## 4. Forgejo 标签触发与 PR 合并收尾
@@ -183,6 +214,7 @@ deardev stop <id>                                 # 停止任务（保留 worktr
 deardev clean <id>                                # 清理本地 worktree 与任务产物（别名 cleanup）
 deardev gc [--dry-run]                            # 清理过期任务产物
 deardev doc pull <url|gdrive:path> [-o out]       # 本地或任务内拉取 Google Docs / Drive 文件
+deardev mx connect|inbox|send|ask|done|disconnect # 独立 Matrix 通信（无需任务或 git）
 deardev skill install | show | check              # 安装 / 查看 / 检查内置 Agent Skill
 deardev shutdown [--from-task <id>]               # 安全关机检查与触发
 ```

@@ -4,12 +4,22 @@ All commands below automatically read `DEARDEV_SOCKET`, `DEARDEV_TASK_ID`, and
 `DEARDEV_TASK_TOKEN` when executed inside a `deardev`-managed session and route
 requests through the daemon IPC gateway.
 
-## Matrix Thread Messaging (`deardev mx`)
+## Matrix Messaging (`deardev mx`)
 
-All `mx` commands accept `-` as the message argument to read multi-line
-Markdown from stdin.
+All `mx` commands support `--json`, and `send`/`ask`/`done` accept `-` as the
+message argument to read multi-line Markdown from stdin.
 
-### `deardev mx send <message | ->`
+Mode selection:
+- **Managed task mode**: active whenever **either** `DEARDEV_TASK_ID` or
+  `DEARDEV_TASK_TOKEN` is set. `send`/`ask`/`done` route to `/tool/mx/*` for the
+  current task thread and **never** downgrade to standalone mode.
+- **Standalone mode**: active when neither env var is set. Talks to a running
+  daemon with Matrix configured — **no task, repo, or git operations required**.
+  Bindings last 24h.
+
+### Managed Task Commands
+
+#### `deardev mx send <message | ->`
 Posts a quiet progress update (Markdown rendered to HTML) to the task's Matrix
 thread without an `@mention` alert.
 
@@ -17,7 +27,7 @@ thread without an `@mention` alert.
 deardev mx send "Tests pass; pushing branch and opening PR."
 ```
 
-### `deardev mx ask <question | ->`
+#### `deardev mx ask <question | ->`
 Posts a prominent question card with `@mention` to the task's Matrix thread and
 marks the current execution as waiting for human input. Finish your turn cleanly
 after calling this; the user's reply in the Matrix thread resumes your session.
@@ -37,13 +47,52 @@ How would you like to proceed?
 EOF
 ```
 
-### `deardev mx done <summary | ->`
+#### `deardev mx done <summary | ->`
 Posts a prominent completion card with `@mention` to the task's Matrix thread
 and marks this turn as having reported completion (preventing a duplicate
 daemon fallback alert).
 
 ```bash
 deardev mx done "Implemented retry backoff and added unit tests (`go test ./...` green). PR: https://forgejo.example.com/org/repo/pulls/42"
+```
+
+### Standalone Commands
+
+Pass the connection ID across shell invocations with `--connection <id>` or
+`export DEARDEV_CONNECTION=<id>`.
+
+- **`deardev mx connect [--codex] [--json]`** — Creates a 24h binding and prints
+  only the copyable connection ID to stdout (mode hint goes to stderr). Defaults
+  to `inbox` mode. With `--codex`, sends `agent=codex`, `session_id=$CODEX_THREAD_ID`,
+  and `directory=$PWD` to request native Codex queue delivery (no resume; falls
+  back to `inbox` on failure).
+- **`deardev mx inbox [--connection <id>] [--json]`** — Consumes and prints
+  unread replies (one per line in plain mode, empty stdout if none). **`inbox`
+  does not auto-wake an agent**; poll explicitly when checking for replies.
+- **`deardev mx send <message | -> [--connection <id>] [--json]`** — Sends an
+  update; works one-off without a connection ID.
+- **`deardev mx ask <question | -> [--connection <id>] [--timeout 30m] [--json]`** —
+  Works one-off without a connection ID. Waits for a direct reply to the question for up to `--timeout` (default `30m`);
+  in plain mode, stdout contains **only** the answer.
+- **`deardev mx done <summary | -> [--connection <id>] [--json]`** — Works
+  one-off without a connection ID. Sends the completion notification and closes
+  the binding when one is provided.
+- **`deardev mx disconnect [--connection <id>] [--json]`** — Closes the binding
+  without sending a completion message.
+
+```bash
+# Save the connection ID and pass it across separate shell calls
+CONN=$(deardev mx connect)
+deardev mx send --connection "$CONN" "Starting investigation"
+deardev mx inbox --connection "$CONN"                  # pulls & consumes unread (no auto-wake)
+ANSWER=$(deardev mx ask --connection "$CONN" --timeout 15m "Deploy now?")
+deardev mx done --connection "$CONN" "Done: $ANSWER"   # notifies and closes binding
+
+# One-off ask with no binding required
+deardev mx ask "Approve rotating the staging key?"
+
+# Alternative to done when no summary is needed
+# deardev mx disconnect --connection "$CONN"
 ```
 
 ## Forgejo CLI Proxy (`deardev fj`)
