@@ -883,7 +883,8 @@ func TestPiStoppedTurnIgnoresStreamAbort(t *testing.T) {
 	bin := writeFakeScript(t, t.TempDir(), "pi", `
 trap 'printf "%s\n" "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"aborted\"}}"; exit 0' INT
 printf '%s\n' '{"type":"session","id":"running"}'
-while true; do sleep 1; done
+# Keep the shell's wait for its child well below the one-second SIGINT grace period.
+while true; do sleep 0.05; done
 `)
 	proc, err := NewPiRunner(PiOptions{Bin: bin}).Start(context.Background(), RunRequest{Prompt: "test"})
 	if err != nil {
