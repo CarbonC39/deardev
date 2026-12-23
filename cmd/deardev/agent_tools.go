@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -40,35 +43,235 @@ func agentAuth() ipc.ToolAuth {
 	return ipc.ToolAuth{TaskID: os.Getenv("DEARDEV_TASK_ID"), TaskToken: os.Getenv("DEARDEV_TASK_TOKEN")}
 }
 
+func hasManagedTaskEnv() bool {
+	return os.Getenv("DEARDEV_TASK_ID") != "" || os.Getenv("DEARDEV_TASK_TOKEN") != ""
+}
+
+func mxConnectionID(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("DEARDEV_CONNECTION"))
+}
+
+func readMXMessage(cmd *cobra.Command, args []string) (string, error) {
+	if len(args) == 1 && args[0] == "-" {
+		body, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", err
+		}
+		return string(body), nil
+	}
+	return strings.Join(args, " "), nil
+}
+
+func writeMXJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+var callMX = func(ctx context.Context, client *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+	return client.MX(ctx, req)
+}
+
 func newMXCmd() *cobra.Command {
-	mx := &cobra.Command{Use: "mx", Short: "Send messages to the current task's Matrix thread"}
+	var asJSON bool
+	mx := &cobra.Command{
+		Use:   "mx",
+		Short: "Communicate over Matrix (managed task thread or standalone connection)",
+		Long: "When DEARDEV_TASK_ID or DEARDEV_TASK_TOKEN is set, send/ask/done stay in managed task mode " +
+			"and post to the current task's Matrix thread without falling back to standalone mode.\n" +
+			"Outside a managed task, connect/inbox/send/ask/done/disconnect talk to the daemon for standalone " +
+			"Matrix messaging (24h binding; no task or git repository required). inbox does not auto-wake an agent.",
+	}
+	mx.PersistentFlags().BoolVar(&asJSON, "json", false, "output response as JSON")
+
+	var codex bool
+	connectCmd := &cobra.Command{
+		Use:   "connect",
+		Short: "Create a standalone Matrix connection (valid for 24h)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			req := ipc.MXRequest{Action: "connect"}
+			if codex {
+				cwd, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				req.Agent = "codex"
+				req.SessionID = os.Getenv("CODEX_THREAD_ID")
+				req.Directory = cwd
+			}
+			resp, err := callMX(cmd.Context(), client, req)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), resp)
+			}
+			if resp != nil {
+				fmt.Fprintln(cmd.OutOrStdout(), resp.ConnectionID)
+				if resp.Mode != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "mode: %s (valid for 24h)\n", resp.Mode)
+				}
+			}
+			return nil
+		},
+	}
+	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (no resume; falls back to inbox)")
+	mx.AddCommand(connectCmd)
+
+	var inboxConn string
+	inboxCmd := &cobra.Command{
+		Use:   "inbox",
+		Short: "Read and consume unread replies for a standalone Matrix connection",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			connID := mxConnectionID(inboxConn)
+			if connID == "" {
+				return errors.New("connection ID is required (pass --connection or set DEARDEV_CONNECTION)")
+			}
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			resp, err := callMX(cmd.Context(), client, ipc.MXRequest{
+				Action:       "inbox",
+				ConnectionID: connID,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), resp)
+			}
+			if resp != nil {
+				for _, msg := range resp.Messages {
+					fmt.Fprintln(cmd.OutOrStdout(), msg)
+				}
+			}
+			return nil
+		},
+	}
+	inboxCmd.Flags().StringVar(&inboxConn, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+	mx.AddCommand(inboxCmd)
+
+	var disconnectConn string
+	disconnectCmd := &cobra.Command{
+		Use:   "disconnect",
+		Short: "Close a standalone Matrix connection",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			connID := mxConnectionID(disconnectConn)
+			if connID == "" {
+				return errors.New("connection ID is required (pass --connection or set DEARDEV_CONNECTION)")
+			}
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			resp, err := callMX(cmd.Context(), client, ipc.MXRequest{
+				Action:       "disconnect",
+				ConnectionID: connID,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), resp)
+			}
+			return nil
+		},
+	}
+	disconnectCmd.Flags().StringVar(&disconnectConn, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+	mx.AddCommand(disconnectCmd)
+
 	for _, tool := range []struct {
 		name, short string
 		send        func(*ipc.Client, context.Context, ipc.ToolAuth, ipc.ToolMXMessageRequest) (*ipc.ActionResponse, error)
 	}{
-		{"send", "Post a progress update", (*ipc.Client).ToolMXSend},
-		{"ask", "Ask the user a question and wait for a reply", (*ipc.Client).ToolMXAsk},
-		{"done", "Notify the user that the task is complete", (*ipc.Client).ToolMXDone},
+		{"send", "Post a progress update to Matrix", (*ipc.Client).ToolMXSend},
+		{"ask", "Ask the user a question on Matrix and wait for a reply", (*ipc.Client).ToolMXAsk},
+		{"done", "Notify the user of completion (and close standalone binding if any)", (*ipc.Client).ToolMXDone},
 	} {
-		mx.AddCommand(&cobra.Command{
-			Use: tool.name + " <message... | ->", Short: tool.short, Args: cobra.MinimumNArgs(1),
+		var connFlag string
+		var timeout time.Duration
+		sub := &cobra.Command{
+			Use:   tool.name + " <message... | ->",
+			Short: tool.short,
+			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
+				message, err := readMXMessage(cmd, args)
+				if err != nil {
+					return err
+				}
+				if hasManagedTaskEnv() {
+					if cmd.Flags().Changed("connection") {
+						return errors.New("--connection is only supported in standalone mode")
+					}
+					if tool.name == "ask" && cmd.Flags().Changed("timeout") {
+						return errors.New("--timeout is only supported in standalone mode")
+					}
+					client, err := daemonClient()
+					if err != nil {
+						return err
+					}
+					resp, err := tool.send(client, cmd.Context(), agentAuth(), ipc.ToolMXMessageRequest{Message: message})
+					if err != nil {
+						return err
+					}
+					if asJSON {
+						return writeMXJSON(cmd.OutOrStdout(), resp)
+					}
+					return nil
+				}
+
 				client, err := daemonClient()
 				if err != nil {
 					return err
 				}
-				message := strings.Join(args, " ")
-				if len(args) == 1 && args[0] == "-" {
-					body, err := io.ReadAll(cmd.InOrStdin())
-					if err != nil {
-						return err
-					}
-					message = string(body)
+				req := ipc.MXRequest{
+					Action:       tool.name,
+					ConnectionID: mxConnectionID(connFlag),
+					Message:      message,
 				}
-				_, err = tool.send(client, cmd.Context(), agentAuth(), ipc.ToolMXMessageRequest{Message: message})
-				return err
+				ctx := cmd.Context()
+				if tool.name == "ask" {
+					if timeout <= 0 {
+						return errors.New("--timeout must be positive")
+					}
+					req.Timeout = timeout
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, timeout+5*time.Second)
+					defer cancel()
+				}
+				resp, err := callMX(ctx, client, req)
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					return writeMXJSON(cmd.OutOrStdout(), resp)
+				}
+				if tool.name == "ask" && resp != nil && resp.Answer != "" {
+					if strings.HasSuffix(resp.Answer, "\n") {
+						fmt.Fprint(cmd.OutOrStdout(), resp.Answer)
+					} else {
+						fmt.Fprintln(cmd.OutOrStdout(), resp.Answer)
+					}
+				}
+				return nil
 			},
-		})
+		}
+		sub.Flags().StringVar(&connFlag, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+		if tool.name == "ask" {
+			sub.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "how long to wait for a reply in standalone mode")
+		}
+		mx.AddCommand(sub)
 	}
 	return mx
 }

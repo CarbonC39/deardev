@@ -322,6 +322,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /tasks/{id}/cleanup", s.handleCleanupTask)
 	mux.HandleFunc("POST /gc", s.handleGC)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
+	mux.HandleFunc("POST /mx", s.handleMX)
 	s.toolRoutes(mux)
 	return mux
 }
@@ -708,6 +709,11 @@ func (c *Client) doJSONWithAuth(ctx context.Context, method, path string, reqBod
 			return fmt.Errorf("%w: %s", ErrBadRequest, msg)
 		case http.StatusUnauthorized:
 			return fmt.Errorf("%w: %s", ErrUnauthorized, msg)
+		case http.StatusGatewayTimeout:
+			if path == "/mx" {
+				return fmt.Errorf("%w: %s", context.DeadlineExceeded, msg)
+			}
+			fallthrough
 		default:
 			return fmt.Errorf("ipc %s %s failed (%d): %s", method, path, resp.StatusCode, msg)
 		}
