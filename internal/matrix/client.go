@@ -33,13 +33,15 @@ const (
 // IncomingMessage represents a filtered inbound message from the configured ops room
 // (either a !-prefixed command or a conversational reply inside a thread/reply chain).
 type IncomingMessage struct {
-	EventID        string
-	Sender         string
-	Body           string // stripped of Matrix reply fallback `> ...` lines
-	ReplyToEventID string
-	ThreadRootID   string // m.thread root event ID if inside a thread
-	IsCommand      bool   // first non-empty line starts with '!'
-	Timestamp      time.Time
+	EventID         string
+	Sender          string
+	Body            string // stripped of Matrix reply fallback `> ...` lines
+	ReplyIsFallback bool
+	ReplyToEventID  string
+	ThreadRootID    string // m.thread root event ID if inside a thread
+	IsCommand       bool   // first non-empty line starts with '!'
+	Stale           bool   // eligible only for independent conversation routing
+	Timestamp       time.Time
 }
 
 // Client wraps a mautrix.Client scoped to a single unencrypted ops room.
@@ -311,6 +313,27 @@ func (c *Client) RunSyncLoop(
 	onToken func(nextBatch string),
 	onMessage func(ctx context.Context, msg IncomingMessage),
 ) error {
+	return c.runSyncLoop(ctx, sinceToken, onToken, onMessage, false)
+}
+
+// RunSyncLoopWithStaleReplies marks old conversation events as stale so
+// independent bindings can accept them within their own lifetime.
+func (c *Client) RunSyncLoopWithStaleReplies(
+	ctx context.Context,
+	sinceToken string,
+	onToken func(nextBatch string),
+	onMessage func(ctx context.Context, msg IncomingMessage),
+) error {
+	return c.runSyncLoop(ctx, sinceToken, onToken, onMessage, true)
+}
+
+func (c *Client) runSyncLoop(
+	ctx context.Context,
+	sinceToken string,
+	onToken func(nextBatch string),
+	onMessage func(ctx context.Context, msg IncomingMessage),
+	allowStaleReplies bool,
+) error {
 	if c.roomID == "" {
 		return errors.New("matrix sync: room ID is empty")
 	}
@@ -389,8 +412,11 @@ func (c *Client) RunSyncLoop(
 		if evt.Timestamp > 0 {
 			ts = time.UnixMilli(evt.Timestamp).UTC()
 			if c.staleAge > 0 && c.now().Sub(ts) > c.staleAge {
-				c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
-				return
+				if !allowStaleReplies || parsed.IsCommand || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
+					c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
+					return
+				}
+				parsed.Stale = true
 			}
 		}
 
@@ -571,10 +597,11 @@ func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) 
 	}
 
 	return IncomingMessage{
-		Body:           body,
-		ReplyToEventID: replyTo,
-		ThreadRootID:   threadRoot,
-		IsCommand:      isCmd,
+		Body:            body,
+		ReplyToEventID:  replyTo,
+		ReplyIsFallback: replyTo != "" && threadRoot != "" && msg.RelatesTo.IsFallingBack,
+		ThreadRootID:    threadRoot,
+		IsCommand:       isCmd,
 	}, true
 }
 

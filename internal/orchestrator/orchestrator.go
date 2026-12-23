@@ -46,6 +46,8 @@ type Orchestrator struct {
 	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
 	cloneMu    sync.Mutex // Serializes publishing workspace clones.
 	pollMu     sync.Mutex
+	mxGate     chan struct{}
+	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
 	wg         sync.WaitGroup
 }
 
@@ -91,7 +93,8 @@ func New(opts Options) (*Orchestrator, error) {
 		}
 	}
 	o := &Orchestrator{
-		cfg: cfg, store: opts.Store, forgejo: opts.Forgejo, worktree: opts.Worktree,
+		mxGate: make(chan struct{}, 1),
+		cfg:    cfg, store: opts.Store, forgejo: opts.Forgejo, worktree: opts.Worktree,
 		docs: opts.Docs, runners: opts.Runners, matrix: opts.Matrix, logger: opts.Logger, power: opts.Power,
 	}
 	if o.matrix != nil {

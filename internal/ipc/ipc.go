@@ -266,6 +266,9 @@ func (s *Server) Close() error {
 	defer cancel()
 
 	err := srv.Shutdown(shutdownCtx)
+	if err != nil {
+		_ = srv.Close()
+	}
 	if ln != nil {
 		_ = ln.Close()
 	}

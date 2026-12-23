@@ -82,7 +82,7 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 
 		since, _, _ := o.store.GetKV(ctx, kvMatrixNextBatch)
 		startedAt := time.Now()
-		err := o.matrix.RunSyncLoop(ctx, since, func(nextBatch string) {
+		err := o.matrix.RunSyncLoopWithStaleReplies(ctx, since, func(nextBatch string) {
 			_ = o.store.SetKV(context.Background(), kvMatrixNextBatch, nextBatch)
 		}, func(_ context.Context, msg matrix.IncomingMessage) {
 			select {
@@ -113,6 +113,9 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 
 // HandleMatrixMessage routes commands and conversational messages from the Matrix sync loop.
 func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
+	if o.routeMX(ctx, msg) || msg.Stale {
+		return
+	}
 	task, issue, err := o.matrixContext(ctx, msg)
 	reply := func(plain, html string) {
 		if task != nil {

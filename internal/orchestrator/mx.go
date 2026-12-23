@@ -1,0 +1,337 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
+	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/runner"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
+)
+
+const mxRef = "independent"
+
+type mxWaiter struct {
+	eventID      string
+	connectionID string
+	expiresAt    time.Time
+	ctx          context.Context
+	answer       chan string
+}
+
+func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
+	if o.matrix == nil {
+		return nil, errors.New("Matrix is not configured")
+	}
+	req.ConnectionID = strings.TrimSpace(req.ConnectionID)
+	req.Message = strings.TrimSpace(req.Message)
+	switch req.Action {
+	case "connect":
+		if req.ConnectionID != "" {
+			return nil, fmt.Errorf("%w: connect creates a new connection", ipc.ErrBadRequest)
+		}
+	case "inbox", "disconnect":
+		if req.ConnectionID == "" {
+			return nil, fmt.Errorf("%w: connection ID is required", ipc.ErrBadRequest)
+		}
+	case "send", "ask", "done":
+		if req.Message == "" {
+			return nil, fmt.Errorf("%w: message is required", ipc.ErrBadRequest)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown Matrix action %q", ipc.ErrBadRequest, req.Action)
+	}
+	if req.Action == "ask" {
+		if req.Timeout < 0 {
+			return nil, fmt.Errorf("%w: timeout must be positive", ipc.ErrBadRequest)
+		}
+		if req.Timeout == 0 {
+			req.Timeout = 30 * time.Minute
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+
+	// Serialize outbound event registration with inbound routing so that
+	// even a reply arriving before the Matrix send response can be matched.
+	if err := o.lockMX(ctx); err != nil {
+		return nil, err
+	}
+	resp, waiter, err := o.mxAction(ctx, req)
+	o.unlockMX()
+	if waiter == nil {
+		return resp, err
+	}
+	defer o.mxWaiters.Delete(waiter.eventID)
+	if !waiter.expiresAt.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, waiter.expiresAt)
+		defer cancel()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case answer, ok := <-waiter.answer:
+		if !ok {
+			return nil, fmt.Errorf("%w: Matrix connection closed", ipc.ErrNotFound)
+		}
+		return &ipc.MXResponse{Answer: answer}, nil
+	}
+}
+
+func (o *Orchestrator) lockMX(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case o.mxGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			o.unlockMX()
+			return err
+		}
+		return nil
+	}
+}
+
+func (o *Orchestrator) unlockMX() {
+	<-o.mxGate
+}
+
+func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, *mxWaiter, error) {
+	roomID := o.matrix.RoomID()
+	var c store.MXConnection
+	if req.ConnectionID != "" {
+		var err error
+		c, err = o.store.GetMXConnection(ctx, roomID, req.ConnectionID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				err = fmt.Errorf("%w: Matrix connection is closed, expired, or unknown", ipc.ErrNotFound)
+			}
+			return nil, nil, err
+		}
+	}
+	if req.Action == "connect" {
+		resp, err := o.mxConnect(ctx, req)
+		return resp, nil, err
+	}
+	resp := &ipc.MXResponse{ConnectionID: c.ID, Mode: c.Mode}
+	switch req.Action {
+	case "inbox":
+		messages, err := o.store.PopMXInbox(ctx, c.ID)
+		resp.Messages = messages
+		return resp, nil, err
+	case "disconnect":
+		return resp, nil, o.mxClose(ctx, c.ID)
+	}
+
+	plain, htmlBody := req.Message, matrix.RenderMarkdownHTML(req.Message)
+	var mentions []string
+	if req.Action == "ask" || req.Action == "done" {
+		mentions = o.primaryMentionUsers()
+		if len(mentions) != 0 {
+			mention, pill := matrix.FormatMention(mentions[0])
+			plain = mention + "\n\n" + plain
+			htmlBody = "<p>" + pill + "</p>" + htmlBody
+		}
+	}
+	if req.Action == "ask" {
+		plain += "\n\nReply directly to this message to answer."
+		htmlBody += "<p>Reply directly to this message to answer.</p>"
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	eventID, err := o.matrix.SendInThreadMention(sendCtx, c.ThreadID, "", plain, htmlBody, mentions)
+	cancel()
+	if err != nil {
+		return nil, nil, err
+	}
+	if eventID == "" {
+		return nil, nil, errors.New("Matrix returned no event ID")
+	}
+
+	// Finish local bookkeeping once Matrix has accepted the message.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := o.store.SaveMatrixRef(saveCtx, roomID, eventID, mxRef, c.ID); err != nil {
+		return nil, nil, err
+	}
+	if req.Action == "done" && c.ID != "" {
+		return resp, nil, o.mxClose(saveCtx, c.ID)
+	}
+	if req.Action != "ask" {
+		return resp, nil, nil
+	}
+	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, expiresAt: c.ExpiresAt, ctx: ctx, answer: make(chan string, 1)}
+	o.mxWaiters.Store(eventID, waiter)
+	return nil, waiter, nil
+}
+
+func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
+	c := store.MXConnection{RoomID: o.matrix.RoomID(), Mode: "inbox"}
+	if req.Agent == "codex" {
+		sid := strings.TrimSpace(req.SessionID)
+		dir := req.Directory
+		if sid == "" || strings.HasPrefix(sid, "-") || strings.ContainsRune(sid, 0) || !filepath.IsAbs(dir) || strings.ContainsRune(dir, 0) {
+			return nil, fmt.Errorf("%w: Codex requires a valid session ID and an absolute directory", ipc.ErrBadRequest)
+		}
+		c.Mode, c.SessionID, c.Directory = "codex", sid, filepath.Clean(dir)
+	}
+	var token [24]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, err
+	}
+	c.ID = hex.EncodeToString(token[:])
+	plain := "Independent Matrix connection"
+	if req.Message != "" {
+		plain += "\n\n" + req.Message
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	root, err := o.matrix.SendText(sendCtx, plain)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if root == "" {
+		return nil, errors.New("Matrix returned no thread ID")
+	}
+	c.ThreadID, c.ExpiresAt = root, time.Now().Add(24*time.Hour)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := o.store.CreateMXConnection(saveCtx, c); err != nil {
+		return nil, err
+	}
+	return &ipc.MXResponse{ConnectionID: c.ID, Mode: c.Mode}, nil
+}
+
+func (o *Orchestrator) mxClose(ctx context.Context, id string) error {
+	if err := o.store.CloseMXConnection(ctx, id); err != nil {
+		return err
+	}
+	o.mxWaiters.Range(func(eventID, value any) bool {
+		waiter := value.(*mxWaiter)
+		if waiter.connectionID == id {
+			close(waiter.answer)
+			o.mxWaiters.Delete(eventID)
+		}
+		return true
+	})
+	return nil
+}
+
+// routeMX claims independent conversations before the task command dispatcher.
+func (o *Orchestrator) routeMX(ctx context.Context, msg matrix.IncomingMessage) bool {
+	if o.matrix == nil || (msg.ThreadRootID == "" && msg.ReplyToEventID == "") {
+		return false
+	}
+	if err := o.lockMX(ctx); err != nil {
+		return true
+	}
+	handled, root, receipt, err := o.receiveMX(ctx, msg)
+	o.unlockMX()
+	if err != nil {
+		o.logger.Printf("route independent Matrix event %s: %v", msg.EventID, err)
+	}
+	if receipt != "" {
+		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if _, err := o.matrix.SendInThread(sendCtx, root, msg.EventID, receipt, ""); err != nil {
+			o.logger.Printf("send independent Matrix receipt for %s: %v", msg.EventID, err)
+		}
+	}
+	return handled
+}
+
+func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage) (handled bool, root, receipt string, err error) {
+	roomID := o.matrix.RoomID()
+	var ref *store.MatrixRef
+	for _, id := range []string{msg.ThreadRootID, msg.ReplyToEventID} {
+		if id == "" {
+			continue
+		}
+		found, err := o.store.GetMatrixRef(ctx, roomID, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return true, "", "", err
+		}
+		if found.Kind == mxRef {
+			ref = found
+			break
+		}
+	}
+	if ref == nil {
+		return false, "", "", nil
+	}
+	if msg.EventID == "" || msg.IsCommand || strings.HasPrefix(strings.TrimSpace(msg.Body), "!") ||
+		strings.TrimSpace(msg.Body) == "" || !slices.Contains(o.matrix.AllowedUsers(), msg.Sender) {
+		return true, "", "", nil
+	}
+
+	root = ref.EventID
+	var c store.MXConnection
+	if ref.Target != "" {
+		c, err = o.store.GetMXConnection(ctx, roomID, ref.Target)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, "", "", nil
+		}
+		if err != nil {
+			return true, "", "", err
+		}
+		root = c.ThreadID
+	}
+	if msg.ThreadRootID != "" && msg.ThreadRootID != root {
+		return true, "", "", nil
+	}
+	if !msg.ReplyIsFallback && (c.ID != "" || root == msg.ReplyToEventID) {
+		if value, ok := o.mxWaiters.Load(msg.ReplyToEventID); ok {
+			w := value.(*mxWaiter)
+			if w.connectionID == c.ID && w.ctx.Err() == nil {
+				claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, "")
+				if claimed {
+					w.answer <- msg.Body
+					o.mxWaiters.Delete(msg.ReplyToEventID)
+				}
+				return true, "", "", err
+			}
+		}
+	}
+	if c.ID == "" {
+		return true, "", "", nil
+	}
+	claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Body)
+	if !claimed {
+		return true, "", "", err
+	}
+	if c.Mode == "codex" && o.mxInject(ctx, c, msg.Body) {
+		err := o.store.ClearMXPending(ctx, roomID, msg.EventID)
+		return true, root, "Queued for Codex.", err
+	}
+	return true, root, "Saved to the inbox.", nil
+}
+
+func (o *Orchestrator) mxInject(ctx context.Context, c store.MXConnection, message string) bool {
+	r, err := o.runners.Get("codex")
+	codex, ok := r.(*runner.CodexRunner)
+	if err != nil || !ok {
+		return false
+	}
+	ctx = childenv.WithSecrets(ctx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv,
+		"DEARDEV_TASK_ID", "DEARDEV_TASK_TOKEN", "DEARDEV_SOCKET")
+	injectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := codex.Inject(injectCtx, c.SessionID, c.Directory, message); err != nil {
+		o.logger.Printf("queue independent Matrix message for Codex: %v", err)
+		return false
+	}
+	return true
+}

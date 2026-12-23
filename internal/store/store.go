@@ -215,7 +215,7 @@ CREATE TABLE IF NOT EXISTS kv (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema + matrixRefsSchema); err != nil {
+	if _, err := s.db.Exec(schema + matrixRefsSchema + mxSchema); err != nil {
 		return err
 	}
 	if err := s.addTaskColumns(); err != nil {
