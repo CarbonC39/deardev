@@ -346,7 +346,7 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
 				o.tracker.clearAsked(t.ID, gen)
-				return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t))}, nil
+				return &ipc.ActionResponse{OK: true, TaskID: t.ID, Delivery: "live", Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t))}, nil
 			}
 		}
 		return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
@@ -409,7 +409,7 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 					}
 				})
 			}
-			return &ipc.ActionResponse{OK: true, TaskID: id, Message: fmt.Sprintf("Queued %s instruction for %s", kind, id)}, nil
+			return &ipc.ActionResponse{OK: true, TaskID: id, Delivery: "queued", Message: fmt.Sprintf("Queued %s instruction for %s", kind, id)}, nil
 		}
 		break
 	}
@@ -428,6 +428,7 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	resp, err := o.queueTask(ctx, repoCfg, t, kind, "", t.SessionID != "")
 	launched = err == nil
 	if resp != nil {
+		resp.Delivery = "resumed"
 		resp.Message = fmt.Sprintf("Resuming %s with %s instruction", taskTag(t), kind)
 	}
 	return resp, err

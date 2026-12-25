@@ -362,19 +362,32 @@ func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
 		t.Fatalf("peek req = %+v, want %+v", got[0], want)
 	}
 
+	if _, _, err := runCLI("", "mx", "inbox", "--ack", "0"); err == nil {
+		t.Fatal("expected error for --ack 0")
+	}
 	if _, _, err := runCLI("", "mx", "inbox", "--ack", "2", "--peek"); err == nil {
 		t.Fatal("expected error combining --ack and --peek")
+	}
+	if _, _, err := runCLI("", "mx", "inbox", "--after", "1"); err == nil {
+		t.Fatal("expected error passing --after without --peek")
 	}
 	if _, _, err := runCLI("", "mx", "inbox", "--timeout", "1m"); err == nil {
 		t.Fatal("expected error passing --timeout without --wait")
 	}
-	out, _, err = runCLI("", "mx", "inbox", "--ack", "2")
+	if _, _, err := runCLI("", "mx", "inbox", "--connection", "c1", "--session-key", "sk1"); err == nil {
+		t.Fatal("expected error combining --connection and --session-key")
+	}
+
+	// Explicit --session-key takes precedence over exported DEARDEV_CONNECTION.
+	t.Setenv("DEARDEV_CONNECTION", "exported-conn")
+	out, _, err = runCLI("", "mx", "inbox", "--session-key", "explicit-sk", "--ack", "2")
 	if err != nil || out != "" {
 		t.Fatalf("ack stdout=%q err=%v", out, err)
 	}
-	if got[1].AckSeq != 2 {
+	if !got[1].Ack || got[1].AckSeq != 2 || got[1].ConnectionID != "" || got[1].SessionKey != "explicit-sk" || got[1].AutoSessionKey {
 		t.Fatalf("ack req = %+v", got[1])
 	}
+	t.Setenv("DEARDEV_CONNECTION", "")
 
 	out, _, err = runCLI("", "mx", "inbox", "--wait", "--timeout", "10s")
 	if err != nil {

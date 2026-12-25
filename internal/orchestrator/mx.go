@@ -109,8 +109,14 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 			if req.AckSeq < 0 || req.AfterSeq < 0 {
 				return nil, fmt.Errorf("%w: sequence number must be non-negative", ipc.ErrBadRequest)
 			}
-			if req.AckSeq > 0 && (req.Peek || req.Wait) {
-				return nil, fmt.Errorf("%w: ack cannot be combined with peek or wait", ipc.ErrBadRequest)
+			if req.Ack && req.AckSeq <= 0 {
+				return nil, fmt.Errorf("%w: ack_seq must be positive", ipc.ErrBadRequest)
+			}
+			if (req.Ack || req.AckSeq > 0) && (req.Peek || req.Wait || req.AfterSeq > 0) {
+				return nil, fmt.Errorf("%w: ack cannot be combined with peek, wait, or after_seq", ipc.ErrBadRequest)
+			}
+			if req.AfterSeq > 0 && !req.Peek {
+				return nil, fmt.Errorf("%w: after_seq requires peek", ipc.ErrBadRequest)
 			}
 			if req.Timeout < 0 {
 				return nil, fmt.Errorf("%w: timeout must be positive", ipc.ErrBadRequest)
@@ -217,7 +223,10 @@ func (o *Orchestrator) MXWatch(ctx context.Context, req ipc.MXRequest, onReady f
 		current, err := o.store.GetMXConnection(ctx, roomID, c.ID)
 		if err != nil {
 			o.unlockMX()
-			return nil
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
 		}
 		items, err := o.store.PeekMXInbox(ctx, c.ID, cursor)
 		o.unlockMX()
@@ -232,7 +241,7 @@ func (o *Orchestrator) MXWatch(ctx context.Context, req ipc.MXRequest, onReady f
 			cursor = item.Seq
 			if req.AutoAck {
 				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_, ackErr := o.store.AckMXInbox(ackCtx, c.ID, item.Seq)
+				ackErr := o.store.AckMXMessage(ackCtx, c.ID, item.Seq)
 				cancel()
 				if ackErr != nil {
 					return ackErr
@@ -386,7 +395,7 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 	resp := &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}
 	switch req.Action {
 	case "inbox":
-		if req.AckSeq > 0 {
+		if req.Ack || req.AckSeq > 0 {
 			acked, err := o.store.AckMXInbox(ctx, c.ID, req.AckSeq)
 			resp.Acked = acked
 			return resp, nil, "", err
@@ -575,14 +584,15 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 		return true, "", "", "", nil
 	}
 	if msg.UnsupportedReason != "" {
-		if msg.Stale {
-			return true, "", "", "", nil
-		}
 		root = ref.EventID
 		if ref.Target != "" {
 			if c, cerr := o.store.GetMXConnection(ctx, roomID, ref.Target); cerr == nil {
 				root = c.ThreadID
 			}
+		}
+		_, claimed, recErr := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
+		if recErr != nil || !claimed {
+			return true, "", "", "", recErr
 		}
 		return true, root, "⚠️", msg.UnsupportedReason, nil
 	}
@@ -643,20 +653,29 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 }
 
 func (o *Orchestrator) matchMXWaiter(connectionID, root string, msg matrix.IncomingMessage) *mxWaiter {
-	// 1. Direct match by reply target (works for both explicit replies and thread fallbacks).
-	for _, id := range []string{msg.ReplyToEventID, msg.ThreadRootID} {
-		if id == "" {
-			continue
-		}
-		if value, ok := o.mxWaiters.Load(id); ok {
+	// 1. Exact match by explicit reply target (or thread root for one-off asks).
+	if msg.ReplyToEventID != "" {
+		if value, ok := o.mxWaiters.Load(msg.ReplyToEventID); ok {
 			w := value.(*mxWaiter)
 			if w.connectionID == connectionID && w.ctx.Err() == nil {
 				return w
 			}
 		}
 	}
-	// 2. Inside a connected thread, a plain thread reply answers the sole active ask.
+	if connectionID == "" && msg.ThreadRootID != "" {
+		if value, ok := o.mxWaiters.Load(msg.ThreadRootID); ok {
+			w := value.(*mxWaiter)
+			if w.connectionID == "" && w.ctx.Err() == nil {
+				return w
+			}
+		}
+	}
+	// 2. Inside a connected thread, a plain thread reply (or fallback reply / root reply)
+	// answers the sole active ask, while explicit replies to unrelated messages do not hijack it.
 	if connectionID == "" || (msg.ThreadRootID != "" && msg.ThreadRootID != root) {
+		return nil
+	}
+	if msg.ReplyToEventID != "" && !msg.ReplyIsFallback && msg.ReplyToEventID != root {
 		return nil
 	}
 	var sole *mxWaiter

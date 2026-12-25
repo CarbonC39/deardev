@@ -111,9 +111,10 @@ type ShutdownResponse struct {
 
 // ActionResponse is the common response for mutating task operations.
 type ActionResponse struct {
-	OK      bool   `json:"ok"`
-	TaskID  string `json:"task_id,omitempty"`
-	Message string `json:"message,omitempty"`
+	OK       bool   `json:"ok"`
+	TaskID   string `json:"task_id,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Delivery string `json:"delivery,omitempty"`
 }
 
 // Handler defines the daemon control operations exposed over the IPC socket.

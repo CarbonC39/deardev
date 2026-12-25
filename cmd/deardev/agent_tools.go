@@ -47,13 +47,6 @@ func hasManagedTaskEnv() bool {
 	return os.Getenv("DEARDEV_TASK_ID") != "" || os.Getenv("DEARDEV_TASK_TOKEN") != ""
 }
 
-func mxConnectionID(flagVal string) string {
-	if v := strings.TrimSpace(flagVal); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv("DEARDEV_CONNECTION"))
-}
-
 func autoMXSessionKey() string {
 	if v := strings.TrimSpace(os.Getenv("DEARDEV_SESSION_KEY")); v != "" {
 		return v
@@ -67,17 +60,25 @@ func autoMXSessionKey() string {
 	return ""
 }
 
-func resolveMXTarget(connFlag, sessionKeyFlag string) (connID, sessionKey string, autoSession bool) {
-	if id := mxConnectionID(connFlag); id != "" {
-		return id, "", false
+func resolveMXTarget(connFlag, sessionKeyFlag string) (connID, sessionKey string, autoSession bool, err error) {
+	conn := strings.TrimSpace(connFlag)
+	key := strings.TrimSpace(sessionKeyFlag)
+	if conn != "" && key != "" {
+		return "", "", false, errors.New("--connection and --session-key cannot be used together")
 	}
-	if key := strings.TrimSpace(sessionKeyFlag); key != "" {
-		return "", key, false
+	if conn != "" {
+		return conn, "", false, nil
 	}
-	if key := autoMXSessionKey(); key != "" {
-		return "", key, true
+	if key != "" {
+		return "", key, false, nil
 	}
-	return "", "", false
+	if envConn := strings.TrimSpace(os.Getenv("DEARDEV_CONNECTION")); envConn != "" {
+		return envConn, "", false, nil
+	}
+	if autoKey := autoMXSessionKey(); autoKey != "" {
+		return "", autoKey, true, nil
+	}
+	return "", "", false, nil
 }
 
 func readMXMessage(cmd *cobra.Command, args []string) (string, error) {
@@ -193,15 +194,25 @@ func newMXCmd() *cobra.Command {
 			if hasManagedTaskEnv() {
 				return errors.New("mx inbox is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
 			}
-			connID, sessionKey, autoKey := resolveMXTarget(inboxConn, inboxSessionKey)
+			connID, sessionKey, autoKey, err := resolveMXTarget(inboxConn, inboxSessionKey)
+			if err != nil {
+				return err
+			}
 			if connID == "" && sessionKey == "" {
 				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
 			}
-			if inboxAck < 0 || inboxAfter < 0 {
-				return errors.New("sequence number must be non-negative")
+			ackChanged := cmd.Flags().Changed("ack")
+			if ackChanged && inboxAck <= 0 {
+				return errors.New("--ack must be positive")
 			}
-			if inboxAck > 0 && (inboxPeek || inboxWait) {
-				return errors.New("--ack cannot be combined with --peek or --wait")
+			if inboxAfter < 0 {
+				return errors.New("--after must be non-negative")
+			}
+			if ackChanged && (inboxPeek || inboxWait || cmd.Flags().Changed("after")) {
+				return errors.New("--ack cannot be combined with --peek, --wait, or --after")
+			}
+			if cmd.Flags().Changed("after") && !inboxPeek {
+				return errors.New("--after requires --peek")
 			}
 			if cmd.Flags().Changed("timeout") && !inboxWait {
 				return errors.New("--timeout requires --wait")
@@ -220,6 +231,7 @@ func newMXCmd() *cobra.Command {
 				AutoSessionKey: autoKey,
 				Peek:           inboxPeek,
 				Wait:           inboxWait,
+				Ack:            ackChanged,
 				AckSeq:         inboxAck,
 				AfterSeq:       inboxAfter,
 			}
@@ -279,7 +291,10 @@ func newMXCmd() *cobra.Command {
 			if hasManagedTaskEnv() {
 				return errors.New("mx watch is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
 			}
-			connID, sessionKey, autoKey := resolveMXTarget(watchConn, watchSessionKey)
+			connID, sessionKey, autoKey, err := resolveMXTarget(watchConn, watchSessionKey)
+			if err != nil {
+				return err
+			}
 			if connID == "" && sessionKey == "" {
 				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
 			}
@@ -330,7 +345,10 @@ func newMXCmd() *cobra.Command {
 			if hasManagedTaskEnv() {
 				return errors.New("mx disconnect is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
 			}
-			connID, sessionKey, autoKey := resolveMXTarget(disconnectConn, disconnectSessionKey)
+			connID, sessionKey, autoKey, err := resolveMXTarget(disconnectConn, disconnectSessionKey)
+			if err != nil {
+				return err
+			}
 			if connID == "" && sessionKey == "" {
 				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
 			}
@@ -404,7 +422,10 @@ func newMXCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				connID, sessionKey, autoKey := resolveMXTarget(connFlag, sessionKeyFlag)
+				connID, sessionKey, autoKey, err := resolveMXTarget(connFlag, sessionKeyFlag)
+				if err != nil {
+					return err
+				}
 				req := ipc.MXRequest{
 					Action:         tool.name,
 					ConnectionID:   connID,

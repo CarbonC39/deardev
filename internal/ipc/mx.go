@@ -36,6 +36,7 @@ type MXRequest struct {
 	Timeout        time.Duration `json:"timeout,omitempty"`
 	Peek           bool          `json:"peek,omitempty"`
 	Wait           bool          `json:"wait,omitempty"`
+	Ack            bool          `json:"ack,omitempty"`
 	AckSeq         int64         `json:"ack_seq,omitempty"`
 	AfterSeq       int64         `json:"after_seq,omitempty"`
 	AutoAck        bool          `json:"auto_ack,omitempty"`
@@ -138,12 +139,23 @@ func (s *Server) handleMXWatch(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	if err := h.MXWatch(r.Context(), req, onReady, emit); err != nil && !started {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: err.Error()})
+	if err := h.MXWatch(r.Context(), req, onReady, emit); err != nil {
+		if !started {
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: err.Error()})
+				return
+			}
+			writeHandlerError(w, err)
 			return
 		}
-		writeHandlerError(w, err)
+		if r.Context().Err() == nil {
+			if data, merr := json.Marshal(errorResponse{Error: err.Error()}); merr == nil {
+				_, _ = w.Write(append(data, '\n'))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
 	}
 }
 
@@ -222,12 +234,18 @@ func (c *Client) MXWatch(ctx context.Context, req MXRequest, onMessage func(MXMe
 		if len(line) == 0 {
 			continue
 		}
-		var msg MXMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
+		var frame struct {
+			MXMessage
+			Error string `json:"error,omitempty"`
+		}
+		if err := json.Unmarshal(line, &frame); err != nil {
 			return fmt.Errorf("decode watch event: %w", err)
 		}
+		if frame.Error != "" {
+			return fmt.Errorf("watch stream error: %s", frame.Error)
+		}
 		if onMessage != nil {
-			if err := onMessage(msg); err != nil {
+			if err := onMessage(frame.MXMessage); err != nil {
 				return err
 			}
 		}

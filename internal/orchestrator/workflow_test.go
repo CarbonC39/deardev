@@ -311,7 +311,7 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	}
 	rec.reaction(t, "$answer", "🚀")
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$running", ThreadRootID: thread, Body: "One more thing"})
-	rec.reaction(t, "$running", "👀")
+	rec.reaction(t, "$running", "📥")
 	_, err = client.ToolMXAsk(ctx, turn.auth(), ipc.ToolMXMessageRequest{Question: "**Queued reply will be used**"})
 	must(t, err)
 	priorAuth := turn.auth()

@@ -139,8 +139,14 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		return
 	}
 	if msg.UnsupportedReason != "" {
-		if task == nil || msg.Stale {
+		if task == nil {
 			return
+		}
+		if msg.Stale && msg.EventID != "" {
+			claimed, claimErr := o.store.ClaimKV(ctx, "matrix:stale_ev:"+msg.EventID, task.ID)
+			if claimErr != nil || !claimed {
+				return
+			}
 		}
 		o.react(ctx, msg.EventID, "⚠️")
 		reply("⚠️ "+msg.UnsupportedReason, "⚠️ "+matrix.EscapeHTML(msg.UnsupportedReason))
@@ -161,24 +167,24 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			reply("Message arrived while deardev was offline and was not delivered; please resend if still needed.", "")
 			return
 		}
-		running := o.tracker.hasActiveExecution(task.ID)
-		if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
+		action, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body})
+		if err != nil {
 			reportError(err)
 			return
 		}
-		o.react(ctx, msg.EventID, wakeReaction(running))
+		o.react(ctx, msg.EventID, deliveryReaction(action))
 		return
 	}
 	if !msg.IsCommand {
 		if task == nil {
 			return
 		}
-		running := o.tracker.hasActiveExecution(task.ID)
-		if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
+		action, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body})
+		if err != nil {
 			reportError(err)
 			return
 		}
-		o.react(ctx, msg.EventID, wakeReaction(running))
+		o.react(ctx, msg.EventID, deliveryReaction(action))
 		return
 	}
 	cmd, ok := matrix.ParseCommandInContext(msg.Body, task != nil, issue != "")
@@ -294,6 +300,20 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		}
 		reply(action.Message, "")
 	}
+}
+
+func deliveryReaction(action *ipc.ActionResponse) string {
+	if action != nil {
+		switch action.Delivery {
+		case "live":
+			return "👀"
+		case "queued":
+			return "📥"
+		case "resumed":
+			return "🚀"
+		}
+	}
+	return "🚀"
 }
 
 func wakeReaction(active bool) string {

@@ -265,14 +265,15 @@ func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
 	binding, err := o.store.GetMXConnection(ctx, mx.RoomID(), conn.ConnectionID)
 	must(t, err)
 
-	// Unsupported attachment in standalone thread gets ⚠️ + notice.
+	// Unsupported attachment (including stale) in standalone thread gets ⚠️ + notice (deduped).
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
-		Sender: mxTestUser, EventID: "$img", ThreadRootID: binding.ThreadID,
+		Sender: mxTestUser, EventID: "$img", ThreadRootID: binding.ThreadID, Stale: true,
 		UnsupportedReason: "Only text messages are supported here; please send plain text or a link.",
 	})
 	rec.reaction(t, "$img", "⚠️")
 
-	// Start an ask inside the connected thread and answer with a plain thread message (no explicit ReplyToEventID).
+	// Start an ask inside the connected thread: an explicit reply to an unrelated event
+	// must NOT hijack the pending ask, while a plain thread reply answers it.
 	ansCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
@@ -292,6 +293,14 @@ func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// Explicit reply to an older unrelated message goes to inbox (📥), not the new ask.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
+		Sender: mxTestUser, EventID: "$reply-old-q",
+		ThreadRootID: binding.ThreadID, ReplyToEventID: "$expired-old-question", ReplyIsFallback: false,
+		Body: "Reply to old question",
+	})
+	rec.reaction(t, "$reply-old-q", "📥")
+	// Plain thread fallback reply answers the sole active ask (✅).
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
 		Sender: mxTestUser, EventID: "$plain-thread-answer",
 		ThreadRootID: binding.ThreadID, ReplyToEventID: binding.ThreadID, ReplyIsFallback: true,
@@ -368,14 +377,15 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 		t.Fatalf("task status after live-injected answer + done = %s, want idle", got.Status)
 	}
 
-	// Now simulate LiveInjector failure: AppendTask must degrade to queued supplement instead of erroring.
+	// Now simulate LiveInjector failure: HandleMatrixMessage must degrade to queued supplement
+	// and react 📥 (not 👀) to accurately reflect queued delivery.
 	r.mu.Lock()
 	r.injectErr = errors.New("queue unavailable")
 	r.mu.Unlock()
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$resume", ThreadRootID: task.MatrixThreadID, Body: "Start turn 2"})
 	turn2 := r.next(t)
-	_, err = o.AppendTask(ctx, id, ipc.SupplementRequest{Content: "Queued fallback note"})
-	must(t, err)
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$fallback-msg", ThreadRootID: task.MatrixThreadID, Body: "Queued fallback note"})
+	rec.reaction(t, "$fallback-msg", "📥")
 	turn2.finish(t, "")
 	turn3 := r.next(t)
 	if !strings.Contains(turn3.request.Prompt, "Queued fallback note") {
@@ -383,6 +393,13 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 	}
 	turn3.finish(t, "")
 	o.wg.Wait()
+
+	// Stale unsupported attachment on a task thread gets ⚠️ instead of being silently dropped.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
+		EventID: "$stale-img", ThreadRootID: task.MatrixThreadID, Stale: true,
+		UnsupportedReason: "Only text messages are supported here; please send plain text or a link.",
+	})
+	rec.reaction(t, "$stale-img", "⚠️")
 
 	// Stale reply on an idle task gets ❌ + notice instead of silent drop.
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$stale-idle", ThreadRootID: task.MatrixThreadID, Stale: true, Body: "Late note"})
@@ -503,11 +520,28 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 		t.Fatal("wait inbox timed out")
 	}
 
+	// Reject explicit Ack=true with AckSeq=0 and AfterSeq without Peek.
+	if _, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Ack: true, AckSeq: 0}); !errors.Is(err, ipc.ErrBadRequest) {
+		t.Fatalf("ack=0 err = %v, want ErrBadRequest", err)
+	}
+	if _, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", AfterSeq: 1}); !errors.Is(err, ipc.ErrBadRequest) {
+		t.Fatalf("after without peek err = %v, want ErrBadRequest", err)
+	}
+
+	// watch --after + --auto-ack must only ack emitted messages and preserve skipped earlier ones.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$skip-earlier", ThreadRootID: root.ID, Body: "Earlier unread"})
+	peekBefore, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
+	must(t, err)
+	if len(peekBefore.Items) != 1 {
+		t.Fatalf("expected 1 unread before watch, got %+v", peekBefore.Items)
+	}
+	skippedSeq := peekBefore.Items[0].Seq
+
 	// MXWatch streams NDJSON messages live and closes cleanly on disconnect.
 	watched := make(chan ipc.MXMessage, 4)
 	watchDone := make(chan error, 1)
 	go func() {
-		watchDone <- client.MXWatch(ctx, ipc.MXRequest{SessionKey: "pi:sess-1", AutoAck: true}, func(msg ipc.MXMessage) error {
+		watchDone <- client.MXWatch(ctx, ipc.MXRequest{SessionKey: "pi:sess-1", AfterSeq: skippedSeq, AutoAck: true}, func(msg ipc.MXMessage) error {
 			watched <- msg
 			return nil
 		})
@@ -525,6 +559,12 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("watch did not emit streamed reply")
+	}
+	// Earlier skipped message must still be pending in inbox.
+	remaining, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
+	must(t, err)
+	if len(remaining.Items) != 1 || remaining.Items[0].Seq != skippedSeq || remaining.Items[0].Body != "Earlier unread" {
+		t.Fatalf("watch --after --auto-ack clobbered skipped message: %+v", remaining.Items)
 	}
 
 	// Disconnect closes watch stream cleanly and removes active binding.
