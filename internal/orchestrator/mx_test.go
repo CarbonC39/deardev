@@ -412,3 +412,142 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 	o.wg.Wait()
 	rec.reaction(t, "$stale-wait", "🚀")
 }
+
+func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
+	mx, rec := recordMatrix(t)
+	o := workflowOrchestrator(t, &config.Config{}, nil, mx)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := startTestIPC(t, o)
+	t.Setenv("DEARDEV_TASK_ID", "")
+	t.Setenv("DEARDEV_TASK_TOKEN", "")
+
+	// Connect with session key and initial context message.
+	conn, err := client.MX(ctx, ipc.MXRequest{
+		Action:     "connect",
+		SessionKey: "pi:sess-1",
+		Message:    "Working on **feature X**",
+	})
+	must(t, err)
+	if conn.SessionKey != "pi:sess-1" {
+		t.Fatalf("connect resp = %+v", conn)
+	}
+	root := rec.snapshot()[0]
+	if !strings.Contains(root.Body, "Working on **feature X**") || !strings.Contains(root.HTML, "<strong>feature X</strong>") {
+		t.Fatalf("connect card = %+v", root)
+	}
+
+	// Missing binary for --codex fails at connect time instead of pretending codex mode works.
+	oBadCodex := workflowOrchestrator(t, &config.Config{}, nil, mx, runner.NewCodexRunner(runner.CodexOptions{Bin: filepath.Join(t.TempDir(), "missing-codex")}))
+	if _, err := oBadCodex.MX(ctx, ipc.MXRequest{Action: "connect", Agent: "codex", SessionID: "sid-1", Directory: t.TempDir()}); !errors.Is(err, ipc.ErrBadRequest) {
+		t.Fatalf("missing codex binary err = %v, want ErrBadRequest", err)
+	}
+
+	// Send via session key lands in the bound thread; auto session key with unknown key falls back to one-off.
+	_, err = client.MX(ctx, ipc.MXRequest{Action: "send", SessionKey: "pi:sess-1", Message: "Update 1"})
+	must(t, err)
+	if events := rec.snapshot(); events[len(events)-1].Rel.Event != root.ID {
+		t.Fatalf("send via session key did not target thread: %+v", events[len(events)-1])
+	}
+	_, err = client.MX(ctx, ipc.MXRequest{Action: "send", SessionKey: "agy:unknown", AutoSessionKey: true, Message: "One-off"})
+	must(t, err)
+	if events := rec.snapshot(); events[len(events)-1].Rel.Event != "" {
+		t.Fatalf("auto session key fallback should send one-off: %+v", events[len(events)-1])
+	}
+
+	// Inbound message without watcher gets 📥; peek does not consume; ack consumes up to seq.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$m1", ThreadRootID: root.ID, Body: "First reply"})
+	rec.reaction(t, "$m1", "📥")
+	peeked, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
+	must(t, err)
+	if len(peeked.Items) != 1 || peeked.Items[0].Body != "First reply" || peeked.Items[0].Sender != mxTestUser {
+		t.Fatalf("peeked = %+v", peeked)
+	}
+	// Still present on second peek.
+	peeked2, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
+	must(t, err)
+	if len(peeked2.Items) != 1 {
+		t.Fatalf("peek consumed messages: %+v", peeked2)
+	}
+	acked, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", AckSeq: peeked.Items[0].Seq})
+	must(t, err)
+	if acked.Acked != 1 {
+		t.Fatalf("acked = %+v", acked)
+	}
+
+	// inbox --wait blocks until a message arrives.
+	waitCh := make(chan *ipc.MXResponse, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		resp, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Wait: true, Timeout: 3 * time.Second})
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		waitCh <- resp
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !o.hasMXSubscribers(conn.ConnectionID) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$m2", ThreadRootID: root.ID, Body: "Woken reply"})
+	rec.reaction(t, "$m2", "👀")
+	select {
+	case err := <-waitErr:
+		t.Fatalf("wait inbox error: %v", err)
+	case resp := <-waitCh:
+		if len(resp.Messages) != 1 || resp.Messages[0] != "Woken reply" {
+			t.Fatalf("wait inbox resp = %+v", resp)
+		}
+	case <-ctx.Done():
+		t.Fatal("wait inbox timed out")
+	}
+
+	// MXWatch streams NDJSON messages live and closes cleanly on disconnect.
+	watched := make(chan ipc.MXMessage, 4)
+	watchDone := make(chan error, 1)
+	go func() {
+		watchDone <- client.MXWatch(ctx, ipc.MXRequest{SessionKey: "pi:sess-1", AutoAck: true}, func(msg ipc.MXMessage) error {
+			watched <- msg
+			return nil
+		})
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !o.hasMXSubscribers(conn.ConnectionID) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$m3", ThreadRootID: root.ID, Body: "Streamed reply"})
+	rec.reaction(t, "$m3", "👀")
+	select {
+	case msg := <-watched:
+		if msg.Body != "Streamed reply" || msg.EventID != "$m3" {
+			t.Fatalf("watched msg = %+v", msg)
+		}
+	case <-ctx.Done():
+		t.Fatal("watch did not emit streamed reply")
+	}
+
+	// Disconnect closes watch stream cleanly and removes active binding.
+	_, err = client.MX(ctx, ipc.MXRequest{Action: "disconnect", SessionKey: "pi:sess-1"})
+	must(t, err)
+	select {
+	case err := <-watchDone:
+		must(t, err)
+	case <-ctx.Done():
+		t.Fatal("watch did not exit on disconnect")
+	}
+
+	// GC prunes old expired MX records while leaving active ones intact.
+	oldConn := store.MXConnection{
+		ID: "very-old", RoomID: mx.RoomID(), ThreadID: "$very-old-thread",
+		Mode: "inbox", ExpiresAt: time.Now().Add(-10 * 24 * time.Hour),
+	}
+	must(t, o.store.CreateMXConnection(ctx, oldConn))
+	_, _, err = o.store.RecordMXEvent(ctx, mx.RoomID(), "$old-ev", oldConn.ID, mxTestUser, "stale")
+	must(t, err)
+	pruned, err := o.store.PruneMX(ctx, time.Now().Add(-7*24*time.Hour))
+	must(t, err)
+	if pruned < 2 {
+		t.Fatalf("expected PruneMX to prune old connection and received rows, pruned=%d", pruned)
+	}
+}

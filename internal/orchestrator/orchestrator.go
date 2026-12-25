@@ -46,9 +46,11 @@ type Orchestrator struct {
 	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
 	cloneMu    sync.Mutex // Serializes publishing workspace clones.
 	pollMu     sync.Mutex
-	mxGate     chan struct{}
-	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
-	wg         sync.WaitGroup
+	mxGate    chan struct{}
+	mxWaiters sync.Map // Matrix question event ID to *mxWaiter.
+	mxSubMu   sync.Mutex
+	mxSubs    map[string]map[chan struct{}]struct{}
+	wg        sync.WaitGroup
 }
 
 type Options struct {

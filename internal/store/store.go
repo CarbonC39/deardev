@@ -221,6 +221,9 @@ CREATE TABLE IF NOT EXISTS kv (
 	if err := s.addTaskColumns(); err != nil {
 		return err
 	}
+	if err := s.migrateMXTables(); err != nil {
+		return err
+	}
 	return s.migrateShortIDs()
 }
 

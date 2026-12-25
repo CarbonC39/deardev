@@ -326,6 +326,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /gc", s.handleGC)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
 	mux.HandleFunc("POST /mx", s.handleMX)
+	mux.HandleFunc("POST /mx/watch", s.handleMXWatch)
 	s.toolRoutes(mux)
 	return mux
 }

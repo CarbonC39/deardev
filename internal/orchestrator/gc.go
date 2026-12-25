@@ -65,6 +65,11 @@ func (o *Orchestrator) GC(ctx context.Context, dryRun bool) (*ipc.GCResponse, er
 			errs = append(errs, fmt.Errorf("collect task %s: %w", task.ID, err))
 		}
 	}
+	if !dryRun && ctx.Err() == nil {
+		if _, err := o.store.PruneMX(ctx, cutoff); err != nil {
+			errs = append(errs, fmt.Errorf("prune standalone Matrix records: %w", err))
+		}
+	}
 	verb := "Removed"
 	if dryRun {
 		verb = "Would remove"

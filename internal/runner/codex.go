@@ -53,6 +53,14 @@ func (r *CodexRunner) Name() string {
 	return "codex"
 }
 
+// CheckAvailable verifies that the configured codex binary can be located.
+func (r *CodexRunner) CheckAvailable() error {
+	if _, err := exec.LookPath(r.opts.Bin); err != nil {
+		return fmt.Errorf("codex binary %q not found: %w", r.opts.Bin, err)
+	}
+	return nil
+}
+
 // Start launches a new non-interactive codex exec session, passing Prompt via stdin.
 func (r *CodexRunner) Start(ctx context.Context, req RunRequest) (*RunningProcess, error) {
 	if strings.TrimSpace(req.Prompt) == "" {

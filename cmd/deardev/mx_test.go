@@ -22,11 +22,21 @@ func stubMX(t *testing.T, fn func(context.Context, *ipc.Client, ipc.MXRequest) (
 	t.Cleanup(func() { callMX = prev })
 }
 
+func stubMXWatch(t *testing.T, fn func(context.Context, *ipc.Client, ipc.MXRequest, func(ipc.MXMessage) error) error) {
+	t.Helper()
+	prev := callMXWatch
+	callMXWatch = fn
+	t.Cleanup(func() { callMXWatch = prev })
+}
+
 func clearMXTaskEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("DEARDEV_TASK_ID", "")
 	t.Setenv("DEARDEV_TASK_TOKEN", "")
 	t.Setenv("DEARDEV_CONNECTION", "")
+	t.Setenv("DEARDEV_SESSION_KEY", "")
+	t.Setenv("CODEX_THREAD_ID", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("DEARDEV_SOCKET", filepath.Join(t.TempDir(), "mx-test.sock"))
 }
 
@@ -71,15 +81,25 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := runCLI("", "mx", "connect", "--codex"); err == nil {
+		t.Fatal("expected error when --codex is used without CODEX_THREAD_ID")
+	}
 	t.Setenv("CODEX_THREAD_ID", "thread-42")
-	out, stderr, err = runCLI("", "mx", "connect", "--codex")
+	out, stderr, err = runCLI("", "mx", "connect", "--codex", "Investigating", "auth")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out != "conn-1\n" || !strings.Contains(stderr, "mode: inbox") {
 		t.Fatalf("codex fallback stdout %q stderr %q", out, stderr)
 	}
-	wantCodex := ipc.MXRequest{Action: "connect", Agent: "codex", SessionID: "thread-42", Directory: cwd}
+	wantCodex := ipc.MXRequest{
+		Action:     "connect",
+		SessionKey: "codex:thread-42",
+		Agent:      "codex",
+		SessionID:  "thread-42",
+		Directory:  cwd,
+		Message:    "Investigating auth",
+	}
 	if got[2] != wantCodex {
 		t.Fatalf("codex connect req %+v, want %+v", got[2], wantCodex)
 	}
@@ -279,8 +299,16 @@ func TestMXManagedTaskNeverDowngrades(t *testing.T) {
 
 	t.Setenv("DEARDEV_TASK_ID", "agent-task")
 	t.Setenv("DEARDEV_TASK_TOKEN", "agent-token")
+	for _, args := range [][]string{{"mx", "connect"}, {"mx", "inbox"}, {"mx", "watch"}, {"mx", "disconnect"}} {
+		if _, _, err := runCLI("", args...); err == nil || !strings.Contains(err.Error(), "standalone mode") {
+			t.Fatalf("%v should fail clearly in managed mode, got err=%v", args, err)
+		}
+	}
 	if _, _, err := runCLI("", "mx", "send", "--connection", "conn-1", "hi"); err == nil {
 		t.Fatal("expected error when --connection is passed in managed mode")
+	}
+	if _, _, err := runCLI("", "mx", "send", "--session-key", "sk-1", "hi"); err == nil {
+		t.Fatal("expected error when --session-key is passed in managed mode")
 	}
 	if _, _, err := runCLI("", "mx", "ask", "--timeout", "1m", "hi"); err == nil {
 		t.Fatal("expected error when --timeout is passed in managed mode")
@@ -294,4 +322,84 @@ func TestMXManagedTaskNeverDowngrades(t *testing.T) {
 		t.Fatalf("managed --json stdout %q err %v", out, err)
 	}
 	getCLIRequest[ipc.ToolMXMessageRequest](t, calls, "/tool/mx/send")
+}
+
+func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
+	clearMXTaskEnv(t)
+	var got []ipc.MXRequest
+	stubMX(t, func(ctx context.Context, client *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+		got = append(got, req)
+		if req.AckSeq > 0 {
+			return &ipc.MXResponse{ConnectionID: "c1", Acked: 2}, nil
+		}
+		return &ipc.MXResponse{
+			ConnectionID: "c1",
+			Messages:     []string{"line1\nline2", "second"},
+			Items: []ipc.MXMessage{
+				{Seq: 1, Body: "line1\nline2"},
+				{Seq: 2, Body: "second"},
+			},
+		}, nil
+	})
+	var watchReq ipc.MXRequest
+	stubMXWatch(t, func(ctx context.Context, client *ipc.Client, req ipc.MXRequest, onMessage func(ipc.MXMessage) error) error {
+		watchReq = req
+		if err := onMessage(ipc.MXMessage{Seq: 5, Sender: "@alice:test", Body: "ping"}); err != nil {
+			return err
+		}
+		return onMessage(ipc.MXMessage{Seq: 6, Sender: "@alice:test", Body: "pong"})
+	})
+
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-99")
+	out, _, err := runCLI("", "mx", "inbox", "--peek", "--after", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "line1\nline2\n---\nsecond\n" {
+		t.Fatalf("multiline inbox stdout = %q", out)
+	}
+	if want := (ipc.MXRequest{Action: "inbox", SessionKey: "agy:conv-99", AutoSessionKey: true, Peek: true, AfterSeq: 1}); got[0] != want {
+		t.Fatalf("peek req = %+v, want %+v", got[0], want)
+	}
+
+	if _, _, err := runCLI("", "mx", "inbox", "--ack", "2", "--peek"); err == nil {
+		t.Fatal("expected error combining --ack and --peek")
+	}
+	if _, _, err := runCLI("", "mx", "inbox", "--timeout", "1m"); err == nil {
+		t.Fatal("expected error passing --timeout without --wait")
+	}
+	out, _, err = runCLI("", "mx", "inbox", "--ack", "2")
+	if err != nil || out != "" {
+		t.Fatalf("ack stdout=%q err=%v", out, err)
+	}
+	if got[1].AckSeq != 2 {
+		t.Fatalf("ack req = %+v", got[1])
+	}
+
+	out, _, err = runCLI("", "mx", "inbox", "--wait", "--timeout", "10s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[2].Wait || got[2].Timeout != 10*time.Second {
+		t.Fatalf("wait req = %+v", got[2])
+	}
+
+	out, _, err = runCLI("", "mx", "watch", "--after", "4", "--auto-ack", "--timeout", "5s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("watch NDJSON lines = %q", out)
+	}
+	var m1, m2 ipc.MXMessage
+	if err := json.Unmarshal([]byte(lines[0]), &m1); err != nil || m1.Seq != 5 || m1.Body != "ping" {
+		t.Fatalf("line 1 = %q err=%v", lines[0], err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &m2); err != nil || m2.Seq != 6 || m2.Body != "pong" {
+		t.Fatalf("line 2 = %q err=%v", lines[1], err)
+	}
+	if want := (ipc.MXRequest{Action: "watch", SessionKey: "agy:conv-99", AutoSessionKey: true, AfterSeq: 4, AutoAck: true, Timeout: 5 * time.Second}); watchReq != want {
+		t.Fatalf("watch req = %+v, want %+v", watchReq, want)
+	}
 }

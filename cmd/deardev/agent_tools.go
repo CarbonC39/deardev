@@ -54,6 +54,32 @@ func mxConnectionID(flagVal string) string {
 	return strings.TrimSpace(os.Getenv("DEARDEV_CONNECTION"))
 }
 
+func autoMXSessionKey() string {
+	if v := strings.TrimSpace(os.Getenv("DEARDEV_SESSION_KEY")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); v != "" {
+		return "codex:" + v
+	}
+	if v := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")); v != "" {
+		return "agy:" + v
+	}
+	return ""
+}
+
+func resolveMXTarget(connFlag, sessionKeyFlag string) (connID, sessionKey string, autoSession bool) {
+	if id := mxConnectionID(connFlag); id != "" {
+		return id, "", false
+	}
+	if key := strings.TrimSpace(sessionKeyFlag); key != "" {
+		return "", key, false
+	}
+	if key := autoMXSessionKey(); key != "" {
+		return "", key, true
+	}
+	return "", "", false
+}
+
 func readMXMessage(cmd *cobra.Command, args []string) (string, error) {
 	if len(args) == 1 && args[0] == "-" {
 		body, err := io.ReadAll(cmd.InOrStdin())
@@ -75,6 +101,10 @@ var callMX = func(ctx context.Context, client *ipc.Client, req ipc.MXRequest) (*
 	return client.MX(ctx, req)
 }
 
+var callMXWatch = func(ctx context.Context, client *ipc.Client, req ipc.MXRequest, onMessage func(ipc.MXMessage) error) error {
+	return client.MXWatch(ctx, req, onMessage)
+}
+
 func newMXCmd() *cobra.Command {
 	var asJSON bool
 	mx := &cobra.Command{
@@ -82,29 +112,49 @@ func newMXCmd() *cobra.Command {
 		Short: "Communicate over Matrix (managed task thread or standalone connection)",
 		Long: "When DEARDEV_TASK_ID or DEARDEV_TASK_TOKEN is set, send/ask/done stay in managed task mode " +
 			"and post to the current task's Matrix thread without falling back to standalone mode.\n" +
-			"Outside a managed task, connect/inbox/send/ask/done/disconnect talk to the daemon for standalone " +
-			"Matrix messaging (24h binding; no task or git repository required). inbox does not auto-wake an agent.",
+			"Outside a managed task, connect/inbox/watch/send/ask/done/disconnect talk to the daemon for standalone " +
+			"Matrix messaging (24h binding; no task or git repository required).",
 	}
 	mx.PersistentFlags().BoolVar(&asJSON, "json", false, "output response as JSON")
 
 	var codex bool
+	var connectSessionKey string
 	connectCmd := &cobra.Command{
-		Use:   "connect",
+		Use:   "connect [message... | -]",
 		Short: "Create a standalone Matrix connection (valid for 24h)",
-		Args:  cobra.NoArgs,
+		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasManagedTaskEnv() {
+				return errors.New("mx connect is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
 			client, err := daemonClient()
 			if err != nil {
 				return err
 			}
 			req := ipc.MXRequest{Action: "connect"}
+			if len(args) > 0 {
+				msg, err := readMXMessage(cmd, args)
+				if err != nil {
+					return err
+				}
+				req.Message = msg
+			}
+			if key := strings.TrimSpace(connectSessionKey); key != "" {
+				req.SessionKey = key
+			} else if key := autoMXSessionKey(); key != "" {
+				req.SessionKey = key
+			}
 			if codex {
+				sid := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
+				if sid == "" {
+					return errors.New("CODEX_THREAD_ID is required when using --codex")
+				}
 				cwd, err := os.Getwd()
 				if err != nil {
 					return err
 				}
 				req.Agent = "codex"
-				req.SessionID = os.Getenv("CODEX_THREAD_ID")
+				req.SessionID = sid
 				req.Directory = cwd
 			}
 			resp, err := callMX(cmd.Context(), client, req)
@@ -117,67 +167,182 @@ func newMXCmd() *cobra.Command {
 			if resp != nil {
 				fmt.Fprintln(cmd.OutOrStdout(), resp.ConnectionID)
 				if resp.Mode != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "mode: %s (valid for 24h)\n", resp.Mode)
+					if resp.SessionKey != "" {
+						fmt.Fprintf(cmd.ErrOrStderr(), "mode: %s (valid for 24h; session-key: %s)\n", resp.Mode, resp.SessionKey)
+					} else {
+						fmt.Fprintf(cmd.ErrOrStderr(), "mode: %s (valid for 24h)\n", resp.Mode)
+					}
 				}
 			}
 			return nil
 		},
 	}
 	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (no resume; falls back to inbox)")
+	connectCmd.Flags().StringVar(&connectSessionKey, "session-key", "", "logical session key for automatic connection lookup (auto-detected when available)")
 	mx.AddCommand(connectCmd)
 
-	var inboxConn string
+	var inboxConn, inboxSessionKey string
+	var inboxPeek, inboxWait bool
+	var inboxAck, inboxAfter int64
+	var inboxTimeout time.Duration
 	inboxCmd := &cobra.Command{
 		Use:   "inbox",
-		Short: "Read and consume unread replies for a standalone Matrix connection",
+		Short: "Read, wait for, or acknowledge unread replies for a standalone Matrix connection",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			connID := mxConnectionID(inboxConn)
-			if connID == "" {
-				return errors.New("connection ID is required (pass --connection or set DEARDEV_CONNECTION)")
+			if hasManagedTaskEnv() {
+				return errors.New("mx inbox is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			connID, sessionKey, autoKey := resolveMXTarget(inboxConn, inboxSessionKey)
+			if connID == "" && sessionKey == "" {
+				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
+			}
+			if inboxAck < 0 || inboxAfter < 0 {
+				return errors.New("sequence number must be non-negative")
+			}
+			if inboxAck > 0 && (inboxPeek || inboxWait) {
+				return errors.New("--ack cannot be combined with --peek or --wait")
+			}
+			if cmd.Flags().Changed("timeout") && !inboxWait {
+				return errors.New("--timeout requires --wait")
+			}
+			if inboxWait && inboxTimeout <= 0 {
+				return errors.New("--timeout must be positive")
 			}
 			client, err := daemonClient()
 			if err != nil {
 				return err
 			}
-			resp, err := callMX(cmd.Context(), client, ipc.MXRequest{
-				Action:       "inbox",
-				ConnectionID: connID,
-			})
+			req := ipc.MXRequest{
+				Action:         "inbox",
+				ConnectionID:   connID,
+				SessionKey:     sessionKey,
+				AutoSessionKey: autoKey,
+				Peek:           inboxPeek,
+				Wait:           inboxWait,
+				AckSeq:         inboxAck,
+				AfterSeq:       inboxAfter,
+			}
+			ctx := cmd.Context()
+			if inboxWait {
+				req.Timeout = inboxTimeout
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, inboxTimeout+5*time.Second)
+				defer cancel()
+			}
+			resp, err := callMX(ctx, client, req)
 			if err != nil {
 				return err
 			}
 			if asJSON {
 				return writeMXJSON(cmd.OutOrStdout(), resp)
 			}
-			if resp != nil {
-				for _, msg := range resp.Messages {
-					fmt.Fprintln(cmd.OutOrStdout(), msg)
+			if resp != nil && inboxAck == 0 && len(resp.Messages) > 0 {
+				hasMultiline := false
+				if len(resp.Messages) > 1 {
+					for _, msg := range resp.Messages {
+						if strings.Contains(msg, "\n") {
+							hasMultiline = true
+							break
+						}
+					}
+				}
+				if hasMultiline {
+					fmt.Fprintln(cmd.OutOrStdout(), strings.Join(resp.Messages, "\n---\n"))
+				} else {
+					for _, msg := range resp.Messages {
+						fmt.Fprintln(cmd.OutOrStdout(), msg)
+					}
 				}
 			}
 			return nil
 		},
 	}
 	inboxCmd.Flags().StringVar(&inboxConn, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+	inboxCmd.Flags().StringVar(&inboxSessionKey, "session-key", "", "session key to resolve an active standalone connection")
+	inboxCmd.Flags().BoolVar(&inboxPeek, "peek", false, "read unread messages without consuming them")
+	inboxCmd.Flags().Int64Var(&inboxAck, "ack", 0, "acknowledge and consume unread messages up to this sequence number")
+	inboxCmd.Flags().Int64Var(&inboxAfter, "after", 0, "only return unread messages with sequence greater than this value (with --peek)")
+	inboxCmd.Flags().BoolVar(&inboxWait, "wait", false, "block until at least one unread reply arrives")
+	inboxCmd.Flags().DurationVar(&inboxTimeout, "timeout", 30*time.Minute, "how long to wait when --wait is set")
 	mx.AddCommand(inboxCmd)
 
-	var disconnectConn string
+	var watchConn, watchSessionKey string
+	var watchAfter int64
+	var watchAutoAck bool
+	var watchTimeout time.Duration
+	watchCmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Stream incoming replies for a standalone Matrix connection as NDJSON",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasManagedTaskEnv() {
+				return errors.New("mx watch is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			connID, sessionKey, autoKey := resolveMXTarget(watchConn, watchSessionKey)
+			if connID == "" && sessionKey == "" {
+				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
+			}
+			if watchAfter < 0 {
+				return errors.New("--after must be non-negative")
+			}
+			if watchTimeout < 0 {
+				return errors.New("--timeout must be non-negative")
+			}
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			req := ipc.MXRequest{
+				Action:         "watch",
+				ConnectionID:   connID,
+				SessionKey:     sessionKey,
+				AutoSessionKey: autoKey,
+				AfterSeq:       watchAfter,
+				AutoAck:        watchAutoAck,
+				Timeout:        watchTimeout,
+			}
+			ctx := cmd.Context()
+			if watchTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, watchTimeout+5*time.Second)
+				defer cancel()
+			}
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			return callMXWatch(ctx, client, req, func(msg ipc.MXMessage) error {
+				return enc.Encode(msg)
+			})
+		},
+	}
+	watchCmd.Flags().StringVar(&watchConn, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+	watchCmd.Flags().StringVar(&watchSessionKey, "session-key", "", "session key to resolve an active standalone connection")
+	watchCmd.Flags().Int64Var(&watchAfter, "after", 0, "only stream messages with sequence greater than this value")
+	watchCmd.Flags().BoolVar(&watchAutoAck, "auto-ack", false, "consume each message automatically as it is streamed")
+	watchCmd.Flags().DurationVar(&watchTimeout, "timeout", 0, "optional maximum duration to watch (0 waits until closed)")
+	mx.AddCommand(watchCmd)
+
+	var disconnectConn, disconnectSessionKey string
 	disconnectCmd := &cobra.Command{
 		Use:   "disconnect",
 		Short: "Close a standalone Matrix connection",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			connID := mxConnectionID(disconnectConn)
-			if connID == "" {
-				return errors.New("connection ID is required (pass --connection or set DEARDEV_CONNECTION)")
+			if hasManagedTaskEnv() {
+				return errors.New("mx disconnect is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			connID, sessionKey, autoKey := resolveMXTarget(disconnectConn, disconnectSessionKey)
+			if connID == "" && sessionKey == "" {
+				return errors.New("connection ID or session key is required (pass --connection, --session-key, or set DEARDEV_CONNECTION)")
 			}
 			client, err := daemonClient()
 			if err != nil {
 				return err
 			}
 			resp, err := callMX(cmd.Context(), client, ipc.MXRequest{
-				Action:       "disconnect",
-				ConnectionID: connID,
+				Action:         "disconnect",
+				ConnectionID:   connID,
+				SessionKey:     sessionKey,
+				AutoSessionKey: autoKey,
 			})
 			if err != nil {
 				return err
@@ -189,6 +354,7 @@ func newMXCmd() *cobra.Command {
 		},
 	}
 	disconnectCmd.Flags().StringVar(&disconnectConn, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+	disconnectCmd.Flags().StringVar(&disconnectSessionKey, "session-key", "", "session key to resolve an active standalone connection")
 	mx.AddCommand(disconnectCmd)
 
 	for _, tool := range []struct {
@@ -199,7 +365,7 @@ func newMXCmd() *cobra.Command {
 		{"ask", "Ask the user a question on Matrix and wait for a reply", (*ipc.Client).ToolMXAsk},
 		{"done", "Notify the user of completion (and close standalone binding if any)", (*ipc.Client).ToolMXDone},
 	} {
-		var connFlag string
+		var connFlag, sessionKeyFlag string
 		var timeout time.Duration
 		sub := &cobra.Command{
 			Use:   tool.name + " <message... | ->",
@@ -213,6 +379,9 @@ func newMXCmd() *cobra.Command {
 				if hasManagedTaskEnv() {
 					if cmd.Flags().Changed("connection") {
 						return errors.New("--connection is only supported in standalone mode")
+					}
+					if cmd.Flags().Changed("session-key") {
+						return errors.New("--session-key is only supported in standalone mode")
 					}
 					if tool.name == "ask" && cmd.Flags().Changed("timeout") {
 						return errors.New("--timeout is only supported in standalone mode")
@@ -235,10 +404,13 @@ func newMXCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				connID, sessionKey, autoKey := resolveMXTarget(connFlag, sessionKeyFlag)
 				req := ipc.MXRequest{
-					Action:       tool.name,
-					ConnectionID: mxConnectionID(connFlag),
-					Message:      message,
+					Action:         tool.name,
+					ConnectionID:   connID,
+					SessionKey:     sessionKey,
+					AutoSessionKey: autoKey,
+					Message:        message,
 				}
 				ctx := cmd.Context()
 				if tool.name == "ask" {
@@ -268,6 +440,7 @@ func newMXCmd() *cobra.Command {
 			},
 		}
 		sub.Flags().StringVar(&connFlag, "connection", "", "standalone connection ID (defaults to DEARDEV_CONNECTION)")
+		sub.Flags().StringVar(&sessionKeyFlag, "session-key", "", "session key to resolve an active standalone connection")
 		if tool.name == "ask" {
 			sub.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "how long to wait for a reply in standalone mode")
 		}
