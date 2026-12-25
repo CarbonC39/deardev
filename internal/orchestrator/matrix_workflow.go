@@ -30,7 +30,7 @@ func (o *Orchestrator) ensureTaskThread(ctx context.Context, t *store.Task) erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	heading := "📋 任务 " + taskTag(t)
+	heading := "📋 Task " + taskTag(t)
 	summary := truncateString(strings.TrimSpace(t.IssueTitle), 140)
 	agentMeta := t.Agent
 	if t.Model != "" {
@@ -60,7 +60,7 @@ func (o *Orchestrator) ensureTaskThread(ctx context.Context, t *store.Task) erro
 		fmt.Fprintf(&plain, "\n🔗 %s: %s", label, t.IssueURL)
 		html.WriteString("<br>🔗 " + matrix.FormatLink(t.IssueURL, label))
 	}
-	const hint = "💬 打开此 Thread 即可查看进度并直接回复对话"
+	const hint = "💬 Open this thread to follow progress and reply directly"
 	plain.WriteString("\n" + hint)
 	html.WriteString("<br><em>" + matrix.EscapeHTML(hint) + "</em>")
 	event, err := o.matrix.SendHTML(ctx, plain.String(), html.String())
@@ -236,8 +236,8 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 		return fmt.Errorf("created %s but could not record the result: %w", target, err)
 	}
 	var plain, html strings.Builder
-	fmt.Fprintf(&plain, "📌 已创建 %s：%s", target, cmd.Title)
-	fmt.Fprintf(&html, "📌 <strong>已创建</strong> <code>%s</code>：%s", matrix.EscapeHTML(target), matrix.EscapeHTML(cmd.Title))
+	fmt.Fprintf(&plain, "📌 Created %s: %s", target, cmd.Title)
+	fmt.Fprintf(&html, "📌 <strong>Created</strong> <code>%s</code>: %s", matrix.EscapeHTML(target), matrix.EscapeHTML(cmd.Title))
 	if issue.HTMLURL != "" {
 		fmt.Fprintf(&plain, "\n🔗 %s", issue.HTMLURL)
 		fmt.Fprintf(&html, "<br>🔗 %s", matrix.FormatLink(issue.HTMLURL, issue.HTMLURL))
@@ -247,11 +247,11 @@ func (o *Orchestrator) handleMatrixIssue(ctx context.Context, msg matrix.Incomin
 		if err == nil {
 			return o.store.SetKV(context.WithoutCancel(ctx), key, "dispatched:"+target)
 		}
-		plain.WriteString("\n⚠️ 自动启动失败：" + err.Error())
-		html.WriteString("<br>⚠️ 自动启动失败：" + matrix.EscapeHTML(err.Error()))
+		plain.WriteString("\n⚠️ Auto-start failed: " + err.Error())
+		html.WriteString("<br>⚠️ Auto-start failed: " + matrix.EscapeHTML(err.Error()))
 	}
-	plain.WriteString("\n回复 !run 即可启动 Agent。")
-	html.WriteString("<br>回复 <code>!run</code> 即可启动 Agent。")
+	plain.WriteString("\nReply with !run to start an agent.")
+	html.WriteString("<br>Reply with <code>!run</code> to start an agent.")
 	if task != nil {
 		event, err := o.matrix.SendInThread(ctx, task.MatrixThreadID, msg.EventID, plain.String(), html.String())
 		if err != nil {

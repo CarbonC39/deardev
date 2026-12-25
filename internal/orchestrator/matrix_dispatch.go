@@ -164,8 +164,8 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		reply(plain, html)
 	case matrix.CmdUnknown:
 		reaction = "❌"
-		reply("⚠️ "+cmd.Error+"\n发送 !help 查看可用指令。",
-			"⚠️ "+matrix.EscapeHTML(cmd.Error)+"<br>发送 "+matrix.FormatCode("!help")+" 查看可用指令。")
+		reply("⚠️ "+cmd.Error+"\nSend !help to see available commands.",
+			"⚠️ "+matrix.EscapeHTML(cmd.Error)+"<br>Send "+matrix.FormatCode("!help")+" to see available commands.")
 	case matrix.CmdStatus:
 		var status *ipc.StatusResponse
 		status, err = o.Status(ctx)
@@ -205,9 +205,9 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		if err == nil {
 			body := strings.Join(logs.Lines, "\n")
 			if body == "" {
-				body = "（日志为空）"
+				body = "(empty log)"
 			}
-			header := "📜 日志 · " + taskTag(task)
+			header := "📜 Logs · " + taskTag(task)
 			reply(header+"\n"+body, matrix.FormatBold(header)+matrix.FormatPre(body))
 		}
 	case matrix.CmdSteer:

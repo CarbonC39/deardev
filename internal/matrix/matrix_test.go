@@ -885,7 +885,7 @@ func TestRenderMarkdownHTMLRegressions(t *testing.T) {
 
 func TestHelpTextAndFormatters(t *testing.T) {
 	plain, htmlBody := HelpText()
-	for _, want := range []string{"在任务 Thread 中直接回复文字即可继续对话", "!new", "!steer", "!fresh", "!clean", "!shutdown"} {
+	for _, want := range []string{"Reply directly in a task thread to continue the conversation", "!new", "!steer", "!fresh", "!clean", "!shutdown"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpText plain missing %q:\n%s", want, plain)
 		}

@@ -303,7 +303,7 @@ func isInteger(s string) bool {
 
 func parseSteer(raw, rest, body string, hasSep, inTaskContext bool) Command {
 	if inTaskContext {
-		// In a task thread, `!steer 不要改数据库` works directly without `--` or `<id>`.
+		// In a task thread, `!steer keep the database schema` works directly without `--` or `<id>`.
 		if hasSep {
 			target, extra := cutWord(rest)
 			if extra != "" || strings.HasPrefix(target, "-") {
@@ -509,46 +509,46 @@ func HelpText() (plain string, htmlBody string) {
 		items []item
 	}{
 		{
-			title: "启动任务",
+			title: "Start tasks",
 			items: []item{
-				{"!new <repo> [-a <agent>] [-m <model>] [--auto-shutdown] <目标>", "新建自由任务（无需 Issue）；也支持 !new <repo> [agent] [model] -- <目标>"},
-				{"!run <repo#issue|URL> [agent] [model] [--auto-shutdown] [-- <补充>]", "执行 Forgejo Issue 或评论"},
-				{"!issue <repo> [--run] <标题> [-- <正文>]", "创建 Forgejo Issue（加 --run 立即开跑）"},
+				{"!new <repo> [-a <agent>] [-m <model>] [--auto-shutdown] <goal>", "Start a freeform task without an issue; also supports !new <repo> [agent] [model] -- <goal>"},
+				{"!run <repo#issue|URL> [agent] [model] [--auto-shutdown] [-- <note>]", "Run a Forgejo issue or comment"},
+				{"!issue <repo> [--run] <title> [-- <body>]", "Create a Forgejo issue (add --run to dispatch immediately)"},
 			},
 		},
 		{
-			title: "查看与对话",
+			title: "Inspect & guide",
 			items: []item{
-				{"!status", "查看运行中 / 等待回复 / 最近任务及关机状态（别名 !ps）"},
-				{"!task [id]", "查看任务详情"},
-				{"!logs [id] [N]", "查看最近 N 行日志（默认 20，上限 200）"},
-				{"!steer [id] [-- <指示>]", "打断当前轮次并按新指示继续（Thread 内直接 !steer <指示>）"},
-				{"!fresh [id] [--agent <a>] [--model <m>] [-- <指示>]", "在现有 worktree 中新开 Agent 会话"},
+				{"!status", "Show running, waiting, and recent tasks plus power status (alias !ps)"},
+				{"!task [id]", "Show task details"},
+				{"!logs [id] [N]", "Show the last N log lines (default 20, max 200)"},
+				{"!steer [id] [-- <note>]", "Interrupt the current turn and continue with new guidance (in-thread: !steer <note>)"},
+				{"!fresh [id] [--agent <a>] [--model <m>] [-- <note>]", "Start a fresh agent session in the existing worktree"},
 			},
 		},
 		{
-			title: "控制与运维",
+			title: "Control & maintenance",
 			items: []item{
-				{"!stop [id]", "停止任务（保留 worktree 与会话）"},
-				{"!clean [id]", "清理本地 worktree 与任务产物（别名 !cleanup）"},
-				{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "检查空闲状态并关机，或预约任务完成后关机"},
-				{"!help", "显示本帮助"},
+				{"!stop [id]", "Stop a task while keeping its worktree and session"},
+				{"!clean [id]", "Remove the local worktree and task artifacts (alias !cleanup)"},
+				{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check idle status and shut down, or arm shutdown after tasks finish"},
+				{"!help", "Show this help"},
 			},
 		},
 	}
 
-	const intro = "在任务 Thread 中直接回复文字即可继续对话，无需 `!` 前缀。"
-	const tip = "提示：支持短 ID（3 或 #3）；在任务 Thread/回复内可省略 [id]。!new 指定 agent 请用 -a <agent> 或 -- 分隔符，避免目标首词被误识别为 agent。"
+	const intro = "Reply directly in a task thread to continue the conversation without a `!` prefix."
+	const tip = "Tip: short IDs (3 or #3) are supported, and [id] can be omitted inside a task thread or reply. For !new, use -a <agent> or -- so the first word of your goal is not parsed as an agent."
 
 	var p, h strings.Builder
-	p.WriteString("deardev 指令速查\n")
+	p.WriteString("deardev command reference\n")
 	p.WriteString(intro + "\n")
-	h.WriteString("<strong>deardev 指令速查</strong><p>")
+	h.WriteString("<strong>deardev command reference</strong><p>")
 	h.WriteString(EscapeHTML(intro))
 	h.WriteString("</p>")
 
 	for _, sec := range sections {
-		fmt.Fprintf(&p, "\n%s：\n", sec.title)
+		fmt.Fprintf(&p, "\n%s:\n", sec.title)
 		fmt.Fprintf(&h, "<h5>%s</h5><ul>", EscapeHTML(sec.title))
 		for _, it := range sec.items {
 			fmt.Fprintf(&p, "  %s — %s\n", it.usage, it.desc)

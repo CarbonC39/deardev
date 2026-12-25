@@ -42,7 +42,7 @@ func TestProminentCardHints(t *testing.T) {
 	o := &Orchestrator{matrix: matrix.NewClient("", "", "", []string{"@alice:matrix.test"})}
 	task := &store.Task{ID: "test-1", ShortID: 1}
 	qp, qh := o.prominentCard("❓", "Question from the agent", task, "Which **option**?")
-	if !strings.Contains(qp, "直接在此 Thread 回复即可继续") || !strings.Contains(qh, "直接在此 Thread 回复即可继续") ||
+	if !strings.Contains(qp, "Reply directly in this thread to continue") || !strings.Contains(qh, "Reply directly in this thread to continue") ||
 		!strings.Contains(qh, "https://matrix.to/#/@alice:matrix.test") {
 		t.Fatalf("unexpected question card:\n%s\n%s", qp, qh)
 	}
@@ -63,7 +63,7 @@ func TestStatusAndTaskDetailFormatting(t *testing.T) {
 		ShutdownRemainingSec: 45,
 	}
 	sp, sh := formatStatusMessage(st)
-	for _, want := range []string{"运行中 (Running)", "等待回复 (Waiting)", "最近任务 (Recent)", "电源守卫 (Power)", "45s", "Fix login", "Need API spec"} {
+	for _, want := range []string{"Running", "Waiting", "Recent", "Power", "45s", "Fix login", "Need API spec"} {
 		if !strings.Contains(sp, want) || !strings.Contains(sh, want) {
 			t.Errorf("status message missing %q:\nplain=%s\nhtml=%s", want, sp, sh)
 		}
@@ -78,7 +78,7 @@ func TestStatusAndTaskDetailFormatting(t *testing.T) {
 	if strings.Contains(dp, "#0") || strings.Contains(dh, "#0") {
 		t.Fatalf("freeform task detail must not render #0:\n%s\n%s", dp, dh)
 	}
-	if !strings.Contains(dp, "自由任务") || !strings.Contains(dp, "codex / gpt-5") {
+	if !strings.Contains(dp, "freeform") || !strings.Contains(dp, "codex / gpt-5") {
 		t.Fatalf("unexpected freeform task detail:\n%s", dp)
 	}
 }
