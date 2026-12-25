@@ -58,33 +58,43 @@ deardev mx done "Implemented retry backoff and added unit tests (`go test ./...`
 
 ### Standalone Commands
 
-Pass the connection ID across shell invocations with `--connection <id>` or
-`export DEARDEV_CONNECTION=<id>`.
+Pass the binding across shell invocations with `--connection <id>`,
+`export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (when
+`CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is present, `deardev mx`
+auto-binds and resolves the session key automatically).
 
-- **`deardev mx connect [--codex] [--json]`** — Creates a 24h binding and prints
-  only the copyable connection ID to stdout (mode hint goes to stderr). Defaults
-  to `inbox` mode. With `--codex`, sends `agent=codex`, `session_id=$CODEX_THREAD_ID`,
-  and `directory=$PWD` to request native Codex queue delivery (no resume; falls
-  back to `inbox` on failure).
-- **`deardev mx inbox [--connection <id>] [--json]`** — Consumes and prints
-  unread replies (one per line in plain mode, empty stdout if none). **`inbox`
-  does not auto-wake an agent**; poll explicitly when checking for replies.
-- **`deardev mx send <message | -> [--connection <id>] [--json]`** — Sends an
-  update; works one-off without a connection ID.
-- **`deardev mx ask <question | -> [--connection <id>] [--timeout 30m] [--json]`** —
-  Works one-off without a connection ID. Waits for a direct reply to the question for up to `--timeout` (default `30m`);
-  in plain mode, stdout contains **only** the answer.
-- **`deardev mx done <summary | -> [--connection <id>] [--json]`** — Works
-  one-off without a connection ID. Sends the completion notification and closes
-  the binding when one is provided.
-- **`deardev mx disconnect [--connection <id>] [--json]`** — Closes the binding
-  without sending a completion message.
+- **`deardev mx connect [message... | -] [--codex] [--session-key <key>] [--json]`** —
+  Creates a 24h binding (optionally attaching an initial Markdown summary to the
+  root card) and prints only the copyable connection ID to stdout (mode/session-key
+  hint goes to stderr). Defaults to `inbox` mode. With `--codex`, validates the
+  `codex` runner and binds `CODEX_THREAD_ID` + `$PWD` for native queue delivery
+  (falls back to `inbox` if queueing fails).
+- **`deardev mx inbox [--connection <id> | --session-key <key>] [--peek] [--after <seq>] [--ack <seq>] [--wait --timeout 30m] [--json]`** —
+  Reads unread replies (consuming them by default). Use `--peek` + `--ack <seq>`
+  for at-least-once delivery, or `--wait` to block until a reply arrives.
+- **`deardev mx watch [--connection <id> | --session-key <key>] [--after <seq>] [--auto-ack] [--timeout <dur>]`** —
+  Streams unread and arriving replies as NDJSON lines (`seq`, `event_id`,
+  `sender`, `body`, `received_at`) until the connection closes or times out.
+- **`deardev mx send <message | -> [--connection <id> | --session-key <key>] [--json]`** —
+  Sends an update; works one-off without a connection ID.
+- **`deardev mx ask <question | -> [--connection <id> | --session-key <key>] [--timeout 30m] [--json]`** —
+  Works one-off without a connection ID. Waits for a reply (direct or in-thread)
+  for up to `--timeout` (default `30m`); in plain mode, stdout contains **only**
+  the answer.
+- **`deardev mx done <summary | -> [--connection <id> | --session-key <key>] [--json]`** —
+  Works one-off without a connection ID. Sends the completion notification and
+  closes the binding when one is active.
+- **`deardev mx disconnect [--connection <id> | --session-key <key>] [--json]`** —
+  Closes the binding without sending a completion message (marks the thread root
+  with `🔒`).
 
 ```bash
-# Save the connection ID and pass it across separate shell calls
-CONN=$(deardev mx connect)
+# Save the connection ID (or rely on automatic session-key binding inside Codex/Agy)
+CONN=$(deardev mx connect "Investigating auth timeout")
 deardev mx send --connection "$CONN" "Starting investigation"
-deardev mx inbox --connection "$CONN"                  # pulls & consumes unread (no auto-wake)
+deardev mx inbox --connection "$CONN" --peek --json    # inspect without consuming
+deardev mx inbox --connection "$CONN" --ack 1          # confirm consumed up to seq 1
+deardev mx watch --connection "$CONN" --auto-ack       # stream NDJSON replies live
 ANSWER=$(deardev mx ask --connection "$CONN" --timeout 15m "Deploy now?")
 deardev mx done --connection "$CONN" "Done: $ANSWER"   # notifies and closes binding
 

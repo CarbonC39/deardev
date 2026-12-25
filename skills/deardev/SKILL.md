@@ -21,13 +21,13 @@ Use a running Matrix-enabled daemon. No repository or Git operations are require
 For a one-off notification or question, use `deardev mx send "<text>"` or
 `deardev mx ask "<question>"` directly.
 
-1. Create a 24h binding with `deardev mx connect` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` explicitly to attempt Codex native queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
-2. Because each shell invocation may be isolated, carry the ID across calls with `--connection <id>` or `export DEARDEV_CONNECTION=<id>`.
-3. **`inbox` does not auto-wake you.** Call `deardev mx inbox --connection <id>` to consume unread replies, or use blocking `deardev mx ask --timeout 30m "<question>"` (stdout outputs only the answer).
+1. Create a 24h binding with `deardev mx connect ["short context"]` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` explicitly to attempt Codex native queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
+2. Carry the binding across shell calls with `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (when `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is set, a session key is auto-bound and resolved automatically).
+3. **`inbox` does not auto-wake you on its own.** Call `deardev mx inbox` to consume unread replies, `deardev mx inbox --peek` + `--ack <seq>` for at-least-once delivery, `deardev mx inbox --wait --timeout 30m` to block for the next reply, `deardev mx watch` to stream NDJSON replies (for adapters/extensions), or `deardev mx ask --timeout 30m "<question>"` to ask and wait for an answer (stdout outputs only the answer).
 4. `send`, `ask`, and `done` can also be called one-off without a connection ID. `done` notifies and closes the binding; `disconnect` closes it without a summary. Add `--json` on any `mx` subcommand for structured output.
 
 Check the inbox between milestones and before closing. For a blocking question,
-pass the connection ID to keep it in the thread and wait for a direct reply.
+keep it in the connected thread so the user can reply directly in that thread.
 Continue with the answer in this same turn. A timeout grants no approval.
 
 ## Managed tasks

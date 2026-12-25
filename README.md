@@ -69,18 +69,19 @@ See [skills/deardev/references/cli-reference.md](skills/deardev/references/cli-r
 
 Outside a `deardev`-managed task (when **neither** `DEARDEV_TASK_ID` nor `DEARDEV_TASK_TOKEN` is set), users and independent agents can talk to Matrix through a running daemon with Matrix configured — **no task, managed repo, or git operations required**:
 
-- **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode.
-- **24h binding & passing the ID across shells**: `deardev mx connect` prints a copyable connection ID on stdout (default `inbox` mode). Pass it on later shell calls with `--connection <id>` or `export DEARDEV_CONNECTION=<id>`.
-- **No auto-wake in `inbox` mode**: `inbox` is pull-only — it consumes unread replies without waking an agent. Pass `--codex` to `connect` to request native Codex queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
-- **One-off & blocking calls**: `send`, `ask`, and `done` work with or without a connection ID. `ask --timeout <dur>` (default `30m`) waits for a direct Matrix reply to the question and prints only the answer to stdout. `done` notifies and closes the binding; `disconnect` closes it directly. All `mx` subcommands support `--json`.
+- **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode; standalone-only commands (`connect`, `inbox`, `watch`, `disconnect`) fail clearly.
+- **24h binding & session keys**: `deardev mx connect ["short context"]` prints a copyable connection ID on stdout (default `inbox` mode). Pass it across shells via `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (auto-detected from `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID`).
+- **Consumption & streaming**: `inbox` supports `--peek`, `--ack <seq>`, and blocking `--wait --timeout <dur>`. `deardev mx watch` streams incoming replies as NDJSON (ready for external agent plugins/extensions). Pass `--codex` to `connect` for native Codex queue delivery via `CODEX_THREAD_ID` (falls back to `inbox` on failure).
+- **Clean reactions & one-off calls**: inbound replies are acknowledged with Matrix reactions (`📥` inbox, `👀` live-delivered/watched, `✅` answered, `❌` rejected/expired) instead of noisy text receipts. `send`, `ask`, and `done` also work one-off without a connection ID. All `mx` subcommands support `--json`.
 
 ```bash
-CONN=$(deardev mx connect) || exit 1              # or use connect --codex inside Codex
+CONN=$(deardev mx connect "Debugging auth") || exit 1 # or connect --codex inside Codex
 deardev mx send --connection "$CONN" "Started"
-deardev mx inbox --connection "$CONN"              # consumes unread replies (does not auto-wake)
+deardev mx inbox --connection "$CONN" --peek --json   # inspect unread replies without consuming
+deardev mx watch --connection "$CONN" --auto-ack      # stream NDJSON replies live
 ANSWER=$(deardev mx ask --connection "$CONN" --timeout 30m "Proceed?")
-deardev mx done --connection "$CONN" "Finished"    # notifies and closes binding
-# deardev mx disconnect --connection "$CONN"         # alternative to done
+deardev mx done --connection "$CONN" "Finished"       # notifies and closes binding
+# deardev mx disconnect --connection "$CONN"          # closes binding without summary
 ```
 
 ## Host CLI Overview
