@@ -211,7 +211,13 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			reply(header+"\n"+body, matrix.FormatBold(header)+matrix.FormatPre(body))
 		}
 	case matrix.CmdSteer:
-		reaction = wakeReaction(task != nil && o.tracker.hasActiveExecution(task.ID))
+		active := task != nil && o.tracker.hasActiveExecution(task.ID)
+		if task == nil && cmd.Target != "" {
+			if resolved, rerr := o.resolveTask(ctx, cmd.Target); rerr == nil {
+				active = o.tracker.hasActiveExecution(resolved.ID)
+			}
+		}
+		reaction = wakeReaction(active)
 		action, err = o.SteerTask(ctx, cmd.Target, cmd.Note)
 	case matrix.CmdFresh:
 		reaction = "🚀"

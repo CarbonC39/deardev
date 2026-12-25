@@ -103,7 +103,6 @@ func (o *Orchestrator) executeTask(
 		o.failTask(ctx, t, fmt.Errorf("prepare worktree: %w", err))
 		return
 	}
-	o.notifyTask(ctx, t, "🚀 Started with "+t.Agent, "")
 
 	r, err := o.runners.Get(t.Agent)
 	if err != nil {
