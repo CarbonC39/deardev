@@ -9,6 +9,7 @@ import (
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
 func (o *Orchestrator) notifyMatrix(ctx context.Context, plain, htmlBody string) {
@@ -113,7 +114,7 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 
 // HandleMatrixMessage routes commands and conversational messages from the Matrix sync loop.
 func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
-	if o.routeMX(ctx, msg) || msg.Stale {
+	if o.routeMX(ctx, msg) {
 		return
 	}
 	task, issue, err := o.matrixContext(ctx, msg)
@@ -131,7 +132,41 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		reply("❌ "+err.Error(), "❌ "+matrix.EscapeHTML(err.Error()))
 	}
 	if err != nil {
+		if msg.Stale {
+			return
+		}
 		reportError(err)
+		return
+	}
+	if msg.UnsupportedReason != "" {
+		if task == nil || msg.Stale {
+			return
+		}
+		o.react(ctx, msg.EventID, "⚠️")
+		reply("⚠️ "+msg.UnsupportedReason, "⚠️ "+matrix.EscapeHTML(msg.UnsupportedReason))
+		return
+	}
+	if msg.Stale {
+		if task == nil || msg.IsCommand {
+			return
+		}
+		if msg.EventID != "" {
+			claimed, claimErr := o.store.ClaimKV(ctx, "matrix:stale_ev:"+msg.EventID, task.ID)
+			if claimErr != nil || !claimed {
+				return
+			}
+		}
+		if task.Status != store.StatusWaiting {
+			o.react(ctx, msg.EventID, "❌")
+			reply("Message arrived while deardev was offline and was not delivered; please resend if still needed.", "")
+			return
+		}
+		running := o.tracker.hasActiveExecution(task.ID)
+		if _, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
+			reportError(err)
+			return
+		}
+		o.react(ctx, msg.EventID, wakeReaction(running))
 		return
 	}
 	if !msg.IsCommand {

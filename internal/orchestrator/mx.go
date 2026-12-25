@@ -295,7 +295,22 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if ref == nil {
 		return false, "", "", "", nil
 	}
-	if msg.EventID == "" || strings.TrimSpace(msg.Body) == "" || !slices.Contains(o.matrix.AllowedUsers(), msg.Sender) {
+	if msg.EventID == "" || !slices.Contains(o.matrix.AllowedUsers(), msg.Sender) {
+		return true, "", "", "", nil
+	}
+	if msg.UnsupportedReason != "" {
+		if msg.Stale {
+			return true, "", "", "", nil
+		}
+		root = ref.EventID
+		if ref.Target != "" {
+			if c, cerr := o.store.GetMXConnection(ctx, roomID, ref.Target); cerr == nil {
+				root = c.ThreadID
+			}
+		}
+		return true, root, "⚠️", msg.UnsupportedReason, nil
+	}
+	if strings.TrimSpace(msg.Body) == "" {
 		return true, "", "", "", nil
 	}
 	if msg.IsCommand || strings.HasPrefix(strings.TrimSpace(msg.Body), "!") {
@@ -320,22 +335,21 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if msg.ThreadRootID != "" && msg.ThreadRootID != root {
 		return true, "", "", "", nil
 	}
-	if !msg.ReplyIsFallback && (c.ID != "" || root == msg.ReplyToEventID) {
-		if value, ok := o.mxWaiters.Load(msg.ReplyToEventID); ok {
-			w := value.(*mxWaiter)
-			if w.connectionID == c.ID && w.ctx.Err() == nil {
-				claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, "")
-				if claimed {
-					w.answer <- msg.Body
-					o.mxWaiters.Delete(msg.ReplyToEventID)
-					return true, "", "✅", "", err
-				}
-				return true, "", "", "", err
-			}
+	if w := o.matchMXWaiter(c.ID, root, msg); w != nil {
+		claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, "")
+		if claimed {
+			w.answer <- msg.Body
+			o.mxWaiters.Delete(w.eventID)
+			return true, "", "✅", "", err
 		}
+		return true, "", "", "", err
 	}
 	if c.ID == "" {
-		return true, "", "", "", nil
+		claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, "", "")
+		if !claimed || err != nil {
+			return true, "", "", "", err
+		}
+		return true, root, "❌", "This question has already been answered or timed out.", nil
 	}
 	claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Body)
 	if !claimed {
@@ -346,6 +360,40 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 		return true, root, "👀", "", err
 	}
 	return true, root, "📥", "", nil
+}
+
+func (o *Orchestrator) matchMXWaiter(connectionID, root string, msg matrix.IncomingMessage) *mxWaiter {
+	// 1. Direct match by reply target (works for both explicit replies and thread fallbacks).
+	for _, id := range []string{msg.ReplyToEventID, msg.ThreadRootID} {
+		if id == "" {
+			continue
+		}
+		if value, ok := o.mxWaiters.Load(id); ok {
+			w := value.(*mxWaiter)
+			if w.connectionID == connectionID && w.ctx.Err() == nil {
+				return w
+			}
+		}
+	}
+	// 2. Inside a connected thread, a plain thread reply answers the sole active ask.
+	if connectionID == "" || (msg.ThreadRootID != "" && msg.ThreadRootID != root) {
+		return nil
+	}
+	var sole *mxWaiter
+	count := 0
+	o.mxWaiters.Range(func(_, value any) bool {
+		w := value.(*mxWaiter)
+		if w.connectionID == connectionID && w.ctx.Err() == nil {
+			sole = w
+			count++
+			return count <= 1
+		}
+		return true
+	})
+	if count == 1 {
+		return sole
+	}
+	return nil
 }
 
 func (o *Orchestrator) mxInject(ctx context.Context, c store.MXConnection, message string) bool {

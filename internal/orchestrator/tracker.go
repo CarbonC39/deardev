@@ -416,6 +416,14 @@ func (tr *taskTracker) markAsked(ex *activeExecution, question string) {
 	ex.asked, ex.question = true, question
 }
 
+func (tr *taskTracker) clearAsked(id string, gen uint64) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if ex := tr.entries[id]; ex != nil && ex.gen == gen {
+		ex.asked, ex.question = false, ""
+	}
+}
+
 func (tr *taskTracker) markDoneSent(ex *activeExecution) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()

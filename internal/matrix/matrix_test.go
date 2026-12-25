@@ -347,6 +347,20 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		t.Fatal("plain quote without relation must be ignored")
 	}
 
+	// Unthreaded media is ignored, while threaded media reports UnsupportedReason.
+	unthreadedImg := event.MessageEventContent{MsgType: event.MsgImage, Body: "screenshot.png"}
+	if _, ok := parseIncomingEvent(&unthreadedImg); ok {
+		t.Fatal("unthreaded image must be ignored")
+	}
+	threadedImg := event.MessageEventContent{
+		MsgType:   event.MsgImage,
+		Body:      "screenshot.png",
+		RelatesTo: &event.RelatesTo{Type: event.RelThread, EventID: "$root"},
+	}
+	if got, ok := parseIncomingEvent(&threadedImg); !ok || got.UnsupportedReason == "" || got.ThreadRootID != "$root" {
+		t.Fatalf("unexpected threaded image parse: %+v ok=%v", got, ok)
+	}
+
 	// Rich reply with command strips fallback prefix and marks IsCommand=true.
 	replyCmd := event.MessageEventContent{
 		Body:      "> <@bot:example.com> prev\n> line2\n\n  !steer\n    indented\n",

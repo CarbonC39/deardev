@@ -342,8 +342,10 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
 				if err := injector.Inject(injectCtx, sid, t.WorktreePath, req.Content); err != nil {
-					return nil, fmt.Errorf("live inject for %s: %w", t.ID, err)
+					o.logger.Printf("live inject for %s failed, falling back to queued supplement: %v", t.ID, err)
+					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
+				o.tracker.clearAsked(t.ID, gen)
 				return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t))}, nil
 			}
 		}

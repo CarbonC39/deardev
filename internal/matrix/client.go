@@ -33,15 +33,16 @@ const (
 // IncomingMessage represents a filtered inbound message from the configured ops room
 // (either a !-prefixed command or a conversational reply inside a thread/reply chain).
 type IncomingMessage struct {
-	EventID         string
-	Sender          string
-	Body            string // stripped of Matrix reply fallback `> ...` lines
-	ReplyIsFallback bool
-	ReplyToEventID  string
-	ThreadRootID    string // m.thread root event ID if inside a thread
-	IsCommand       bool   // first non-empty line starts with '!'
-	Stale           bool   // eligible only for independent conversation routing
-	Timestamp       time.Time
+	EventID           string
+	Sender            string
+	Body              string // stripped of Matrix reply fallback `> ...` lines
+	ReplyIsFallback   bool
+	ReplyToEventID    string
+	ThreadRootID      string // m.thread root event ID if inside a thread
+	IsCommand         bool   // first non-empty line starts with '!'
+	Stale             bool   // eligible only for conversation routing
+	UnsupportedReason string // non-empty for unsupported threaded media/attachments
+	Timestamp         time.Time
 }
 
 // Client wraps a mautrix.Client scoped to a single unencrypted ops room.
@@ -400,7 +401,7 @@ func (c *Client) runSyncLoop(
 			return
 		}
 		msg := evt.Content.AsMessage()
-		if msg == nil || msg.MsgType != event.MsgText {
+		if msg == nil {
 			return
 		}
 		parsed, ok := parseIncomingEvent(msg)
@@ -589,6 +590,18 @@ func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) 
 		if replyTo != "" {
 			body = stripReplyFallback(body)
 		}
+	}
+
+	if msg.MsgType != "" && msg.MsgType != event.MsgText {
+		if threadRoot == "" && replyTo == "" {
+			return IncomingMessage{}, false
+		}
+		return IncomingMessage{
+			ReplyToEventID:    replyTo,
+			ReplyIsFallback:   replyTo != "" && threadRoot != "" && msg.RelatesTo.IsFallingBack,
+			ThreadRootID:      threadRoot,
+			UnsupportedReason: "Only text messages are supported here; please send plain text or a link.",
+		}, true
 	}
 
 	isCmd := startsWithCommand(body)

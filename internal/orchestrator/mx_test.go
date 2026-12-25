@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,21 +129,31 @@ func TestMXAskOverIPC(t *testing.T) {
 	if !slices.Equal(question.Mentions.UserIDs, []string{mxTestUser}) {
 		t.Fatalf("mentions = %+v", question.Mentions)
 	}
-	reply := matrix.IncomingMessage{Sender: mxTestUser, EventID: "$fallback", ThreadRootID: question.ID,
-		ReplyToEventID: question.ID, ReplyIsFallback: true, Body: "Ordinary thread message"}
-	o.HandleMatrixMessage(ctx, reply)
-	reply.EventID, reply.ReplyIsFallback, reply.Body = "$answer", false, "Direct answer"
+	// A thread reply (even with ReplyIsFallback=true) answers a one-off ask.
+	reply := matrix.IncomingMessage{Sender: mxTestUser, EventID: "$answer", ThreadRootID: question.ID,
+		ReplyToEventID: question.ID, ReplyIsFallback: true, Body: "Thread answer"}
 	o.HandleMatrixMessage(ctx, reply)
 	select {
 	case <-ctx.Done():
 		t.Fatal("ask did not return")
 	case res := <-ch:
 		must(t, res.err)
-		if res.resp.Answer != "Direct answer" || res.resp.ConnectionID != "" || res.resp.Mode != "" || len(res.resp.Messages) != 0 {
+		if res.resp.Answer != "Thread answer" || res.resp.ConnectionID != "" || res.resp.Mode != "" || len(res.resp.Messages) != 0 {
 			t.Fatalf("ask response = %+v", res.resp)
 		}
 	}
 	rec.reaction(t, "$answer", "✅")
+
+	// A follow-up reply after the one-off ask has already been answered gets explicit feedback.
+	late := matrix.IncomingMessage{Sender: mxTestUser, EventID: "$late-answer", ThreadRootID: question.ID,
+		ReplyToEventID: question.ID, Body: "Second answer"}
+	o.HandleMatrixMessage(ctx, late)
+	rec.reaction(t, "$late-answer", "❌")
+	if !slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+		return strings.Contains(ev.Body, "already been answered or timed out")
+	}) {
+		t.Fatalf("expected late one-off answer notice, got %+v", rec.snapshot())
+	}
 	_, err := client.MX(ctx, ipc.MXRequest{Action: "ask", Message: "Timeout", Timeout: 50 * time.Millisecond})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ask timeout error = %v", err)
@@ -241,4 +252,163 @@ func TestMXExpiredConnection(t *testing.T) {
 	if len(events) != 3 || events[2].Rel.Event != c.ThreadID || !strings.Contains(events[2].Body, "not delivered") {
 		t.Fatalf("missing expiry notice: %+v", events)
 	}
+}
+
+func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
+	mx, rec := recordMatrix(t)
+	o := workflowOrchestrator(t, &config.Config{}, nil, mx)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := o.MX(ctx, ipc.MXRequest{Action: "connect"})
+	must(t, err)
+	binding, err := o.store.GetMXConnection(ctx, mx.RoomID(), conn.ConnectionID)
+	must(t, err)
+
+	// Unsupported attachment in standalone thread gets ⚠️ + notice.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
+		Sender: mxTestUser, EventID: "$img", ThreadRootID: binding.ThreadID,
+		UnsupportedReason: "Only text messages are supported here; please send plain text or a link.",
+	})
+	rec.reaction(t, "$img", "⚠️")
+
+	// Start an ask inside the connected thread and answer with a plain thread message (no explicit ReplyToEventID).
+	ansCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := o.MX(ctx, ipc.MXRequest{Action: "ask", ConnectionID: conn.ConnectionID, Message: "Ship it?"})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ansCh <- resp.Answer
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+			return strings.Contains(ev.Body, "Ship it?")
+		}) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
+		Sender: mxTestUser, EventID: "$plain-thread-answer",
+		ThreadRootID: binding.ThreadID, ReplyToEventID: binding.ThreadID, ReplyIsFallback: true,
+		Body: "Yes, ship it",
+	})
+	select {
+	case err := <-errCh:
+		t.Fatalf("ask error: %v", err)
+	case ans := <-ansCh:
+		if ans != "Yes, ship it" {
+			t.Fatalf("answer = %q, want %q", ans, "Yes, ship it")
+		}
+	case <-ctx.Done():
+		t.Fatal("ask did not complete")
+	}
+	rec.reaction(t, "$plain-thread-answer", "✅")
+}
+
+type fakeInjectRunner struct {
+	*controlledRunner
+	mu        sync.Mutex
+	injectErr error
+	injected  []string
+}
+
+func (f *fakeInjectRunner) Name() string { return "codex" }
+
+func (f *fakeInjectRunner) Inject(_ context.Context, _, _, message string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.injectErr != nil {
+		return f.injectErr
+	}
+	f.injected = append(f.injected, message)
+	return nil
+}
+
+func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
+	ctx := context.Background()
+	mx, rec := recordMatrix(t)
+	r := &fakeInjectRunner{controlledRunner: newControlledRunner(t)}
+	cfg := testConfig(t)
+	cfg.DefaultAgent = "codex"
+	o := workflowOrchestrator(t, cfg, nil, mx, r)
+	client := startTestIPC(t, o)
+
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$new", IsCommand: true, Body: "!new owner/repo -- check live inject"})
+	turn := r.next(t)
+	id := turn.request.TaskID
+	task := taskFromStore(t, o, id)
+	auth := turn.auth()
+
+	// Wait until session ID is persisted so live injection can run.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if taskFromStore(t, o, id).SessionID != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Agent asks a question, then user answers quickly while agent is still running.
+	_, err := client.ToolMXAsk(ctx, auth, ipc.ToolMXMessageRequest{Question: "Need approval"})
+	must(t, err)
+	_, err = o.AppendTask(ctx, id, ipc.SupplementRequest{Content: "Approved"})
+	must(t, err)
+
+	// Because live injection succeeded, ex.asked was cleared so ToolMXDone succeeds in the same turn.
+	_, err = client.ToolMXDone(ctx, auth, ipc.ToolMXMessageRequest{Summary: "Completed after approval"})
+	must(t, err)
+	turn.finish(t, "")
+	o.wg.Wait()
+	if got := taskFromStore(t, o, id); got.Status != store.StatusIdle {
+		t.Fatalf("task status after live-injected answer + done = %s, want idle", got.Status)
+	}
+
+	// Now simulate LiveInjector failure: AppendTask must degrade to queued supplement instead of erroring.
+	r.mu.Lock()
+	r.injectErr = errors.New("queue unavailable")
+	r.mu.Unlock()
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$resume", ThreadRootID: task.MatrixThreadID, Body: "Start turn 2"})
+	turn2 := r.next(t)
+	_, err = o.AppendTask(ctx, id, ipc.SupplementRequest{Content: "Queued fallback note"})
+	must(t, err)
+	turn2.finish(t, "")
+	turn3 := r.next(t)
+	if !strings.Contains(turn3.request.Prompt, "Queued fallback note") {
+		t.Fatalf("fallback prompt = %q, expected queued note", turn3.request.Prompt)
+	}
+	turn3.finish(t, "")
+	o.wg.Wait()
+
+	// Stale reply on an idle task gets ❌ + notice instead of silent drop.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$stale-idle", ThreadRootID: task.MatrixThreadID, Stale: true, Body: "Late note"})
+	rec.reaction(t, "$stale-idle", "❌")
+	if !slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+		return strings.Contains(ev.Body, "arrived while deardev was offline")
+	}) {
+		t.Fatalf("expected stale offline notice")
+	}
+
+	// Stale reply on a waiting task is delivered and wakes the task.
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$start-wait", ThreadRootID: task.MatrixThreadID, Body: "Ask again"})
+	turn4 := r.next(t)
+	_, err = client.ToolMXAsk(ctx, turn4.auth(), ipc.ToolMXMessageRequest{Question: "Still there?"})
+	must(t, err)
+	turn4.finish(t, "")
+	o.wg.Wait()
+	if got := taskFromStore(t, o, id); got.Status != store.StatusWaiting {
+		t.Fatalf("expected waiting status, got %s", got.Status)
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$stale-wait", ThreadRootID: task.MatrixThreadID, Stale: true, Body: "Yes I am"})
+	turn5 := r.next(t)
+	if !strings.Contains(turn5.request.Prompt, "Yes I am") {
+		t.Fatalf("stale waiting reply was not delivered: %q", turn5.request.Prompt)
+	}
+	turn5.finish(t, "")
+	o.wg.Wait()
+	rec.reaction(t, "$stale-wait", "🚀")
 }
