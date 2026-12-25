@@ -3,7 +3,7 @@
  *
  * Injects `DEARDEV_SESSION_KEY=opencode:<sessionID>` into agent shell commands
  * and streams incoming Matrix replies into the active OpenCode session via
- * `deardev mx watch` + `client.session.promptAsync(...)` with at-least-once ack.
+ * `deardev mx watch` + `client.session.promptAsync(...)` with exact per-message ack.
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -14,6 +14,7 @@ const DEARDEV_BIN = process.env.DEARDEV_BIN || "deardev";
 const CONNECT_RE = /\bdeardev\b[^\n]*\bmx\b[^\n]*\bconnect\b/;
 
 interface WatchFrame {
+	connection_id?: string;
 	seq?: number;
 	sender?: string;
 	body?: string;
@@ -43,10 +44,18 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 	}
 
 	const watchers = new Map<string, ChildProcess>();
+	const generations = new Map<string, number>();
 	const chains = new Map<string, Promise<void>>();
 	let disposed = false;
 
+	const bumpGeneration = (sessionID: string): number => {
+		const next = (generations.get(sessionID) ?? 0) + 1;
+		generations.set(sessionID, next);
+		return next;
+	};
+
 	const stopWatcher = (sessionID: string) => {
+		bumpGeneration(sessionID);
 		const child = watchers.get(sessionID);
 		if (!child) {
 			return;
@@ -65,14 +74,19 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 		}
 	};
 
-	const ensureWatcher = (sessionID: string) => {
+	const ensureWatcher = (sessionID: string, restart = false) => {
 		if (!sessionID || disposed || isManagedTask()) {
 			return;
 		}
-		const existing = watchers.get(sessionID);
-		if (existing && !existing.killed && existing.exitCode === null) {
-			return;
+		if (restart) {
+			stopWatcher(sessionID);
+		} else {
+			const existing = watchers.get(sessionID);
+			if (existing && !existing.killed && existing.exitCode === null) {
+				return;
+			}
 		}
+		const myGen = bumpGeneration(sessionID);
 		const sessionKey = `opencode:${sessionID}`;
 		const child = spawn(DEARDEV_BIN, ["mx", "watch", "--session-key", sessionKey], {
 			env: process.env,
@@ -96,9 +110,13 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 				return;
 			}
 			const seq = frame.seq;
+			const connID = frame.connection_id ?? "";
 			const text = formatMatrixMessage(frame);
 			const prev = chains.get(sessionID) ?? Promise.resolve();
 			const next = prev.then(async () => {
+				if (disposed || generations.get(sessionID) !== myGen || isManagedTask()) {
+					return;
+				}
 				try {
 					const res = await client.session.promptAsync({
 						path: { id: sessionID },
@@ -107,9 +125,12 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 					if ((res as { error?: unknown } | undefined)?.error) {
 						return;
 					}
-					await runDeardev(["mx", "inbox", "--session-key", sessionKey, "--ack", String(seq)]);
+					const ackArgs = connID
+						? ["mx", "inbox", "--connection", connID, "--ack", String(seq), "--exact"]
+						: ["mx", "inbox", "--session-key", sessionKey, "--ack", String(seq), "--exact"];
+					await runDeardev(ackArgs);
 				} catch {
-					// Leave message unacked so a subsequent reconnect can redeliver it.
+					// Leave only this exact message unacked so a subsequent reconnect can redeliver it.
 				}
 			});
 			chains.set(sessionID, next);
@@ -141,7 +162,8 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 			}
 			const cmd = (input.args as { command?: unknown } | undefined)?.command;
 			if (typeof cmd === "string" && CONNECT_RE.test(cmd)) {
-				ensureWatcher(input.sessionID);
+				// Always restart on reconnect so the watcher binds to the newest connection.
+				ensureWatcher(input.sessionID, true);
 			}
 		},
 		event: async ({ event }) => {
@@ -154,7 +176,7 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 			if (type === "session.deleted") {
 				stopWatcher(sessionID);
 			} else if (type === "session.created") {
-				ensureWatcher(sessionID);
+				ensureWatcher(sessionID, false);
 			}
 		},
 		dispose: async () => {

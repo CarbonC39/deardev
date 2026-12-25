@@ -378,13 +378,16 @@ func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
 		t.Fatal("expected error combining --connection and --session-key")
 	}
 
+	if _, _, err := runCLI("", "mx", "inbox", "--exact"); err == nil {
+		t.Fatal("expected error passing --exact without --ack")
+	}
 	// Explicit --session-key takes precedence over exported DEARDEV_CONNECTION.
 	t.Setenv("DEARDEV_CONNECTION", "exported-conn")
-	out, _, err = runCLI("", "mx", "inbox", "--session-key", "explicit-sk", "--ack", "2")
+	out, _, err = runCLI("", "mx", "inbox", "--session-key", "explicit-sk", "--ack", "2", "--exact")
 	if err != nil || out != "" {
 		t.Fatalf("ack stdout=%q err=%v", out, err)
 	}
-	if !got[1].Ack || got[1].AckSeq != 2 || got[1].ConnectionID != "" || got[1].SessionKey != "explicit-sk" || got[1].AutoSessionKey {
+	if !got[1].Ack || !got[1].Exact || got[1].AckSeq != 2 || got[1].ConnectionID != "" || got[1].SessionKey != "explicit-sk" || got[1].AutoSessionKey {
 		t.Fatalf("ack req = %+v", got[1])
 	}
 	t.Setenv("DEARDEV_CONNECTION", "")
@@ -475,7 +478,7 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		!strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @bob:test]\nSecond") || hookOut.TerminationBehavior != "" {
 		t.Fatalf("unexpected PreInvocation output: %+v", hookOut)
 	}
-	if got[1].SessionKey != "agy:conv-1" || !got[1].Peek || !got[2].Ack || got[2].AckSeq != 11 {
+	if got[1].SessionKey != "agy:conv-1" || !got[1].Peek || !got[2].Ack || got[2].AckSeq != 11 || got[2].ConnectionID != "c-agy" {
 		t.Fatalf("hook IPC calls = %+v", got[1:])
 	}
 
@@ -495,11 +498,36 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		t.Fatalf("unexpected PostInvocation output %q err=%v", out, err)
 	}
 
-	// Ack failure fails open with {} so the hook never loops force_continue.
+	// If writing stdout fails (e.g. broken pipe), hook must NOT acknowledge the inbox.
+	ackCountBefore := 0
+	for _, r := range got {
+		if r.Ack {
+			ackCountBefore++
+		}
+	}
+	errCmd := newRootCmd()
+	errCmd.SetIn(strings.NewReader(postIn))
+	errCmd.SetOut(failingWriter{})
+	errCmd.SetErr(&bytes.Buffer{})
+	errCmd.SetArgs([]string{"mx", "hook", "agy"})
+	if err := errCmd.Execute(); err == nil {
+		t.Fatal("expected write error when stdout fails")
+	}
+	ackCountAfter := 0
+	for _, r := range got {
+		if r.Ack {
+			ackCountAfter++
+		}
+	}
+	if ackCountAfter != ackCountBefore {
+		t.Fatalf("hook acked inbox despite stdout write failure: before=%d after=%d", ackCountBefore, ackCountAfter)
+	}
+
+	// Ack failure after successful stdout write still returns the written injection cleanly.
 	ackErr = errors.New("db busy")
 	out, _, err = runCLI(postIn, "mx", "hook", "agy")
-	if err != nil || strings.TrimSpace(out) != "{}" {
-		t.Fatalf("ack failure should fail open with {}, got %q err=%v", out, err)
+	if err != nil || !strings.Contains(out, "force_continue") {
+		t.Fatalf("expected injection output on post-write ack error, got %q err=%v", out, err)
 	}
 	ackErr = nil
 
@@ -523,4 +551,10 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 	if err != nil || strings.Contains(out, "Missing") {
 		t.Fatalf("mx check out=%q err=%v", out, err)
 	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("broken pipe")
 }

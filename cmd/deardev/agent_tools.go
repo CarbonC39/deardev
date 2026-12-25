@@ -189,7 +189,7 @@ func newMXCmd() *cobra.Command {
 	mx.AddCommand(connectCmd)
 
 	var inboxConn, inboxSessionKey string
-	var inboxPeek, inboxWait bool
+	var inboxPeek, inboxWait, inboxExact bool
 	var inboxAck, inboxAfter int64
 	var inboxTimeout time.Duration
 	inboxCmd := &cobra.Command{
@@ -217,6 +217,9 @@ func newMXCmd() *cobra.Command {
 			if ackChanged && (inboxPeek || inboxWait || cmd.Flags().Changed("after")) {
 				return errors.New("--ack cannot be combined with --peek, --wait, or --after")
 			}
+			if inboxExact && !ackChanged {
+				return errors.New("--exact requires --ack")
+			}
 			if cmd.Flags().Changed("after") && !inboxPeek {
 				return errors.New("--after requires --peek")
 			}
@@ -239,6 +242,7 @@ func newMXCmd() *cobra.Command {
 				Wait:           inboxWait,
 				Ack:            ackChanged,
 				AckSeq:         inboxAck,
+				Exact:          inboxExact,
 				AfterSeq:       inboxAfter,
 			}
 			ctx := cmd.Context()
@@ -280,6 +284,7 @@ func newMXCmd() *cobra.Command {
 	inboxCmd.Flags().StringVar(&inboxSessionKey, "session-key", "", "session key to resolve an active standalone connection")
 	inboxCmd.Flags().BoolVar(&inboxPeek, "peek", false, "read unread messages without consuming them")
 	inboxCmd.Flags().Int64Var(&inboxAck, "ack", 0, "acknowledge and consume unread messages up to this sequence number")
+	inboxCmd.Flags().BoolVar(&inboxExact, "exact", false, "acknowledge only the exact sequence number specified by --ack")
 	inboxCmd.Flags().Int64Var(&inboxAfter, "after", 0, "only return unread messages with sequence greater than this value (with --peek)")
 	inboxCmd.Flags().BoolVar(&inboxWait, "wait", false, "block until at least one unread reply arrives")
 	inboxCmd.Flags().DurationVar(&inboxTimeout, "timeout", 30*time.Minute, "how long to wait when --wait is set")
@@ -603,15 +608,6 @@ func runAgyMXHook(cmd *cobra.Command) error {
 	if maxSeq <= 0 || len(parts) == 0 {
 		return empty()
 	}
-	if _, err := callMX(hookCtx, client, ipc.MXRequest{
-		Action:     "inbox",
-		SessionKey: sessionKey,
-		Ack:        true,
-		AckSeq:     maxSeq,
-	}); err != nil {
-		return empty()
-	}
-
 	type injectStep struct {
 		UserMessage string `json:"userMessage"`
 	}
@@ -624,7 +620,30 @@ func runAgyMXHook(cmd *cobra.Command) error {
 	if in.HookEventName == "PostInvocation" {
 		out.TerminationBehavior = "force_continue"
 	}
-	return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
+	payload, err := json.Marshal(out)
+	if err != nil {
+		return empty()
+	}
+	payload = append(payload, '\n')
+	// Write the hook response before acknowledging so a broken pipe or cancelled
+	// hook never drops unread Matrix replies from the inbox.
+	if _, err := cmd.OutOrStdout().Write(payload); err != nil {
+		return err
+	}
+	ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Second)
+	defer ackCancel()
+	ackReq := ipc.MXRequest{
+		Action: "inbox",
+		Ack:    true,
+		AckSeq: maxSeq,
+	}
+	if resp.ConnectionID != "" {
+		ackReq.ConnectionID = resp.ConnectionID
+	} else {
+		ackReq.SessionKey = sessionKey
+	}
+	_, _ = callMX(ackCtx, client, ackReq)
+	return nil
 }
 
 func newFJCmd() *cobra.Command {

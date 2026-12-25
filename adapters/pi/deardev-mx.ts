@@ -3,7 +3,7 @@
  *
  * Bridges standalone `deardev mx` Matrix threads into live Pi sessions via
  * `deardev mx watch` and delivers incoming developer replies using
- * `pi.sendUserMessage(..., { deliverAs: "followUp" })` with at-least-once ack.
+ * `pi.sendUserMessage(..., { deliverAs: "followUp" })` with exact per-message ack.
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -14,6 +14,7 @@ const DEARDEV_BIN = process.env.DEARDEV_BIN || "deardev";
 const CONNECT_RE = /\bdeardev\b[^\n]*\bmx\b[^\n]*\bconnect\b/;
 
 interface WatchFrame {
+	connection_id?: string;
 	seq?: number;
 	sender?: string;
 	body?: string;
@@ -44,11 +45,13 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 
 	let sessionKey = "";
 	let watcher: ChildProcess | null = null;
+	let generation = 0;
 	let stopping = false;
 	let deliveryChain = Promise.resolve();
 	const pendingConnectCalls = new Set<string>();
 
 	const stopWatcher = () => {
+		generation += 1;
 		if (!watcher) {
 			return;
 		}
@@ -61,13 +64,16 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		}
 	};
 
-	const startWatcher = (key: string) => {
+	const startWatcher = (key: string, restart = false) => {
 		if (!key || stopping || isManagedTask()) {
 			return;
 		}
-		if (watcher && !watcher.killed && watcher.exitCode === null) {
+		if (restart) {
+			stopWatcher();
+		} else if (watcher && !watcher.killed && watcher.exitCode === null) {
 			return;
 		}
+		const myGen = ++generation;
 		const child = spawn(DEARDEV_BIN, ["mx", "watch", "--session-key", key], {
 			env: process.env,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -90,49 +96,54 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 				return;
 			}
 			const seq = frame.seq;
+			const connID = frame.connection_id ?? "";
 			const text = formatMatrixMessage(frame);
 			deliveryChain = deliveryChain.then(async () => {
+				// Cancel stale queued deliveries after session switch, reconnect, or shutdown.
+				if (stopping || myGen !== generation || isManagedTask()) {
+					return;
+				}
 				try {
 					pi.sendUserMessage(text, { deliverAs: "followUp" });
-					await runDeardev(["mx", "inbox", "--session-key", key, "--ack", String(seq)]);
+					const ackArgs = connID
+						? ["mx", "inbox", "--connection", connID, "--ack", String(seq), "--exact"]
+						: ["mx", "inbox", "--session-key", key, "--ack", String(seq), "--exact"];
+					await runDeardev(ackArgs);
 				} catch {
-					// Leave message unacked so a subsequent reconnect can redeliver it.
+					// Leave only this exact message unacked so a subsequent reconnect can redeliver it.
 				}
 			});
 		});
 
-		child.on("close", () => {
+		const cleanup = () => {
 			rl.close();
 			if (watcher === child) {
 				watcher = null;
 			}
-		});
-		child.on("error", () => {
-			rl.close();
-			if (watcher === child) {
-				watcher = null;
-			}
-		});
+		};
+		child.on("close", cleanup);
+		child.on("error", cleanup);
 	};
 
-	const bindSession = (id: string) => {
+	const bindSession = (id: string, restart = false) => {
 		if (!id) {
 			return;
 		}
 		const nextKey = `pi:${id}`;
-		if (sessionKey && sessionKey !== nextKey) {
+		const changed = sessionKey !== "" && sessionKey !== nextKey;
+		if (changed) {
 			stopWatcher();
 		}
 		sessionKey = nextKey;
 		process.env.DEARDEV_SESSION_KEY = sessionKey;
-		startWatcher(sessionKey);
+		startWatcher(sessionKey, restart || changed);
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
 		stopping = false;
 		const id = ctx.sessionManager?.getSessionId?.();
 		if (id) {
-			bindSession(id);
+			bindSession(id, false);
 		}
 	});
 
@@ -151,9 +162,10 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		}
 		const id = ctx.sessionManager?.getSessionId?.();
 		if (id) {
-			bindSession(id);
+			// Always restart on reconnect so the watcher binds to the newest connection.
+			bindSession(id, true);
 		} else if (sessionKey) {
-			startWatcher(sessionKey);
+			startWatcher(sessionKey, true);
 		}
 	});
 
@@ -187,7 +199,7 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 					return;
 				}
 				stopping = false;
-				startWatcher(sessionKey);
+				startWatcher(sessionKey, true);
 				ctx.ui?.notify?.(`Matrix connected (${sessionKey})`, "info");
 				return;
 			}

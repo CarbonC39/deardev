@@ -16,11 +16,12 @@ import (
 
 // MXMessage represents a single inbound message stored in a standalone inbox.
 type MXMessage struct {
-	Seq        int64     `json:"seq"`
-	EventID    string    `json:"event_id,omitempty"`
-	Sender     string    `json:"sender,omitempty"`
-	Body       string    `json:"body"`
-	ReceivedAt time.Time `json:"received_at,omitempty"`
+	ConnectionID string    `json:"connection_id,omitempty"`
+	Seq          int64     `json:"seq"`
+	EventID      string    `json:"event_id,omitempty"`
+	Sender       string    `json:"sender,omitempty"`
+	Body         string    `json:"body"`
+	ReceivedAt   time.Time `json:"received_at,omitempty"`
 }
 
 // MXRequest controls independent Matrix communication on the host socket.
@@ -39,6 +40,7 @@ type MXRequest struct {
 	Wait           bool          `json:"wait,omitempty"`
 	Ack            bool          `json:"ack,omitempty"`
 	AckSeq         int64         `json:"ack_seq,omitempty"`
+	Exact          bool          `json:"exact,omitempty"`
 	AfterSeq       int64         `json:"after_seq,omitempty"`
 	AutoAck        bool          `json:"auto_ack,omitempty"`
 }

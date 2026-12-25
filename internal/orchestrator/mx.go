@@ -70,7 +70,7 @@ func (o *Orchestrator) hasMXSubscribers(connectionID string) bool {
 	return len(o.mxSubs[connectionID]) > 0
 }
 
-func toIPCMXMessages(items []store.MXMessage) ([]ipc.MXMessage, []string) {
+func toIPCMXMessages(connectionID string, items []store.MXMessage) ([]ipc.MXMessage, []string) {
 	if len(items) == 0 {
 		return nil, nil
 	}
@@ -78,11 +78,12 @@ func toIPCMXMessages(items []store.MXMessage) ([]ipc.MXMessage, []string) {
 	bodies := make([]string, len(items))
 	for i, item := range items {
 		out[i] = ipc.MXMessage{
-			Seq:        item.Seq,
-			EventID:    item.EventID,
-			Sender:     item.Sender,
-			Body:       item.Body,
-			ReceivedAt: item.ReceivedAt,
+			ConnectionID: connectionID,
+			Seq:          item.Seq,
+			EventID:      item.EventID,
+			Sender:       item.Sender,
+			Body:         item.Body,
+			ReceivedAt:   item.ReceivedAt,
 		}
 		bodies[i] = item.Body
 	}
@@ -114,6 +115,9 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 			}
 			if (req.Ack || req.AckSeq > 0) && (req.Peek || req.Wait || req.AfterSeq > 0) {
 				return nil, fmt.Errorf("%w: ack cannot be combined with peek, wait, or after_seq", ipc.ErrBadRequest)
+			}
+			if req.Exact && !req.Ack && req.AckSeq <= 0 {
+				return nil, fmt.Errorf("%w: exact requires ack", ipc.ErrBadRequest)
 			}
 			if req.AfterSeq > 0 && !req.Peek {
 				return nil, fmt.Errorf("%w: after_seq requires peek", ipc.ErrBadRequest)
@@ -233,7 +237,7 @@ func (o *Orchestrator) MXWatch(ctx context.Context, req ipc.MXRequest, onReady f
 		if err != nil {
 			return err
 		}
-		ipcItems, _ := toIPCMXMessages(items)
+		ipcItems, _ := toIPCMXMessages(c.ID, items)
 		for _, item := range ipcItems {
 			if err := emit(item); err != nil {
 				return err
@@ -241,7 +245,7 @@ func (o *Orchestrator) MXWatch(ctx context.Context, req ipc.MXRequest, onReady f
 			cursor = item.Seq
 			if req.AutoAck {
 				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				ackErr := o.store.AckMXMessage(ackCtx, c.ID, item.Seq)
+				_, ackErr := o.store.AckMXMessage(ackCtx, c.ID, item.Seq)
 				cancel()
 				if ackErr != nil {
 					return ackErr
@@ -299,7 +303,7 @@ func (o *Orchestrator) mxWaitInbox(ctx context.Context, req ipc.MXRequest) (*ipc
 		return nil, err
 	}
 	if len(items) > 0 {
-		ipcItems, bodies := toIPCMXMessages(items)
+		ipcItems, bodies := toIPCMXMessages(c.ID, items)
 		return &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode, Messages: bodies, Items: ipcItems}, nil
 	}
 
@@ -337,7 +341,7 @@ func (o *Orchestrator) mxWaitInbox(ctx context.Context, req ipc.MXRequest) (*ipc
 			return nil, err
 		}
 		if len(items) > 0 {
-			ipcItems, bodies := toIPCMXMessages(items)
+			ipcItems, bodies := toIPCMXMessages(c.ID, items)
 			return &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode, Messages: bodies, Items: ipcItems}, nil
 		}
 	}
@@ -396,7 +400,12 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 	switch req.Action {
 	case "inbox":
 		if req.Ack || req.AckSeq > 0 {
-			acked, err := o.store.AckMXInbox(ctx, c.ID, req.AckSeq)
+			var acked int64
+			if req.Exact {
+				acked, err = o.store.AckMXMessage(ctx, c.ID, req.AckSeq)
+			} else {
+				acked, err = o.store.AckMXInbox(ctx, c.ID, req.AckSeq)
+			}
 			resp.Acked = acked
 			return resp, nil, "", err
 		}
@@ -406,7 +415,7 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		} else {
 			items, err = o.store.PopMXInboxItems(ctx, c.ID)
 		}
-		resp.Items, resp.Messages = toIPCMXMessages(items)
+		resp.Items, resp.Messages = toIPCMXMessages(c.ID, items)
 		return resp, nil, "", err
 	case "disconnect":
 		if err := o.mxClose(ctx, c.ID); err != nil {

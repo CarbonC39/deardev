@@ -194,13 +194,16 @@ WHERE connection_id=? AND seq<=? AND pending<>''`, id, upToSeq)
 }
 
 // AckMXMessage marks a single inbox message consumed without touching earlier skipped sequences.
-func (s *Store) AckMXMessage(ctx context.Context, id string, seq int64) error {
+func (s *Store) AckMXMessage(ctx context.Context, id string, seq int64) (int64, error) {
 	if seq <= 0 {
-		return nil
+		return 0, nil
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE mx_received SET pending=''
+	res, err := s.db.ExecContext(ctx, `UPDATE mx_received SET pending=''
 WHERE connection_id=? AND seq=? AND pending<>''`, id, seq)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) PopMXInboxItems(ctx context.Context, id string) ([]MXMessage, error) {

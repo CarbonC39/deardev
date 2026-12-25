@@ -180,14 +180,23 @@ func installFile(dstPath string, data []byte) error {
 }
 
 func installAgyHooks(hooksPath string) error {
-	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
 		return fmt.Errorf("create agy config directory: %w", err)
+	}
+	perm := os.FileMode(0o600)
+	if info, err := os.Stat(hooksPath); err == nil {
+		perm = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", hooksPath, err)
 	}
 	existing := make(map[string]json.RawMessage)
 	if raw, err := os.ReadFile(hooksPath); err == nil {
 		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
 			if err := json.Unmarshal(trimmed, &existing); err != nil {
 				return fmt.Errorf("parse existing %s: %w", hooksPath, err)
+			}
+			if existing == nil {
+				return fmt.Errorf("parse existing %s: top-level JSON value must be an object", hooksPath)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -205,7 +214,7 @@ func installAgyHooks(hooksPath string) error {
 		return err
 	}
 	out = append(out, '\n')
-	if err := writeFileAtomic(hooksPath, out, 0o644); err != nil {
+	if err := writeFileAtomic(hooksPath, out, perm); err != nil {
 		return fmt.Errorf("write %s: %w", hooksPath, err)
 	}
 	if !isAgyHooksCurrent(hooksPath) {

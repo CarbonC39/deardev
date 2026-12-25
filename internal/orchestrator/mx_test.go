@@ -551,12 +551,24 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 
 	// watch --after + --auto-ack must only ack emitted messages and preserve skipped earlier ones.
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$skip-earlier", ThreadRootID: root.ID, Body: "Earlier unread"})
-	peekBefore, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$exact-later", ThreadRootID: root.ID, Body: "Later unread"})
+	two, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", SessionKey: "pi:sess-1", Peek: true})
 	must(t, err)
-	if len(peekBefore.Items) != 1 {
-		t.Fatalf("expected 1 unread before watch, got %+v", peekBefore.Items)
+	if len(two.Items) != 2 {
+		t.Fatalf("expected 2 unread items, got %+v", two.Items)
 	}
-	skippedSeq := peekBefore.Items[0].Seq
+	skippedSeq := two.Items[0].Seq
+	// Exact ack clears only the target seq without touching earlier unread messages.
+	exactAck, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", ConnectionID: conn.ConnectionID, Ack: true, AckSeq: two.Items[1].Seq, Exact: true})
+	must(t, err)
+	if exactAck.Acked != 1 {
+		t.Fatalf("exactAck = %+v", exactAck)
+	}
+	afterExact, err := client.MX(ctx, ipc.MXRequest{Action: "inbox", ConnectionID: conn.ConnectionID, Peek: true})
+	must(t, err)
+	if len(afterExact.Items) != 1 || afterExact.Items[0].Seq != skippedSeq {
+		t.Fatalf("exact ack dropped earlier unread item: %+v", afterExact.Items)
+	}
 
 	// MXWatch streams NDJSON messages live and closes cleanly on disconnect.
 	watched := make(chan ipc.MXMessage, 4)
@@ -575,7 +587,7 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 	rec.reaction(t, "$m3", "👀")
 	select {
 	case msg := <-watched:
-		if msg.Body != "Streamed reply" || msg.EventID != "$m3" {
+		if msg.Body != "Streamed reply" || msg.EventID != "$m3" || msg.ConnectionID != conn.ConnectionID {
 			t.Fatalf("watched msg = %+v", msg)
 		}
 	case <-ctx.Done():
