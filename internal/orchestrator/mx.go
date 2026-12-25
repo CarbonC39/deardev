@@ -462,6 +462,9 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 
 func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
 	c := store.MXConnection{RoomID: o.matrix.RoomID(), Mode: "inbox", SessionKey: req.SessionKey}
+	if req.Resume && req.Agent != "codex" {
+		return nil, fmt.Errorf("%w: resume is only supported with codex connections", ipc.ErrBadRequest)
+	}
 	if req.Agent == "codex" {
 		sid := strings.TrimSpace(req.SessionID)
 		dir := req.Directory
@@ -476,7 +479,11 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 		if err := codex.CheckAvailable(); err != nil {
 			return nil, fmt.Errorf("%w: %v", ipc.ErrBadRequest, err)
 		}
-		c.Mode, c.SessionID, c.Directory = "codex", sid, filepath.Clean(dir)
+		mode := "codex"
+		if req.Resume {
+			mode = "codex-resume"
+		}
+		c.Mode, c.SessionID, c.Directory = mode, sid, filepath.Clean(dir)
 		if c.SessionKey == "" {
 			c.SessionKey = "codex:" + sid
 		}
@@ -488,7 +495,7 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 	c.ID = hex.EncodeToString(token[:])
 	plain := "🔗 Inbox connected (24h)\nReply in this thread. Messages are saved to the inbox."
 	htmlBody := "🔗 " + matrix.FormatBold("Inbox connected (24h)") + "<br><em>Reply in this thread. Messages are saved to the inbox.</em>"
-	if c.Mode == "codex" {
+	if c.Mode == "codex" || c.Mode == "codex-resume" {
 		plain = "🔗 Codex connected (24h)\nReply in this thread to queue a message. If queueing fails, messages fall back to the inbox."
 		htmlBody = "🔗 " + matrix.FormatBold("Codex connected (24h)") + "<br><em>Reply in this thread to queue a message. If queueing fails, messages fall back to the inbox.</em>"
 	}
@@ -641,7 +648,7 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if !claimed {
 		return true, "", "", "", err
 	}
-	if c.Mode == "codex" && o.mxInject(ctx, c, msg.Body) {
+	if (c.Mode == "codex" || c.Mode == "codex-resume") && o.mxInject(ctx, c, msg.Body) {
 		err := o.store.ClearMXPending(ctx, roomID, msg.EventID)
 		return true, root, "👀", "", err
 	}
@@ -705,8 +712,14 @@ func (o *Orchestrator) mxInject(ctx context.Context, c store.MXConnection, messa
 		"DEARDEV_TASK_ID", "DEARDEV_TASK_TOKEN", "DEARDEV_SOCKET")
 	injectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := codex.Inject(injectCtx, c.SessionID, c.Directory, message); err != nil {
-		o.logger.Printf("queue independent Matrix message for Codex: %v", err)
+	var injectErr error
+	if c.Mode == "codex-resume" {
+		injectErr = codex.InjectResume(injectCtx, c.SessionID, c.Directory, message)
+	} else {
+		injectErr = codex.Inject(injectCtx, c.SessionID, c.Directory, message)
+	}
+	if injectErr != nil {
+		o.logger.Printf("queue independent Matrix message for Codex: %v", injectErr)
 		return false
 	}
 	return true

@@ -70,8 +70,11 @@ See [skills/deardev/references/cli-reference.md](skills/deardev/references/cli-r
 Outside a `deardev`-managed task (when **neither** `DEARDEV_TASK_ID` nor `DEARDEV_TASK_TOKEN` is set), users and independent agents can talk to Matrix through a running daemon with Matrix configured — **no task, managed repo, or git operations required**:
 
 - **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode; standalone-only commands (`connect`, `inbox`, `watch`, `disconnect`) fail clearly.
-- **24h binding & session keys**: `deardev mx connect ["short context"]` prints a copyable connection ID on stdout (default `inbox` mode). Pass it across shells via `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (auto-detected from `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID`).
-- **Consumption & streaming**: `inbox` supports `--peek`, `--ack <seq>`, and blocking `--wait --timeout <dur>`. `deardev mx watch` streams incoming replies as NDJSON (ready for external agent plugins/extensions). Pass `--codex` to `connect` for native Codex queue delivery via `CODEX_THREAD_ID` (falls back to `inbox` on failure).
+- **24h binding & session keys**: `deardev mx connect ["short context"]` prints a copyable connection ID on stdout (default `inbox` mode). Pass it across shells via `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (auto-detected from `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `DEARDEV_SESSION_KEY`).
+- **Four-agent live delivery (`codex` / `pi` / `opencode` / `agy`)**:
+  - `codex`: pass `--codex` (and optionally `--resume`) to `mx connect` for native `codex queue` delivery.
+  - `pi` / `opencode` / `agy`: run `deardev mx install` once to install the bundled Pi extension (`~/.pi/agent/extensions/deardev-mx.ts`), OpenCode plugin (`~/.config/opencode/plugins/deardev-mx.ts`), and Antigravity lifecycle hook (`~/.gemini/config/hooks.json` -> `deardev mx hook agy`). Check status anytime with `deardev mx check` or `deardev doctor`.
+- **Consumption & streaming**: `inbox` supports `--peek`, `--ack <seq>`, and blocking `--wait --timeout <dur>`. `deardev mx watch` streams incoming replies as NDJSON (used by the Pi and OpenCode adapters).
 - **Clean reactions & one-off calls**: inbound replies are acknowledged with Matrix reactions (`📥` inbox, `👀` live-delivered/watched, `✅` answered, `❌` rejected/expired) instead of noisy text receipts. `send`, `ask`, and `done` also work one-off without a connection ID. All `mx` subcommands support `--json`.
 
 ```bash
@@ -102,6 +105,6 @@ deardev stop <id>                                 # Stop a task
 deardev clean <id>                                # Clean up worktree and task artifacts (alias: cleanup)
 deardev gc [--dry-run]                            # Collect expired task artifacts
 deardev doc pull <url|gdrive:path> [-o out]       # Pull Google Docs / Drive files
-deardev mx connect|inbox|send|ask|done|disconnect # Standalone Matrix messaging (no task/git required)
+deardev mx connect|inbox|watch|send|ask|done|disconnect|install|check # Standalone Matrix messaging & adapters
 deardev shutdown [--from-task <id>]               # Request activity-checked shutdown
 ```

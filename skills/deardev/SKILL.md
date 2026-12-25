@@ -21,9 +21,9 @@ Use a running Matrix-enabled daemon. No repository or Git operations are require
 For a one-off notification or question, use `deardev mx send "<text>"` or
 `deardev mx ask "<question>"` directly.
 
-1. Create a 24h binding with `deardev mx connect ["short context"]` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` explicitly to attempt Codex native queue delivery via `CODEX_THREAD_ID` (no resume; falls back to `inbox` on failure).
-2. Carry the binding across shell calls with `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (when `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is set, a session key is auto-bound and resolved automatically).
-3. **`inbox` does not auto-wake you on its own.** Call `deardev mx inbox` to consume unread replies, `deardev mx inbox --peek` + `--ack <seq>` for at-least-once delivery, `deardev mx inbox --wait --timeout 30m` to block for the next reply, `deardev mx watch` to stream NDJSON replies (for adapters/extensions), or `deardev mx ask --timeout 30m "<question>"` to ask and wait for an answer (stdout outputs only the answer).
+1. Create a 24h binding with `deardev mx connect ["short context"]` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` (optionally `--resume`) inside Codex to use native `codex queue` delivery via `CODEX_THREAD_ID` (falls back to `inbox` on failure).
+2. Carry the binding across shell calls with `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>`. When running under Codex (`CODEX_THREAD_ID`), Agy (`ANTIGRAVITY_CONVERSATION_ID`), or the installed Pi/OpenCode adapters (`deardev mx install`), `DEARDEV_SESSION_KEY` / session keys are bound and resolved automatically.
+3. With `deardev mx install` (for `pi`, `opencode`, and `agy`) or `connect --codex`, replies are pushed or drained automatically into your session. Without an adapter, **`inbox` does not auto-wake you**: call `deardev mx inbox`, `deardev mx inbox --peek` + `--ack <seq>`, `deardev mx inbox --wait --timeout 30m`, `deardev mx watch`, or `deardev mx ask --timeout 30m "<question>"`.
 4. `send`, `ask`, and `done` can also be called one-off without a connection ID. `done` notifies and closes the binding; `disconnect` closes it without a summary. Add `--json` on any `mx` subcommand for structured output.
 
 Check the inbox between milestones and before closing. For a blocking question,

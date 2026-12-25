@@ -32,6 +32,7 @@ type MXRequest struct {
 	Agent          string        `json:"agent,omitempty"`
 	SessionID      string        `json:"session_id,omitempty"`
 	Directory      string        `json:"directory,omitempty"`
+	Resume         bool          `json:"resume,omitempty"`
 	Message        string        `json:"message,omitempty"`
 	Timeout        time.Duration `json:"timeout,omitempty"`
 	Peek           bool          `json:"peek,omitempty"`

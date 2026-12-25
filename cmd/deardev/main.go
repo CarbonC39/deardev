@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/adapters"
 	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/docs"
@@ -888,6 +889,13 @@ func newDoctorCmd() *cobra.Command {
 				}
 				for _, target := range missing {
 					check("skill "+target.Name, false, target.Dir)
+				}
+				mxInstalled, mxMissing := adapters.CheckInstalled(home)
+				for _, target := range mxInstalled {
+					check("mx "+target.Name, true, target.Path)
+				}
+				for _, target := range mxMissing {
+					check("mx "+target.Name, false, target.Path)
 				}
 			}
 

@@ -63,12 +63,22 @@ Pass the binding across shell invocations with `--connection <id>`,
 `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is present, `deardev mx`
 auto-binds and resolves the session key automatically).
 
-- **`deardev mx connect [message... | -] [--codex] [--session-key <key>] [--json]`** —
+- **`deardev mx connect [message... | -] [--codex] [--resume] [--session-key <key>] [--json]`** —
   Creates a 24h binding (optionally attaching an initial Markdown summary to the
   root card) and prints only the copyable connection ID to stdout (mode/session-key
   hint goes to stderr). Defaults to `inbox` mode. With `--codex`, validates the
   `codex` runner and binds `CODEX_THREAD_ID` + `$PWD` for native queue delivery
-  (falls back to `inbox` if queueing fails).
+  (add `--resume` to also pass `--resume` to `codex queue`; falls back to
+  `inbox` if queueing fails).
+- **`deardev mx install [--agent pi|opencode|agy] [--json]`** —
+  Installs the bundled standalone Matrix adapters (`~/.pi/agent/extensions/deardev-mx.ts`,
+  `~/.config/opencode/plugins/deardev-mx.ts`, and merges the `deardev-mx` hook into
+  `~/.gemini/config/hooks.json`). Codex uses native `codex queue` and needs no adapter.
+- **`deardev mx check [--json]`** —
+  Verifies whether the bundled `pi`, `opencode`, and `agy` adapters are installed and up to date.
+- **`deardev mx hook agy`** —
+  Internal lifecycle hook command invoked by Antigravity (`PreInvocation` / `PostInvocation`)
+  to drain and inject unread Matrix replies for the current `conversationId`.
 - **`deardev mx inbox [--connection <id> | --session-key <key>] [--peek] [--after <seq>] [--ack <seq>] [--wait --timeout 30m] [--json]`** —
   Reads unread replies (consuming them by default). Use `--peek` + `--ack <seq>`
   for at-least-once delivery, or `--wait` to block until a reply arrives.

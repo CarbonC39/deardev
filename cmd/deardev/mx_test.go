@@ -299,7 +299,7 @@ func TestMXManagedTaskNeverDowngrades(t *testing.T) {
 
 	t.Setenv("DEARDEV_TASK_ID", "agent-task")
 	t.Setenv("DEARDEV_TASK_TOKEN", "agent-token")
-	for _, args := range [][]string{{"mx", "connect"}, {"mx", "inbox"}, {"mx", "watch"}, {"mx", "disconnect"}} {
+	for _, args := range [][]string{{"mx", "connect"}, {"mx", "inbox"}, {"mx", "watch"}, {"mx", "disconnect"}, {"mx", "install"}, {"mx", "check"}} {
 		if _, _, err := runCLI("", args...); err == nil || !strings.Contains(err.Error(), "standalone mode") {
 			t.Fatalf("%v should fail clearly in managed mode, got err=%v", args, err)
 		}
@@ -414,5 +414,113 @@ func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
 	}
 	if want := (ipc.MXRequest{Action: "watch", SessionKey: "agy:conv-99", AutoSessionKey: true, AfterSeq: 4, AutoAck: true, Timeout: 5 * time.Second}); watchReq != want {
 		t.Fatalf("watch req = %+v, want %+v", watchReq, want)
+	}
+}
+
+func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
+	clearMXTaskEnv(t)
+
+	// --resume requires --codex.
+	if _, _, err := runCLI("", "mx", "connect", "--resume"); err == nil {
+		t.Fatal("expected error for --resume without --codex")
+	}
+
+	var got []ipc.MXRequest
+	var ackErr error
+	stubMX(t, func(ctx context.Context, client *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+		got = append(got, req)
+		if req.Action == "connect" {
+			return &ipc.MXResponse{ConnectionID: "c-res", Mode: "codex-resume", SessionKey: req.SessionKey}, nil
+		}
+		if req.Ack {
+			if ackErr != nil {
+				return nil, ackErr
+			}
+			return &ipc.MXResponse{ConnectionID: "c-agy", Acked: 2}, nil
+		}
+		return &ipc.MXResponse{
+			ConnectionID: "c-agy",
+			Items: []ipc.MXMessage{
+				{Seq: 10, Sender: "@alice:test", Body: "First"},
+				{Seq: 11, Sender: "@bob:test", Body: "Second"},
+			},
+		}, nil
+	})
+
+	t.Setenv("CODEX_THREAD_ID", "thread-9")
+	out, _, err := runCLI("", "mx", "connect", "--codex", "--resume")
+	if err != nil || out != "c-res\n" {
+		t.Fatalf("connect --codex --resume out=%q err=%v", out, err)
+	}
+	if !got[0].Resume || got[0].Agent != "codex" {
+		t.Fatalf("connect req = %+v", got[0])
+	}
+
+	// agy PreInvocation hook injects unread messages and acks maxSeq without force_continue.
+	preIn := `{"conversationId":"conv-1","hookEventName":"PreInvocation"}`
+	out, _, err = runCLI(preIn, "mx", "hook", "agy")
+	if err != nil {
+		t.Fatalf("mx hook agy PreInvocation err: %v", err)
+	}
+	var hookOut struct {
+		InjectSteps []struct {
+			UserMessage string `json:"userMessage"`
+		} `json:"injectSteps"`
+		TerminationBehavior string `json:"terminationBehavior"`
+	}
+	if err := json.Unmarshal([]byte(out), &hookOut); err != nil {
+		t.Fatalf("invalid hook output %q: %v", out, err)
+	}
+	if len(hookOut.InjectSteps) != 1 || !strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @alice:test]\nFirst") ||
+		!strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @bob:test]\nSecond") || hookOut.TerminationBehavior != "" {
+		t.Fatalf("unexpected PreInvocation output: %+v", hookOut)
+	}
+	if got[1].SessionKey != "agy:conv-1" || !got[1].Peek || !got[2].Ack || got[2].AckSeq != 11 {
+		t.Fatalf("hook IPC calls = %+v", got[1:])
+	}
+
+	// agy PostInvocation hook sets terminationBehavior=force_continue.
+	postIn := `{"conversationId":"conv-1","hookEventName":"PostInvocation"}`
+	out, _, err = runCLI(postIn, "mx", "hook", "agy")
+	if err != nil {
+		t.Fatalf("mx hook agy PostInvocation err: %v", err)
+	}
+	hookOut = struct {
+		InjectSteps []struct {
+			UserMessage string `json:"userMessage"`
+		} `json:"injectSteps"`
+		TerminationBehavior string `json:"terminationBehavior"`
+	}{}
+	if err := json.Unmarshal([]byte(out), &hookOut); err != nil || hookOut.TerminationBehavior != "force_continue" {
+		t.Fatalf("unexpected PostInvocation output %q err=%v", out, err)
+	}
+
+	// Ack failure fails open with {} so the hook never loops force_continue.
+	ackErr = errors.New("db busy")
+	out, _, err = runCLI(postIn, "mx", "hook", "agy")
+	if err != nil || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("ack failure should fail open with {}, got %q err=%v", out, err)
+	}
+	ackErr = nil
+
+	// Managed mode hook always fails open with {} and does not hit standalone IPC.
+	t.Setenv("DEARDEV_TASK_ID", "task-1")
+	before := len(got)
+	out, _, err = runCLI(postIn, "mx", "hook", "agy")
+	if err != nil || strings.TrimSpace(out) != "{}" || len(got) != before {
+		t.Fatalf("managed hook out=%q err=%v calls=%d", out, err, len(got)-before)
+	}
+	t.Setenv("DEARDEV_TASK_ID", "")
+
+	// Install & check adapters into a temp HOME.
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	out, _, err = runCLI("", "mx", "install")
+	if err != nil || !strings.Contains(out, "pi") || !strings.Contains(out, "opencode") || !strings.Contains(out, "agy") {
+		t.Fatalf("mx install out=%q err=%v", out, err)
+	}
+	out, _, err = runCLI("", "mx", "check")
+	if err != nil || strings.Contains(out, "Missing") {
+		t.Fatalf("mx check out=%q err=%v", out, err)
 	}
 }

@@ -89,6 +89,15 @@ func (r *CodexRunner) Resume(ctx context.Context, sessionID string, req RunReque
 
 // Inject queues a message directly into an active Codex session via `codex queue`.
 func (r *CodexRunner) Inject(ctx context.Context, sessionID, worktreePath, message string) error {
+	return r.inject(ctx, sessionID, worktreePath, message, false)
+}
+
+// InjectResume queues a message into a Codex session with `--resume` to wake an idle thread.
+func (r *CodexRunner) InjectResume(ctx context.Context, sessionID, worktreePath, message string) error {
+	return r.inject(ctx, sessionID, worktreePath, message, true)
+}
+
+func (r *CodexRunner) inject(ctx context.Context, sessionID, worktreePath, message string, resume bool) error {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || strings.HasPrefix(sid, "-") {
 		return fmt.Errorf("codex inject: invalid sessionID %q", sid)
@@ -97,6 +106,9 @@ func (r *CodexRunner) Inject(ctx context.Context, sessionID, worktreePath, messa
 		return fmt.Errorf("codex inject: message is required")
 	}
 	args := []string{"queue", "--thread", sid, "--message", message}
+	if resume {
+		args = append(args, "--resume")
+	}
 	if worktreePath != "" {
 		args = append(args, "-C", worktreePath)
 	}

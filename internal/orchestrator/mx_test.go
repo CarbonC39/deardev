@@ -227,6 +227,27 @@ test "$6" = -C && test "$7" = "$PWD" && test -z "$MX_TEST_TOKEN"
 	_, err = o.MX(ctx, ipc.MXRequest{Action: "disconnect", ConnectionID: conn.ConnectionID})
 	must(t, err)
 	rec.reaction(t, root, "🔒")
+
+	// Resume=true with codex passes --resume to codex queue; Resume=true without codex errors.
+	if _, err := o.MX(ctx, ipc.MXRequest{Action: "connect", Resume: true}); !errors.Is(err, ipc.ErrBadRequest) {
+		t.Fatalf("non-codex resume err = %v, want ErrBadRequest", err)
+	}
+	resumeBin := filepath.Join(dir, "codex-resume")
+	must(t, os.WriteFile(resumeBin, []byte(`#!/bin/sh
+test "$#" = 8 && test "$1" = queue && test "$2" = --thread &&
+test "$3" = resume-session && test "$4" = --message && test "$5" = "Wake up" &&
+test "$6" = --resume && test "$7" = -C && test "$8" = "$PWD"
+`), 0o700))
+	oResume := workflowOrchestrator(t, cfg, nil, mx, runner.NewCodexRunner(runner.CodexOptions{Bin: resumeBin}))
+	connRes, err := oResume.MX(ctx, ipc.MXRequest{Action: "connect", Agent: "codex", SessionID: "resume-session", Directory: dir, Resume: true})
+	must(t, err)
+	if connRes.Mode != "codex-resume" {
+		t.Fatalf("resume connect = %+v", connRes)
+	}
+	allEvs := rec.snapshot()
+	resumeRoot := allEvs[len(allEvs)-1].ID
+	oResume.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$wake", ThreadRootID: resumeRoot, Body: "Wake up"})
+	rec.reaction(t, "$wake", "👀")
 }
 
 func TestMXExpiredConnection(t *testing.T) {

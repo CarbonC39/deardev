@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/adapters"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/skill"
 )
@@ -118,7 +119,7 @@ func newMXCmd() *cobra.Command {
 	}
 	mx.PersistentFlags().BoolVar(&asJSON, "json", false, "output response as JSON")
 
-	var codex bool
+	var codex, codexResume bool
 	var connectSessionKey string
 	connectCmd := &cobra.Command{
 		Use:   "connect [message... | -]",
@@ -127,6 +128,9 @@ func newMXCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if hasManagedTaskEnv() {
 				return errors.New("mx connect is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			if codexResume && !codex {
+				return errors.New("--resume requires --codex")
 			}
 			client, err := daemonClient()
 			if err != nil {
@@ -157,6 +161,7 @@ func newMXCmd() *cobra.Command {
 				req.Agent = "codex"
 				req.SessionID = sid
 				req.Directory = cwd
+				req.Resume = codexResume
 			}
 			resp, err := callMX(cmd.Context(), client, req)
 			if err != nil {
@@ -178,7 +183,8 @@ func newMXCmd() *cobra.Command {
 			return nil
 		},
 	}
-	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (no resume; falls back to inbox)")
+	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (falls back to inbox)")
+	connectCmd.Flags().BoolVar(&codexResume, "resume", false, "pass --resume to `codex queue` to wake an idle session (requires --codex)")
 	connectCmd.Flags().StringVar(&connectSessionKey, "session-key", "", "logical session key for automatic connection lookup (auto-detected when available)")
 	mx.AddCommand(connectCmd)
 
@@ -375,6 +381,78 @@ func newMXCmd() *cobra.Command {
 	disconnectCmd.Flags().StringVar(&disconnectSessionKey, "session-key", "", "session key to resolve an active standalone connection")
 	mx.AddCommand(disconnectCmd)
 
+	var installAgents []string
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install bundled standalone Matrix adapters for pi, opencode, and agy",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasManagedTaskEnv() {
+				return errors.New("mx install is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			installed, err := adapters.Install(home, installAgents)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), installed)
+			}
+			for _, target := range installed {
+				fmt.Fprintf(cmd.OutOrStdout(), "Installed %-9s %s\n", target.Name, target.Path)
+			}
+			return nil
+		},
+	}
+	installCmd.Flags().StringArrayVar(&installAgents, "agent", nil, "install adapter for a specific agent: pi, opencode, or agy (repeatable)")
+	mx.AddCommand(installCmd)
+
+	checkCmd := &cobra.Command{
+		Use:   "check",
+		Short: "Check installation status of bundled standalone Matrix adapters",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasManagedTaskEnv() {
+				return errors.New("mx check is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			installed, missing := adapters.CheckInstalled(home)
+			if asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), map[string]any{
+					"installed": installed,
+					"missing":   missing,
+				})
+			}
+			for _, target := range installed {
+				fmt.Fprintf(cmd.OutOrStdout(), "Installed %-9s %s\n", target.Name, target.Path)
+			}
+			for _, target := range missing {
+				fmt.Fprintf(cmd.OutOrStdout(), "Missing   %-9s %s\n", target.Name, target.Path)
+			}
+			return nil
+		},
+	}
+	mx.AddCommand(checkCmd)
+
+	hookCmd := &cobra.Command{
+		Use:   "hook <agent>",
+		Short: "Run a lifecycle hook handler that drains Matrix inbox replies (currently: agy)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.ToLower(strings.TrimSpace(args[0])) != "agy" {
+				return fmt.Errorf("unsupported hook agent %q (expected agy)", args[0])
+			}
+			return runAgyMXHook(cmd)
+		},
+	}
+	mx.AddCommand(hookCmd)
+
 	for _, tool := range []struct {
 		name, short string
 		send        func(*ipc.Client, context.Context, ipc.ToolAuth, ipc.ToolMXMessageRequest) (*ipc.ActionResponse, error)
@@ -468,6 +546,85 @@ func newMXCmd() *cobra.Command {
 		mx.AddCommand(sub)
 	}
 	return mx
+}
+
+func runAgyMXHook(cmd *cobra.Command) error {
+	empty := func() error {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), "{}")
+		return err
+	}
+	if hasManagedTaskEnv() {
+		return empty()
+	}
+	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return empty()
+	}
+	var in struct {
+		ConversationID string `json:"conversationId"`
+		HookEventName  string `json:"hookEventName"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return empty()
+	}
+	convID := strings.TrimSpace(in.ConversationID)
+	if convID == "" {
+		return empty()
+	}
+	client, err := daemonClient()
+	if err != nil {
+		return empty()
+	}
+	hookCtx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
+	defer cancel()
+
+	sessionKey := "agy:" + convID
+	resp, err := callMX(hookCtx, client, ipc.MXRequest{
+		Action:     "inbox",
+		SessionKey: sessionKey,
+		Peek:       true,
+	})
+	if err != nil || resp == nil || len(resp.Items) == 0 {
+		return empty()
+	}
+
+	var parts []string
+	var maxSeq int64
+	for _, item := range resp.Items {
+		if item.Seq > maxSeq {
+			maxSeq = item.Seq
+		}
+		header := "[Matrix]"
+		if item.Sender != "" {
+			header = fmt.Sprintf("[Matrix from %s]", item.Sender)
+		}
+		parts = append(parts, header+"\n"+item.Body)
+	}
+	if maxSeq <= 0 || len(parts) == 0 {
+		return empty()
+	}
+	if _, err := callMX(hookCtx, client, ipc.MXRequest{
+		Action:     "inbox",
+		SessionKey: sessionKey,
+		Ack:        true,
+		AckSeq:     maxSeq,
+	}); err != nil {
+		return empty()
+	}
+
+	type injectStep struct {
+		UserMessage string `json:"userMessage"`
+	}
+	out := struct {
+		InjectSteps         []injectStep `json:"injectSteps,omitempty"`
+		TerminationBehavior string       `json:"terminationBehavior,omitempty"`
+	}{
+		InjectSteps: []injectStep{{UserMessage: strings.Join(parts, "\n\n")}},
+	}
+	if in.HookEventName == "PostInvocation" {
+		out.TerminationBehavior = "force_continue"
+	}
+	return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 }
 
 func newFJCmd() *cobra.Command {
