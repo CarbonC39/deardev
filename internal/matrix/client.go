@@ -340,8 +340,8 @@ func (c *Client) RunSyncLoop(
 	return c.runSyncLoopWithCallbacks(ctx, sinceToken, onToken, onMessage, false)
 }
 
-// RunSyncLoopWithStaleReplies marks old conversation events as stale so
-// independent bindings can accept them within their own lifetime.
+// RunSyncLoopWithStaleReplies marks old threaded messages as stale so the
+// caller can handle them according to the conversation's delivery rules.
 func (c *Client) RunSyncLoopWithStaleReplies(
 	ctx context.Context,
 	sinceToken string,
@@ -468,7 +468,7 @@ func (c *Client) runSyncLoop(
 		if evt.Timestamp > 0 {
 			ts = time.UnixMilli(evt.Timestamp).UTC()
 			if c.staleAge > 0 && c.now().Sub(ts) > c.staleAge {
-				if !allowStaleReplies || parsed.IsCommand || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
+				if !allowStaleReplies || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
 					c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
 					return
 				}
@@ -634,7 +634,10 @@ func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) 
 
 	if rel := msg.RelatesTo; rel != nil {
 		if rel.Type == event.RelReplace {
-			return IncomingMessage{}, false
+			return IncomingMessage{
+				ReplyToEventID:    string(rel.EventID),
+				UnsupportedReason: "Message edits are unsupported here. Please send a new message.",
+			}, rel.EventID != ""
 		}
 		threadRoot = string(rel.GetThreadParent())
 		replyTo = string(rel.GetReplyTo())

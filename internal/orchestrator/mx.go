@@ -29,16 +29,16 @@ type mxWaiter struct {
 	answer       chan string
 }
 
-func (o *Orchestrator) subscribeMX(connectionID string) (chan struct{}, func()) {
+func (o *Orchestrator) subscribeMX(connectionID string, watcher bool) (chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	o.mxSubMu.Lock()
 	if o.mxSubs == nil {
-		o.mxSubs = make(map[string]map[chan struct{}]struct{})
+		o.mxSubs = make(map[string]map[chan struct{}]bool)
 	}
 	if o.mxSubs[connectionID] == nil {
-		o.mxSubs[connectionID] = make(map[chan struct{}]struct{})
+		o.mxSubs[connectionID] = make(map[chan struct{}]bool)
 	}
-	o.mxSubs[connectionID][ch] = struct{}{}
+	o.mxSubs[connectionID][ch] = watcher
 	o.mxSubMu.Unlock()
 	return ch, func() {
 		o.mxSubMu.Lock()
@@ -68,6 +68,17 @@ func (o *Orchestrator) hasMXSubscribers(connectionID string) bool {
 	o.mxSubMu.Lock()
 	defer o.mxSubMu.Unlock()
 	return len(o.mxSubs[connectionID]) > 0
+}
+
+func (o *Orchestrator) hasMXWatcher(connectionID string) bool {
+	o.mxSubMu.Lock()
+	defer o.mxSubMu.Unlock()
+	for _, watcher := range o.mxSubs[connectionID] {
+		if watcher {
+			return true
+		}
+	}
+	return false
 }
 
 func toIPCMXMessages(connectionID string, items []store.MXMessage) ([]ipc.MXMessage, []string) {
@@ -102,9 +113,22 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 		if req.ConnectionID != "" {
 			return nil, fmt.Errorf("%w: connect creates a new connection", ipc.ErrBadRequest)
 		}
-	case "inbox", "disconnect":
+		if req.Agent != "" && !ipc.ValidMXAgent(req.Agent) {
+			return nil, fmt.Errorf("%w: unknown Matrix agent", ipc.ErrBadRequest)
+		}
+	case "inbox", "disconnect", "status":
 		if req.ConnectionID == "" && req.SessionKey == "" {
 			return nil, fmt.Errorf("%w: connection ID or session key is required", ipc.ErrBadRequest)
+		}
+		if req.Action == "status" {
+			switch {
+			case req.State != "" && !ipc.ValidMXState(req.State):
+				return nil, fmt.Errorf("%w: state must be running, idle, waiting, or unknown", ipc.ErrBadRequest)
+			case req.Agent != "" && !ipc.ValidMXAgent(req.Agent):
+				return nil, fmt.Errorf("%w: unknown Matrix agent", ipc.ErrBadRequest)
+			case req.UpToSeq < 0 || (req.UpToSeq > 0 && req.State != "idle"):
+				return nil, fmt.Errorf("%w: a positive up_to_seq requires idle state", ipc.ErrBadRequest)
+			}
 		}
 		if req.Action == "inbox" {
 			if req.AckSeq < 0 || req.AfterSeq < 0 {
@@ -206,7 +230,7 @@ func (o *Orchestrator) MXWatch(ctx context.Context, req ipc.MXRequest, onReady f
 		o.unlockMX()
 		return err
 	}
-	subCh, unsub := o.subscribeMX(c.ID)
+	subCh, unsub := o.subscribeMX(c.ID, true)
 	o.unlockMX()
 	defer unsub()
 
@@ -282,7 +306,7 @@ func (o *Orchestrator) mxWaitInbox(ctx context.Context, req ipc.MXRequest) (*ipc
 		o.unlockMX()
 		return nil, err
 	}
-	subCh, unsub := o.subscribeMX(c.ID)
+	subCh, unsub := o.subscribeMX(c.ID, false)
 	defer unsub()
 
 	readItems := func() ([]store.MXMessage, error) {
@@ -356,7 +380,7 @@ func (o *Orchestrator) resolveMXConnection(ctx context.Context, roomID, connecti
 			if allowMissingAuto {
 				return store.MXConnection{}, nil
 			}
-			return store.MXConnection{}, fmt.Errorf("%w: no active Matrix connection for session key %q", ipc.ErrNotFound, sessionKey)
+			return store.MXConnection{}, fmt.Errorf("%w: no active Matrix connection for this session", ipc.ErrNotFound)
 		}
 		return c, err
 	}
@@ -393,6 +417,9 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 	}
 	resp := &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}
 	switch req.Action {
+	case "status":
+		status, err := o.mxStatus(ctx, c, req)
+		return status, nil, err
 	case "inbox":
 		if req.Ack || req.AckSeq > 0 {
 			resp.Acked, err = o.mxAck(ctx, c.ID, req.AckSeq, req.Exact)
@@ -451,6 +478,9 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		return resp, nil, nil
 	}
 	if c.ID != "" {
+		if err := o.store.UpdateMXConnectionStatus(saveCtx, c.ID, store.MXStatusUpdate{State: "waiting"}); err != nil {
+			return nil, nil, err
+		}
 		targets, err := o.store.FinishMXProcessing(saveCtx, c.ID)
 		if err != nil {
 			return nil, nil, err
@@ -465,11 +495,20 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 }
 
 func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
-	c := store.MXConnection{RoomID: o.matrix.RoomID(), Mode: "inbox", SessionKey: req.SessionKey}
-	if req.Resume && req.Agent != "codex" {
+	c := store.MXConnection{
+		RoomID: o.matrix.RoomID(), Mode: "inbox", SessionKey: req.SessionKey, Agent: req.Agent, AgentProcUID: -1,
+	}
+	if !ipc.ValidMXAgent(c.Agent) {
+		c.Agent = ipc.MXAgentForSessionKey(c.SessionKey)
+	}
+	if p := verifyMXProcess(req.PID); p != nil {
+		c.AgentPID, c.AgentProcStartTime, c.AgentProcUID, c.AgentProcComm = p.PID, p.StartTime, p.UID, p.Comm
+	}
+	useCodexQueue := req.Agent == "codex" && (req.SessionID != "" || req.Directory != "")
+	if req.Resume && !useCodexQueue {
 		return nil, fmt.Errorf("%w: resume is only supported with codex connections", ipc.ErrBadRequest)
 	}
-	if req.Agent == "codex" {
+	if useCodexQueue {
 		sid := strings.TrimSpace(req.SessionID)
 		dir := req.Directory
 		if sid == "" || strings.HasPrefix(sid, "-") || strings.ContainsRune(sid, 0) || !filepath.IsAbs(dir) || strings.ContainsRune(dir, 0) {
@@ -497,6 +536,7 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 		return nil, err
 	}
 	c.ID = hex.EncodeToString(token[:])
+	c.Title = mxStatusText(c, req.Message, 80)
 	plain := "🔗 Inbox connected (24h)\nReply in this thread. Messages are saved to the inbox."
 	htmlBody := "🔗 " + matrix.FormatBold("Inbox connected (24h)") + "<br><em>Reply in this thread. Messages are saved to the inbox.</em>"
 	if c.Mode == "codex" || c.Mode == "codex-resume" {
@@ -603,8 +643,18 @@ func (o *Orchestrator) routeMX(ctx context.Context, msg matrix.IncomingMessage) 
 	if notice != "" {
 		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if _, err := o.matrix.SendInThread(sendCtx, root, msg.EventID, notice, ""); err != nil {
+		eventID, err := o.matrix.SendInThread(sendCtx, root, msg.EventID, notice, "")
+		if err != nil {
 			o.logger.Printf("send independent Matrix notice for %s: %v", msg.EventID, err)
+		} else if eventID != "" {
+			roomID := o.matrix.RoomID()
+			ref, err := o.mxRelationRef(sendCtx, roomID, msg.EventID)
+			if err == nil && ref != nil && ref.Kind == mxRef {
+				err = o.store.SaveMatrixRef(sendCtx, roomID, eventID, mxRef, ref.Target)
+			}
+			if err != nil {
+				o.logger.Printf("save independent Matrix notice reference: %v", err)
+			}
 		}
 	}
 	return handled, nil
@@ -612,70 +662,89 @@ func (o *Orchestrator) routeMX(ctx context.Context, msg matrix.IncomingMessage) 
 
 func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage) (handled bool, root, reaction, notice string, err error) {
 	roomID := o.matrix.RoomID()
-	var ref *store.MatrixRef
-	for _, id := range []string{msg.ThreadRootID, msg.ReplyToEventID} {
-		if id == "" {
-			continue
-		}
-		found, err := o.store.GetMatrixRef(ctx, roomID, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return true, "", "", "", err
-		}
-		if found.Kind == mxRef {
-			ref = found
-			break
-		}
+	thread, err := o.mxRelationRef(ctx, roomID, msg.ThreadRootID)
+	if err != nil {
+		return true, "", "", "", err
 	}
-	if ref == nil {
+	reply, err := o.mxRelationRef(ctx, roomID, msg.ReplyToEventID)
+	if err != nil {
+		return true, "", "", "", err
+	}
+	ref := thread
+	if ref == nil || ref.Kind != mxRef {
+		ref = reply
+	}
+	if ref == nil || ref.Kind != mxRef {
 		return false, "", "", "", nil
 	}
 	if msg.EventID == "" || !slices.Contains(o.matrix.AllowedUsers(), msg.Sender) {
 		return true, "", "", "", nil
 	}
-	if msg.UnsupportedReason != "" {
-		root = ref.EventID
-		if ref.Target != "" {
-			if c, cerr := o.store.GetMXConnection(ctx, roomID, ref.Target); cerr == nil {
-				root = c.ThreadID
-			}
-		}
-		_, claimed, recErr := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
-		if recErr != nil || !claimed {
-			return true, "", "", "", recErr
-		}
-		return true, root, "⚠️", msg.UnsupportedReason, nil
-	}
-	if strings.TrimSpace(msg.Body) == "" {
-		return true, "", "", "", nil
-	}
-	if msg.IsCommand || strings.HasPrefix(strings.TrimSpace(msg.Body), "!") {
-		return true, "", "❌", "", nil
-	}
 
 	root = ref.EventID
+	if msg.ThreadRootID != "" {
+		root = msg.ThreadRootID
+	}
+	reject := func(emoji, text string) (bool, string, string, string, error) {
+		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
+		if err != nil || !claimed {
+			return true, "", "", "", err
+		}
+		return true, root, emoji, text, nil
+	}
+	if thread != nil && reply != nil && (thread.Kind != reply.Kind || thread.Target != reply.Target ||
+		(thread.Target == "" && thread.EventID != reply.EventID)) {
+		return reject("❌", "The thread and reply point to different conversations.")
+	}
+
 	var c store.MXConnection
 	if ref.Target != "" {
 		c, err = o.store.GetMXConnection(ctx, roomID, ref.Target)
 		if errors.Is(err, sql.ErrNoRows) {
-			if msg.ThreadRootID != "" && msg.ThreadRootID != root {
-				return true, "", "", "", nil
+			canonical, err := o.store.GetMXThreadRoot(ctx, roomID, ref.Target)
+			if err == nil {
+				root = canonical
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return true, "", "", "", err
 			}
-			return true, root, "❌", "Message not delivered. This connection has closed or expired.", nil
+			return reject("❌", "Message not delivered. This connection has closed or expired.")
 		}
 		if err != nil {
 			return true, "", "", "", err
 		}
 		root = c.ThreadID
+		if msg.ThreadRootID != "" && msg.ThreadRootID != root {
+			return reject("❌", "The thread and reply point to different conversations.")
+		}
 	}
-	if msg.ThreadRootID != "" && msg.ThreadRootID != root {
-		return true, "", "", "", nil
+	if msg.UnsupportedReason != "" {
+		return reject("⚠️", msg.UnsupportedReason)
+	}
+	if msg.Stale {
+		return reject("❌", "This message arrived while deardev was offline. Please resend it if still needed.")
+	}
+	if msg.IsCommand || strings.HasPrefix(strings.TrimSpace(msg.Body), "!") {
+		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
+		if err != nil || !claimed {
+			return true, "", "", "", err
+		}
+		if c.ID == "" {
+			return true, root, "❌", "Commands require a standalone connection. Send !help in the main room.", nil
+		}
+		reaction, notice, err = o.handleMXThreadCommand(ctx, c, msg)
+		return true, root, reaction, notice, err
+	}
+	if strings.TrimSpace(msg.Body) == "" {
+		return reject("❌", "Please send a text message.")
 	}
 	if w := o.matchMXWaiter(c.ID, root, msg); w != nil {
 		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Sender, "")
 		if claimed {
+			if c.ID != "" {
+				if err := o.store.UpdateMXConnectionStatus(ctx, c.ID, store.MXStatusUpdate{State: "running"}); err != nil {
+					o.logger.Printf("update Matrix connection after answer: %v", err)
+				}
+			}
 			w.answer <- msg.Body
 			o.mxWaiters.Delete(w.eventID)
 			return true, "", "", "", err
@@ -766,6 +835,11 @@ func (o *Orchestrator) mxInject(ctx context.Context, c store.MXConnection, messa
 	if injectErr != nil {
 		o.logger.Printf("queue independent Matrix message for Codex: %v", injectErr)
 		return false
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)
+	defer saveCancel()
+	if err := o.store.UpdateMXConnectionStatus(saveCtx, c.ID, store.MXStatusUpdate{State: "running", Agent: "codex"}); err != nil {
+		o.logger.Printf("update Codex Matrix connection status: %v", err)
 	}
 	return true
 }

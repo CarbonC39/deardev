@@ -14,19 +14,20 @@ import (
 type CommandKind string
 
 const (
-	CmdRun      CommandKind = "run"
-	CmdNew      CommandKind = "new"
-	CmdIssue    CommandKind = "issue"
-	CmdStatus   CommandKind = "status"
-	CmdTask     CommandKind = "task"
-	CmdLogs     CommandKind = "logs"
-	CmdSteer    CommandKind = "steer"
-	CmdFresh    CommandKind = "fresh"
-	CmdStop     CommandKind = "stop"
-	CmdClean    CommandKind = "clean"
-	CmdShutdown CommandKind = "shutdown"
-	CmdHelp     CommandKind = "help"
-	CmdUnknown  CommandKind = "unknown"
+	CmdRun        CommandKind = "run"
+	CmdNew        CommandKind = "new"
+	CmdIssue      CommandKind = "issue"
+	CmdStatus     CommandKind = "status"
+	CmdTask       CommandKind = "task"
+	CmdDisconnect CommandKind = "disconnect"
+	CmdLogs       CommandKind = "logs"
+	CmdSteer      CommandKind = "steer"
+	CmdFresh      CommandKind = "fresh"
+	CmdStop       CommandKind = "stop"
+	CmdClean      CommandKind = "clean"
+	CmdShutdown   CommandKind = "shutdown"
+	CmdHelp       CommandKind = "help"
+	CmdUnknown    CommandKind = "unknown"
 )
 
 const (
@@ -76,7 +77,7 @@ func ParseCommandInContext(body string, inTaskContext, inIssueContext bool) (Com
 	name := strings.ToLower(head[1:])
 	if noteBody != "" {
 		switch name {
-		case "status", "ps", "task", "logs", "stop", "clean", "cleanup", "shutdown", "help":
+		case "status", "ps", "task", "info", "disconnect", "close", "logs", "stop", "clean", "cleanup", "shutdown", "help":
 			return unknownCmd(body, fmt.Sprintf("!%s does not accept a message body", name)), true
 		}
 	}
@@ -90,8 +91,10 @@ func ParseCommandInContext(body string, inTaskContext, inIssueContext bool) (Com
 		return parseIssue(body, rest, noteBody), true
 	case "status", "ps":
 		return parseNoArgs(trimmed, CmdStatus, name, rest), true
-	case "task":
+	case "task", "info":
 		return parseSingleTarget(trimmed, CmdTask, name, rest, inTaskContext), true
+	case "disconnect", "close":
+		return parseSingleTarget(trimmed, CmdDisconnect, name, rest, inTaskContext), true
 	case "logs":
 		return parseLogs(body, rest, inTaskContext), true
 	case "steer":
@@ -128,7 +131,7 @@ func parseSingleTarget(raw string, kind CommandKind, name, rest string, inTaskCo
 	}
 	args := strings.Fields(rest)
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		return unknownCmd(raw, fmt.Sprintf("usage: !%s <task-id>", name))
+		return unknownCmd(raw, fmt.Sprintf("usage: !%s <id>", name))
 	}
 	return Command{Kind: kind, Raw: raw, Target: args[0]}
 }
@@ -519,8 +522,8 @@ func HelpText() (plain string, htmlBody string) {
 		{
 			title: "Inspect & guide",
 			items: []item{
-				{"!status", "Show running, waiting, and recent tasks plus power status (alias !ps)"},
-				{"!task [id]", "Show task details"},
+				{"!status", "Show tasks, connections, and power status (alias !ps)"},
+				{"!task [id]", "Show task or connection details (alias !info)"},
 				{"!logs [id] [N]", "Show the last N log lines (default 20, max 200)"},
 				{"!steer [id] [-- <note>]", "Interrupt the current turn and continue with new guidance (in-thread: !steer <note>)"},
 				{"!fresh [id] [--agent <a>] [--model <m>] [-- <note>]", "Start a fresh agent session in the existing worktree"},
@@ -529,6 +532,7 @@ func HelpText() (plain string, htmlBody string) {
 		{
 			title: "Control & maintenance",
 			items: []item{
+				{"!disconnect [cN]", "Close a standalone connection (alias !close)"},
 				{"!stop [id]", "Stop a task while keeping its worktree and session"},
 				{"!clean [id]", "Remove the local worktree and task artifacts (alias !cleanup)"},
 				{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check idle status and shut down, or arm shutdown after tasks finish"},
@@ -537,8 +541,8 @@ func HelpText() (plain string, htmlBody string) {
 		},
 	}
 
-	const intro = "Reply directly in a task thread to continue the conversation without a `!` prefix."
-	const tip = "Tip: short IDs (3 or #3) are supported, and [id] can be omitted inside a task thread or reply. For !new, use -a <agent> or -- so the first word of your goal is not parsed as an agent."
+	const intro = "Reply directly in a task or connection thread to continue the conversation without a `!` prefix."
+	const tip = "Use #3 for tasks and c3 for connections. Inside a thread, omit the ID to refer to that thread. For !new, use -a <agent> or -- so the first word of your goal is not parsed as an agent."
 
 	var p, h strings.Builder
 	p.WriteString("deardev command reference\n")

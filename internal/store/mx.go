@@ -42,6 +42,23 @@ const (
 type MXConnection struct {
 	ID, RoomID, ThreadID, Mode, SessionID, Directory, SessionKey string
 	ExpiresAt                                                    time.Time
+	ShortID, UnreadCount                                         int64
+	Agent, Title, AgentState, StateDetail, StateUpdatedAt        string
+	AgentPID, AgentProcUID                                       int
+	AgentProcStartTime                                           int64
+	AgentProcComm                                                string
+}
+
+type MXProcessIdentity struct {
+	PID, UID  int
+	StartTime int64
+	Comm      string
+}
+
+type MXStatusUpdate struct {
+	State, Detail, Agent string
+	DetailSet            bool
+	Process              *MXProcessIdentity
 }
 
 type MXMessage struct {
@@ -67,6 +84,16 @@ func (s *Store) migrateMXTables() error {
 			name: "mx_connections",
 			cols: []struct{ name, def string }{
 				{"session_key", "TEXT NOT NULL DEFAULT ''"},
+				{"short_id", "INTEGER NOT NULL DEFAULT 0"},
+				{"agent", "TEXT NOT NULL DEFAULT ''"},
+				{"title", "TEXT NOT NULL DEFAULT ''"},
+				{"agent_state", "TEXT NOT NULL DEFAULT 'unknown'"},
+				{"state_detail", "TEXT NOT NULL DEFAULT ''"},
+				{"state_updated_at", "TEXT NOT NULL DEFAULT ''"},
+				{"agent_pid", "INTEGER NOT NULL DEFAULT 0"},
+				{"agent_proc_starttime", "INTEGER NOT NULL DEFAULT 0"},
+				{"agent_proc_uid", "INTEGER NOT NULL DEFAULT -1"},
+				{"agent_proc_comm", "TEXT NOT NULL DEFAULT ''"},
 			},
 		},
 		{
@@ -114,41 +141,153 @@ func (s *Store) migrateMXTables() error {
 	if _, err := tx.Exec(`UPDATE mx_received SET state='queued' WHERE state='' AND pending<>''`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mx_connections_short_id
+		ON mx_connections(short_id) WHERE short_id > 0`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_matrix_refs_mx_target
+		ON matrix_refs(room_id,target) WHERE kind='independent' AND target<>''`); err != nil {
+		return err
+	}
+	if err := backfillMXShortIDs(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func backfillMXShortIDs(tx *sql.Tx) error {
+	ctx := context.Background()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM mx_connections WHERE short_id=0 AND closed=0 AND expires_at>?
+ORDER BY rowid`, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	ids, err := scanEventIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		shortID, err := nextMXShortID(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET short_id=? WHERE id=?`, shortID, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nextMXShortID(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO kv(key,value,updated_at)
+VALUES ('mx:next_short_id', (SELECT COALESCE(MAX(short_id),0)+1 FROM mx_connections WHERE short_id>0), ?)
+ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(kv.value AS INTEGER)+1, CAST(excluded.value AS INTEGER)),
+updated_at=excluded.updated_at RETURNING value`, reactionTime()).Scan(&id)
+	return id, err
 }
 
 func (s *Store) CreateMXConnection(ctx context.Context, c MXConnection) error {
 	return s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mx_connections
-(id,room_id,thread_id,mode,session_id,directory,session_key,expires_at) VALUES (?,?,?,?,?,?,?,?)`,
-			c.ID, c.RoomID, c.ThreadID, c.Mode, c.SessionID, c.Directory, c.SessionKey, c.ExpiresAt.UnixMilli()); err != nil {
+		shortID, err := nextMXShortID(ctx, tx)
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO matrix_refs(room_id,event_id,kind,target,created_at)
+		if c.AgentPID == 0 {
+			c.AgentProcUID = -1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mx_connections
+(id,room_id,thread_id,mode,session_id,directory,session_key,expires_at,short_id,agent,title,
+agent_pid,agent_proc_starttime,agent_proc_uid,agent_proc_comm) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.RoomID, c.ThreadID, c.Mode, c.SessionID, c.Directory, c.SessionKey, c.ExpiresAt.UnixMilli(),
+			shortID, c.Agent, c.Title, c.AgentPID, c.AgentProcStartTime, c.AgentProcUID, c.AgentProcComm); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO matrix_refs(room_id,event_id,kind,target,created_at)
 VALUES (?,?,'independent',?,?)`, c.RoomID, c.ThreadID, c.ID, formatTime(time.Now().UTC()))
 		return err
 	})
 }
 
-func (s *Store) GetMXConnection(ctx context.Context, roomID, id string) (MXConnection, error) {
-	c := MXConnection{ID: id, RoomID: roomID}
+const activeMXConnections = `SELECT id,room_id,thread_id,mode,session_id,directory,session_key,expires_at,
+short_id,agent,title,agent_state,state_detail,state_updated_at,agent_pid,agent_proc_starttime,agent_proc_uid,agent_proc_comm,
+(SELECT COUNT(*) FROM mx_received WHERE connection_id=c.id AND (state='queued' OR pending<>''))
+FROM mx_connections c WHERE room_id=? AND closed=0 AND expires_at>?`
+
+func scanMXConnection(row interface{ Scan(...any) error }) (MXConnection, error) {
+	var c MXConnection
 	var expires int64
-	err := s.db.QueryRowContext(ctx, `SELECT thread_id,mode,session_id,directory,session_key,expires_at
-FROM mx_connections WHERE id=? AND room_id=? AND closed=0 AND expires_at>?`,
-		id, roomID, time.Now().UnixMilli()).Scan(&c.ThreadID, &c.Mode, &c.SessionID, &c.Directory, &c.SessionKey, &expires)
-	c.ExpiresAt = time.UnixMilli(expires)
+	err := row.Scan(&c.ID, &c.RoomID, &c.ThreadID, &c.Mode, &c.SessionID, &c.Directory, &c.SessionKey, &expires,
+		&c.ShortID, &c.Agent, &c.Title, &c.AgentState, &c.StateDetail, &c.StateUpdatedAt, &c.AgentPID,
+		&c.AgentProcStartTime, &c.AgentProcUID, &c.AgentProcComm, &c.UnreadCount)
+	c.ExpiresAt = time.UnixMilli(expires).UTC()
 	return c, err
 }
 
+func (s *Store) GetMXConnection(ctx context.Context, roomID, id string) (MXConnection, error) {
+	return scanMXConnection(s.db.QueryRowContext(ctx, activeMXConnections+` AND id=?`, roomID, time.Now().UnixMilli(), id))
+}
+
 func (s *Store) GetMXConnectionBySessionKey(ctx context.Context, roomID, sessionKey string) (MXConnection, error) {
-	c := MXConnection{RoomID: roomID, SessionKey: sessionKey}
-	var expires int64
-	err := s.db.QueryRowContext(ctx, `SELECT id,thread_id,mode,session_id,directory,expires_at
-FROM mx_connections WHERE room_id=? AND session_key=? AND session_key<>'' AND closed=0 AND expires_at>?
-ORDER BY expires_at DESC, rowid DESC LIMIT 1`,
-		roomID, sessionKey, time.Now().UnixMilli()).Scan(&c.ID, &c.ThreadID, &c.Mode, &c.SessionID, &c.Directory, &expires)
-	c.ExpiresAt = time.UnixMilli(expires)
-	return c, err
+	return scanMXConnection(s.db.QueryRowContext(ctx, activeMXConnections+` AND session_key=? AND session_key<>''
+ORDER BY expires_at DESC, rowid DESC LIMIT 1`, roomID, time.Now().UnixMilli(), sessionKey))
+}
+
+func (s *Store) GetMXConnectionByShortID(ctx context.Context, roomID string, shortID int64) (MXConnection, error) {
+	return scanMXConnection(s.db.QueryRowContext(ctx, activeMXConnections+` AND short_id=? AND short_id>0`,
+		roomID, time.Now().UnixMilli(), shortID))
+}
+
+// GetMXThreadRoot resolves the first reference, which is registered with the
+// connection before any replies. It also works after the connection is pruned.
+func (s *Store) GetMXThreadRoot(ctx context.Context, roomID, id string) (string, error) {
+	var root string
+	err := s.db.QueryRowContext(ctx, `SELECT event_id FROM matrix_refs
+WHERE room_id=? AND target=? AND kind='independent' AND target<>'' ORDER BY rowid LIMIT 1`, roomID, id).Scan(&root)
+	return root, err
+}
+
+func (s *Store) ListActiveMXConnections(ctx context.Context, roomID string) ([]MXConnection, error) {
+	rows, err := s.db.QueryContext(ctx, activeMXConnections+` ORDER BY short_id`, roomID, time.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var connections []MXConnection
+	for rows.Next() {
+		c, err := scanMXConnection(rows)
+		if err != nil {
+			return nil, err
+		}
+		connections = append(connections, c)
+	}
+	return connections, rows.Err()
+}
+
+func (s *Store) UpdateMXConnectionStatus(ctx context.Context, id string, update MXStatusUpdate) error {
+	p := update.Process
+	if p == nil {
+		p = &MXProcessIdentity{}
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE mx_connections SET
+agent_state=COALESCE(NULLIF(?,''),agent_state),
+state_detail=CASE WHEN ? THEN ? ELSE state_detail END,
+agent=COALESCE(NULLIF(?,''),agent),
+agent_pid=CASE WHEN ?>0 THEN ? ELSE agent_pid END,
+agent_proc_starttime=CASE WHEN ?>0 THEN ? ELSE agent_proc_starttime END,
+agent_proc_uid=CASE WHEN ?>0 THEN ? ELSE agent_proc_uid END,
+agent_proc_comm=CASE WHEN ?>0 THEN ? ELSE agent_proc_comm END,
+state_updated_at=? WHERE id=? AND closed=0 AND expires_at>?`,
+		update.State, update.DetailSet || update.Detail != "" || update.State != "", update.Detail, update.Agent,
+		p.PID, p.PID, p.PID, p.StartTime, p.PID, p.UID, p.PID, p.Comm, reactionTime(), id, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
 }
 
 func (s *Store) CloseMXConnection(ctx context.Context, id string) error {
@@ -172,7 +311,11 @@ func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection,
 			}
 			targets = append(targets, c.ThreadID)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='' WHERE id=?`, c.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='',
+agent_state=CASE WHEN ? THEN 'idle' ELSE agent_state END,
+state_detail=CASE WHEN ? THEN '' ELSE state_detail END,
+state_updated_at=CASE WHEN ? THEN ? ELSE state_updated_at END WHERE id=?`,
+			emoji == "✅", emoji == "✅", emoji == "✅", reactionTime(), c.ID); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, c.ID)
@@ -189,14 +332,36 @@ func (s *Store) RecordMXEvent(ctx context.Context, roomID, eventID, connectionID
 		state = MXQueued
 	}
 	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `INSERT INTO mx_received(room_id,event_id,connection_id,sender,pending,received_at,state)
-VALUES (?,?,?,?,?,?,?) ON CONFLICT(room_id,event_id) DO NOTHING RETURNING seq`,
-			roomID, eventID, connectionID, sender, pending, reactionTime(), state).Scan(&seq)
+		// A callback can outlive a connection that was replaced under the same session
+		// key. Keep sequence numbers increasing even after old inbox rows are deleted.
+		var nextSeq int64
+		err := tx.QueryRowContext(ctx, `INSERT INTO kv(key,value,updated_at)
+VALUES ('mx:next_seq', (SELECT COALESCE(MAX(seq),0)+1 FROM mx_received), ?)
+ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(kv.value AS INTEGER)+1, CAST(excluded.value AS INTEGER)),
+updated_at=excluded.updated_at RETURNING value`, reactionTime()).Scan(&nextSeq)
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `INSERT INTO mx_received(seq,room_id,event_id,connection_id,sender,pending,received_at,state)
+SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+	SELECT 1 FROM matrix_refs WHERE room_id=? AND event_id=? AND kind='independent'
+) ON CONFLICT(room_id,event_id) DO NOTHING RETURNING seq`,
+			nextSeq, roomID, eventID, connectionID, sender, pending, reactionTime(), state, roomID, eventID).Scan(&seq)
 		if err == sql.ErrNoRows {
 			return nil
 		}
-		if err != nil || state == "" {
+		if err != nil {
 			return err
+		}
+		if connectionID != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO matrix_refs(room_id,event_id,kind,target,created_at)
+VALUES (?,?,'independent',?,?) ON CONFLICT(room_id,event_id) DO NOTHING`,
+				roomID, eventID, connectionID, reactionTime()); err != nil {
+				return err
+			}
+		}
+		if state == "" {
+			return nil
 		}
 		return setMatrixReactionDesired(ctx, tx, MatrixReaction{
 			RoomID: roomID, TargetEventID: eventID, ScopeKind: "mx", ScopeID: connectionID, DesiredEmoji: "📥",
@@ -258,6 +423,20 @@ func (s *Store) FinishMXProcessing(ctx context.Context, id string) ([]string, er
 	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		targets, err = finishMXProcessing(ctx, tx, id)
+		return err
+	})
+	return targets, err
+}
+
+func (s *Store) MarkMXProcessingDoneUpTo(ctx context.Context, id string, upToSeq int64) ([]string, error) {
+	if upToSeq <= 0 {
+		return nil, nil
+	}
+	var targets []string
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		targets, err = transitionMXMessages(ctx, tx, id, MXDone, "", `UPDATE mx_received SET state=?
+WHERE connection_id=? AND state='processing' AND seq<=? RETURNING room_id,event_id`, upToSeq)
 		return err
 	})
 	return targets, err
@@ -330,8 +509,8 @@ func (s *Store) PopMXInbox(ctx context.Context, id string) ([]string, error) {
 	return out, nil
 }
 
-// PruneMX deletes expired standalone Matrix connections, their inbox records,
-// and expired independent Matrix references older than cutoff.
+// PruneMX deletes expired standalone connections, their inbox records, and
+// old one-off references. Connection references still identify closed threads.
 func (s *Store) PruneMX(ctx context.Context, cutoff time.Time) (int64, error) {
 	var total int64
 	cutoffMs := cutoff.UnixMilli()
@@ -363,9 +542,7 @@ WHERE connection_id<>'' AND connection_id IN (
 			total += n
 		}
 		res, err = tx.ExecContext(ctx, `DELETE FROM matrix_refs
-WHERE kind='independent' AND created_at<? AND (
-	target='' OR target NOT IN (SELECT id FROM mx_connections WHERE closed=0 AND expires_at>?)
-)`, cutoffTS, time.Now().UnixMilli())
+WHERE kind='independent' AND created_at<? AND target=''`, cutoffTS)
 		if err != nil {
 			return err
 		}

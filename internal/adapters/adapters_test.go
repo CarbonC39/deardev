@@ -1,11 +1,14 @@
 package adapters
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInstallCheckAndPreserveUserHooks(t *testing.T) {
@@ -123,5 +126,29 @@ func TestInstallValidationErrors(t *testing.T) {
 	}
 	if perm := freshInfo.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("fresh hooks.json permissions = %o, want 600", perm)
+	}
+}
+
+func TestAdapterStatusLifecycle(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required for the TypeScript adapter test")
+	}
+	t.Setenv("DEARDEV_TASK_ID", "")
+	t.Setenv("DEARDEV_TASK_TOKEN", "")
+	home := t.TempDir()
+	if _, err := Install(home, []string{"pi", "opencode"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "--experimental-strip-types", "testdata/mx_lifecycle.mjs",
+		filepath.Join(home, ".pi", "agent", "extensions", "deardev-mx.ts"),
+		filepath.Join(home, ".config", "opencode", "plugins", "deardev-mx.ts"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "bad option: --experimental-strip-types") {
+			t.Skip("Node.js does not support loading TypeScript modules")
+		}
+		t.Fatalf("adapter lifecycle test: %v\n%s", err, out)
 	}
 }

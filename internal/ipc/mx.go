@@ -31,6 +31,11 @@ type MXRequest struct {
 	SessionKey     string        `json:"session_key,omitempty"`
 	AutoSessionKey bool          `json:"auto_session_key,omitempty"`
 	Agent          string        `json:"agent,omitempty"`
+	State          string        `json:"state,omitempty"`
+	Detail         string        `json:"detail,omitempty"`
+	DetailSet      bool          `json:"detail_set,omitempty"`
+	PID            int           `json:"pid,omitempty"`
+	UpToSeq        int64         `json:"up_to_seq,omitempty"`
 	SessionID      string        `json:"session_id,omitempty"`
 	Directory      string        `json:"directory,omitempty"`
 	Resume         bool          `json:"resume,omitempty"`
@@ -45,14 +50,60 @@ type MXRequest struct {
 	AutoAck        bool          `json:"auto_ack,omitempty"`
 }
 
+// MXAgentForSessionKey identifies the driver for a conventional session key.
+func MXAgentForSessionKey(key string) string {
+	prefix, _, _ := strings.Cut(key, ":")
+	if prefix != key && ValidMXAgent(prefix) {
+		return prefix
+	}
+	return "standalone"
+}
+
+func ValidMXAgent(agent string) bool {
+	switch agent {
+	case "codex", "pi", "opencode", "agy", "standalone":
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidMXState(state string) bool {
+	switch state {
+	case "unknown", "running", "waiting", "idle":
+		return true
+	default:
+		return false
+	}
+}
+
+// MXConnectionSummary is safe to display without standalone connection credentials.
+type MXConnectionSummary struct {
+	ShortID         int64     `json:"short_id"`
+	Tag             string    `json:"tag"`
+	Agent           string    `json:"agent"`
+	Mode            string    `json:"mode"`
+	Title           string    `json:"title"`
+	State           string    `json:"state"`
+	StateDetail     string    `json:"state_detail"`
+	StateUpdatedAt  string    `json:"state_updated_at"`
+	WatcherAttached bool      `json:"watcher_attached"`
+	UnreadCount     int64     `json:"unread_count"`
+	WaitingAsk      bool      `json:"waiting_ask"`
+	AutoShutdown    bool      `json:"auto_shutdown"`
+	StaleProcess    bool      `json:"stale_process"`
+	ExpiresAt       time.Time `json:"expires_at"`
+}
+
 type MXResponse struct {
-	ConnectionID string      `json:"connection_id,omitempty"`
-	SessionKey   string      `json:"session_key,omitempty"`
-	Mode         string      `json:"mode,omitempty"`
-	Messages     []string    `json:"messages,omitempty"`
-	Items        []MXMessage `json:"items,omitempty"`
-	Acked        int64       `json:"acked,omitempty"`
-	Answer       string      `json:"answer,omitempty"`
+	Connection   *MXConnectionSummary `json:"connection,omitempty"`
+	ConnectionID string               `json:"connection_id,omitempty"`
+	SessionKey   string               `json:"session_key,omitempty"`
+	Mode         string               `json:"mode,omitempty"`
+	Messages     []string             `json:"messages,omitempty"`
+	Items        []MXMessage          `json:"items,omitempty"`
+	Acked        int64                `json:"acked,omitempty"`
+	Answer       string               `json:"answer,omitempty"`
 }
 
 type mxHandler interface {

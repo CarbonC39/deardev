@@ -2,7 +2,9 @@ package orchestrator
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -177,6 +179,15 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 	if !ok {
 		return nil
 	}
+	if task == nil && o.matrix != nil && (cmd.Kind == matrix.CmdTask || cmd.Kind == matrix.CmdDisconnect) {
+		if id, ok := parseMXShortID(cmd.Target); ok {
+			if err := o.handleMainRoomMXCommand(ctx, id, cmd.Kind, msg.EventID); err != nil {
+				reportError(err)
+			}
+			return nil
+		}
+	}
+
 	if err := o.applyMatrixContext(ctx, &cmd, task, issue); err != nil {
 		reportError(err)
 		return nil
@@ -222,6 +233,8 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 			task = det.Task
 			reply(formatTaskDetailMessage(det))
 		}
+	case matrix.CmdDisconnect:
+		err = errors.New("use !disconnect <cN> in the main room to close a standalone connection")
 	case matrix.CmdLogs:
 		var logs *ipc.LogsResponse
 		logs, err = o.TaskLogs(ctx, cmd.Target, cmd.Lines)
@@ -277,6 +290,30 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 		}
 		reply(action.Message, "")
 	}
+	return nil
+}
+
+func (o *Orchestrator) handleMainRoomMXCommand(ctx context.Context, id int64, kind matrix.CommandKind, eventID string) error {
+	if err := o.lockMX(ctx); err != nil {
+		return err
+	}
+	defer o.unlockMX()
+	c, err := o.store.GetMXConnectionByShortID(ctx, o.matrix.RoomID(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("connection c%d is closed, expired, or unknown", id)
+	}
+	if err != nil {
+		return err
+	}
+	if kind == matrix.CmdDisconnect {
+		if err := o.mxClose(ctx, c, "🔒"); err != nil {
+			return err
+		}
+		o.react(ctx, eventID, "🔒")
+		return nil
+	}
+	plain, html := formatMXConnectionDetail(o.mxSummary(c))
+	o.notifyMatrix(ctx, plain, html)
 	return nil
 }
 

@@ -50,7 +50,7 @@ type Orchestrator struct {
 	mxGate     chan struct{}
 	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
 	mxSubMu    sync.Mutex
-	mxSubs     map[string]map[chan struct{}]struct{}
+	mxSubs     map[string]map[chan struct{}]bool // true for a streaming watcher
 	wg         sync.WaitGroup
 }
 

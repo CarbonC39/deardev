@@ -30,9 +30,9 @@ function formatMatrixMessage(frame: WatchFrame): string {
 	return `${header}\n${frame.body ?? ""}`;
 }
 
-function runDeardev(args: string[]): Promise<boolean> {
+function runDeardev(args: string[], timeout = 0): Promise<boolean> {
 	return new Promise((resolve) => {
-		execFile(DEARDEV_BIN, args, { env: process.env }, (err) => {
+		execFile(DEARDEV_BIN, args, { env: process.env, timeout }, (err) => {
 			resolve(!err);
 		});
 	});
@@ -46,6 +46,24 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 	const watchers = new Map<string, ChildProcess>();
 	const generations = new Map<string, number>();
 	const chains = new Map<string, Promise<void>>();
+	const lastAckedSeq = new Map<string, number>();
+	const wakeDeliveries = new Map<string, { seq: number; acked: boolean }>();
+	const turns = new Map<string, { seq: number; wake?: { seq: number; acked: boolean } }>();
+	const stateReports = new Map<string, Promise<void>>();
+
+	const reportState = async (sessionID: string, state: "running" | "idle", seq = 0) => {
+		const args = ["mx", "status", "--session-key", `opencode:${sessionID}`, "--agent", "opencode", "--state", state, "--pid", String(process.pid)];
+		if (state === "idle") {
+			args.push("--up-to-seq", String(seq));
+		}
+		const previous = stateReports.get(sessionID) ?? Promise.resolve();
+		const next = previous.then(async () => { await runDeardev(args, 3000); });
+		stateReports.set(sessionID, next);
+		await next;
+		if (stateReports.get(sessionID) === next) {
+			stateReports.delete(sessionID);
+		}
+	};
 	let disposed = false;
 
 	const bumpGeneration = (sessionID: string): number => {
@@ -80,6 +98,9 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 		}
 		if (restart) {
 			stopWatcher(sessionID);
+			lastAckedSeq.delete(sessionID);
+			wakeDeliveries.delete(sessionID);
+			turns.delete(sessionID);
 		} else {
 			const existing = watchers.get(sessionID);
 			if (existing && !existing.killed && existing.exitCode === null) {
@@ -117,6 +138,10 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 				if (disposed || generations.get(sessionID) !== myGen || isManagedTask()) {
 					return;
 				}
+				const delivery = { seq, acked: false };
+				if (!turns.has(sessionID)) {
+					wakeDeliveries.set(sessionID, delivery);
+				}
 				try {
 					const res = await client.session.promptAsync({
 						path: { id: sessionID },
@@ -128,9 +153,17 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 					const ackArgs = connID
 						? ["mx", "inbox", "--connection", connID, "--ack", String(seq), "--exact"]
 						: ["mx", "inbox", "--session-key", sessionKey, "--ack", String(seq), "--exact"];
-					await runDeardev(ackArgs);
+					const acked = await runDeardev(ackArgs);
+					if (acked && generations.get(sessionID) === myGen) {
+						delivery.acked = true;
+						lastAckedSeq.set(sessionID, Math.max(lastAckedSeq.get(sessionID) ?? 0, seq));
+					}
 				} catch {
-					// Leave only this exact message unacked so a subsequent reconnect can redeliver it.
+					// Leave this message unacked so a subsequent reconnect can redeliver it.
+				} finally {
+					if (wakeDeliveries.get(sessionID) === delivery) {
+						wakeDeliveries.delete(sessionID);
+					}
 				}
 			});
 			chains.set(sessionID, next);
@@ -168,15 +201,33 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 		},
 		event: async ({ event }) => {
 			const type = (event as { type?: string }).type;
-			const props = (event as { properties?: { info?: { id?: string }; sessionID?: string } }).properties;
+			const props = (event as {
+				properties?: { info?: { id?: string }; sessionID?: string; status?: { type?: string } };
+			}).properties;
 			const sessionID = props?.info?.id ?? props?.sessionID;
 			if (!sessionID) {
 				return;
 			}
 			if (type === "session.deleted") {
 				stopWatcher(sessionID);
+				lastAckedSeq.delete(sessionID);
+				wakeDeliveries.delete(sessionID);
+				turns.delete(sessionID);
+				await stateReports.get(sessionID);
+				await runDeardev(["mx", "disconnect", "--session-key", `opencode:${sessionID}`], 3000);
 			} else if (type === "session.created") {
 				ensureWatcher(sessionID, false);
+			} else if (type === "session.status" && props?.status?.type === "busy") {
+				if (!turns.has(sessionID)) {
+					turns.set(sessionID, { seq: lastAckedSeq.get(sessionID) ?? 0, wake: wakeDeliveries.get(sessionID) });
+				}
+				await reportState(sessionID, "running");
+			} else if (type === "session.idle" || (type === "session.status" && props?.status?.type === "idle")) {
+				const turn = turns.get(sessionID);
+				turns.delete(sessionID);
+				// Both idle events can fire. A duplicate must not acknowledge a newer follow-up.
+				const seq = Math.max(turn?.seq ?? 0, turn?.wake?.acked ? turn.wake.seq : 0);
+				await reportState(sessionID, "idle", seq);
 			}
 		},
 		dispose: async () => {

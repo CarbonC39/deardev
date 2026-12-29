@@ -61,7 +61,7 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 	if !strings.Contains(stderr, "mode: inbox") {
 		t.Fatalf("connect stderr %q, expected inbox mode hint", stderr)
 	}
-	if want := (ipc.MXRequest{Action: "connect"}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "connect", Agent: "standalone"}); got[0] != want {
 		t.Fatalf("default connect req %+v, want %+v", got[0], want)
 	}
 
@@ -96,6 +96,7 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 		Action:     "connect",
 		SessionKey: "codex:thread-42",
 		Agent:      "codex",
+		PID:        os.Getppid(),
 		SessionID:  "thread-42",
 		Directory:  cwd,
 		Message:    "Investigating auth",
@@ -299,7 +300,7 @@ func TestMXManagedTaskNeverDowngrades(t *testing.T) {
 
 	t.Setenv("DEARDEV_TASK_ID", "agent-task")
 	t.Setenv("DEARDEV_TASK_TOKEN", "agent-token")
-	for _, args := range [][]string{{"mx", "connect"}, {"mx", "inbox"}, {"mx", "watch"}, {"mx", "disconnect"}, {"mx", "install"}, {"mx", "check"}} {
+	for _, args := range [][]string{{"mx", "connect"}, {"mx", "inbox"}, {"mx", "watch"}, {"mx", "status"}, {"mx", "disconnect"}, {"mx", "install"}, {"mx", "check"}} {
 		if _, _, err := runCLI("", args...); err == nil || !strings.Contains(err.Error(), "standalone mode") {
 			t.Fatalf("%v should fail clearly in managed mode, got err=%v", args, err)
 		}
@@ -478,11 +479,13 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		!strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @bob:test]\nSecond") || hookOut.TerminationBehavior != "" {
 		t.Fatalf("unexpected PreInvocation output: %+v", hookOut)
 	}
-	if got[1].SessionKey != "agy:conv-1" || !got[1].Peek || !got[2].Ack || got[2].AckSeq != 11 || got[2].ConnectionID != "c-agy" {
+	if got[1] != (ipc.MXRequest{Action: "status", SessionKey: "agy:conv-1", State: "running", Agent: "agy", PID: os.Getppid()}) ||
+		got[2].SessionKey != "agy:conv-1" || !got[2].Peek || !got[3].Ack || got[3].AckSeq != 11 || got[3].ConnectionID != "c-agy" {
 		t.Fatalf("hook IPC calls = %+v", got[1:])
 	}
 
 	// agy PostInvocation hook sets terminationBehavior=force_continue.
+	postCalls := len(got)
 	postIn := `{"conversationId":"conv-1","hookEventName":"PostInvocation"}`
 	out, _, err = runCLI(postIn, "mx", "hook", "agy")
 	if err != nil {
@@ -498,6 +501,11 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		t.Fatalf("unexpected PostInvocation output %q err=%v", out, err)
 	}
 
+	for _, req := range got[postCalls:] {
+		if req.Action == "status" && req.State == "idle" {
+			t.Fatalf("force_continue reported idle: %+v", req)
+		}
+	}
 	// If writing stdout fails (e.g. broken pipe), hook must NOT acknowledge the inbox.
 	ackCountBefore := 0
 	for _, r := range got {
@@ -557,4 +565,62 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("broken pipe")
+}
+
+func TestMXStatusCLI(t *testing.T) {
+	clearMXTaskEnv(t)
+	var got []ipc.MXRequest
+	stubMX(t, func(_ context.Context, _ *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+		got = append(got, req)
+		return &ipc.MXResponse{Connection: &ipc.MXConnectionSummary{
+			ShortID: 1, Tag: "c1", Agent: "pi", State: "idle", WatcherAttached: true,
+		}}, nil
+	})
+	out, _, err := runCLI("", "mx", "status", "--connection", "private-token")
+	if err != nil || !strings.Contains(out, "c1 pi [idle]") || strings.Contains(out, "private-token") {
+		t.Fatalf("status output %q, err %v", out, err)
+	}
+	if want := (ipc.MXRequest{Action: "status", ConnectionID: "private-token"}); got[0] != want {
+		t.Fatalf("query = %+v, want %+v", got[0], want)
+	}
+	out, _, err = runCLI("", "mx", "status", "--session-key", "pi:private", "--agent", "pi",
+		"--state", "idle", "--detail", "", "--pid", "42", "--up-to-seq", "10", "--json")
+	if want := (ipc.MXRequest{Action: "status", SessionKey: "pi:private", Agent: "pi", State: "idle",
+		DetailSet: true, PID: 42, UpToSeq: 10}); err != nil || len(got) != 2 || got[1] != want {
+		t.Fatalf("report = %+v, err %v", got, err)
+	}
+	var resp ipc.MXResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.Connection == nil || resp.Connection.Tag != "c1" || strings.Contains(out, "private") {
+		t.Fatalf("status json %s, err %v", out, err)
+	}
+	for _, flags := range [][]string{{"--state", "exited"}, {"--state", ""}, {"--up-to-seq", "2"}, {"--agent", "other"}} {
+		if _, _, err := runCLI("", append([]string{"mx", "status", "--connection", "token"}, flags...)...); err == nil {
+			t.Fatalf("accepted invalid flags %v", flags)
+		}
+	}
+	for _, name := range []string{"DEARDEV_TASK_ID", "DEARDEV_TASK_TOKEN"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "managed")
+			if _, _, err := runCLI("", "mx", "status", "--connection", "token"); err == nil || !strings.Contains(err.Error(), "standalone mode") {
+				t.Fatalf("managed error = %v", err)
+			}
+		})
+	}
+	if len(got) != 2 {
+		t.Fatalf("unexpected status requests: %+v", got)
+	}
+}
+
+func TestAgyIdleOnlyAfterEmptyInbox(t *testing.T) {
+	clearMXTaskEnv(t)
+	var calls []ipc.MXRequest
+	stubMX(t, func(_ context.Context, _ *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+		calls = append(calls, req)
+		return &ipc.MXResponse{}, nil
+	})
+	out, _, err := runCLI(`{"conversationId":"one","hookEventName":"PostInvocation"}`, "mx", "hook", "agy")
+	want := ipc.MXRequest{Action: "status", Agent: "agy", SessionKey: "agy:one", PID: os.Getppid(), State: "idle"}
+	if err != nil || out != "{}\n" || len(calls) != 2 || !calls[0].Peek || calls[1] != want {
+		t.Fatalf("empty PostInvocation output %q err %v, calls %+v", out, err, calls)
+	}
 }

@@ -119,8 +119,29 @@ func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 	}{
 		{"Running", st.ActiveTasks},
 		{"Waiting", st.WaitingTasks},
+		{"Connections", nil},
 		{"Recent", st.RecentTasks},
 	} {
+		if group.name == "Connections" {
+			plain.WriteString("\nConnections:\n")
+			html.WriteString("<h5>Connections</h5>")
+			if len(st.Connections) == 0 {
+				plain.WriteString("  none\n")
+				html.WriteString("<p><em>none</em></p>")
+			} else {
+				html.WriteString("<ul>")
+				for _, c := range st.Connections {
+					line := fmt.Sprintf("%s [%s] · %d unread", c.Agent, mxDisplayState(c), c.UnreadCount)
+					if c.Title != "" {
+						line += " — " + c.Title
+					}
+					fmt.Fprintf(&plain, "  %s %s\n", c.Tag, line)
+					fmt.Fprintf(&html, "<li>%s %s</li>", matrix.FormatCode(c.Tag), matrix.EscapeHTML(line))
+				}
+				html.WriteString("</ul>")
+			}
+			continue
+		}
 		fmt.Fprintf(&plain, "\n%s:\n", group.name)
 		html.WriteString("<h5>" + matrix.EscapeHTML(group.name) + "</h5>")
 		if len(group.tasks) == 0 {
@@ -156,6 +177,48 @@ func formatStatusMessage(st *ipc.StatusResponse) (string, string) {
 		fmt.Fprintf(&html, "<br><strong>Power:</strong> armed to shut down when idle (%s to abort)", matrix.FormatCode("!shutdown cancel"))
 	}
 	html.WriteString("</p>")
+	return plain.String(), html.String()
+}
+
+func mxDisplayState(c *ipc.MXConnectionSummary) string {
+	if c.StaleProcess {
+		return c.State + ", process exited or changed"
+	}
+	return c.State
+}
+
+func formatMXConnectionDetail(c *ipc.MXConnectionSummary) (string, string) {
+	yesNo := func(value bool) string {
+		if value {
+			return "yes"
+		}
+		return "no"
+	}
+	watcher := "detached"
+	if c.WatcherAttached {
+		watcher = "attached"
+	}
+	title := "Connection " + c.Tag
+	if c.Title != "" {
+		title += " — " + c.Title
+	}
+	rows := [][2]string{
+		{"Agent", c.Agent}, {"Mode", c.Mode}, {"State", mxDisplayState(c)},
+		{"Watcher", watcher}, {"Unread", fmt.Sprint(c.UnreadCount)}, {"Waiting for an answer", yesNo(c.WaitingAsk)},
+		{"Auto-shutdown", yesNo(c.AutoShutdown)}, {"Expires", c.ExpiresAt.UTC().Format("2006-01-02 15:04 UTC")},
+	}
+	var plain, html strings.Builder
+	plain.WriteString(title)
+	html.WriteString(matrix.FormatBold(title) + "<ul>")
+	for _, row := range rows {
+		value := row[1]
+		if row[0] == "State" && c.StateDetail != "" {
+			value += " — " + c.StateDetail
+		}
+		fmt.Fprintf(&plain, "\n%s: %s", row[0], value)
+		fmt.Fprintf(&html, "<li>%s: %s</li>", row[0], matrix.EscapeHTML(value))
+	}
+	html.WriteString("</ul>")
 	return plain.String(), html.String()
 }
 

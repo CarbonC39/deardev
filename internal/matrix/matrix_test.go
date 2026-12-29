@@ -313,7 +313,7 @@ func TestRunSyncLoopThreadsRepliesAndFiltering(t *testing.T) {
 		tokens = append(tokens, next)
 		count := len(received)
 		mu.Unlock()
-		if next == "batch_2" && count != 3 {
+		if next == "batch_2" && count != 4 {
 			t.Fatalf("batch saved before event handoff completed, handled %d messages", count)
 		}
 		if next == "empty_batch" {
@@ -333,9 +333,13 @@ func TestRunSyncLoopThreadsRepliesAndFiltering(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(received) != 3 {
-		t.Fatalf("expected 3 messages, got %d: %+v", len(received), received)
+	if len(received) != 4 {
+		t.Fatalf("expected 4 messages, got %d: %+v", len(received), received)
 	}
+	if edit := received[0]; edit.EventID != "$edit" || edit.ReplyToEventID != "$ok" || edit.IsCommand || edit.UnsupportedReason == "" {
+		t.Fatalf("unexpected edit: %+v", edit)
+	}
+	received = received[1:]
 	if received[0].EventID != "$cmd" || !received[0].IsCommand || received[0].ThreadRootID != "" || received[0].ReplyToEventID != "" {
 		t.Fatalf("unexpected cmd msg: %+v", received[0])
 	}
@@ -446,13 +450,13 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		t.Fatalf("unexpected threadQuote: %+v ok=%v", got, ok)
 	}
 
-	// Edits (m.replace) are always ignored.
+	// Edits reference the original event and cannot execute commands.
 	edit := event.MessageEventContent{
 		Body:      "!run demo#42",
 		RelatesTo: &event.RelatesTo{Type: event.RelReplace, EventID: "$orig"},
 	}
-	if _, ok := parseIncomingEvent(&edit); ok {
-		t.Fatal("edit event must be ignored")
+	if got, ok := parseIncomingEvent(&edit); !ok || got.IsCommand || got.ReplyToEventID != "$orig" || got.UnsupportedReason == "" {
+		t.Fatalf("unexpected edit routing: %+v, %t", got, ok)
 	}
 }
 
@@ -964,7 +968,7 @@ func TestRenderMarkdownHTMLRegressions(t *testing.T) {
 
 func TestHelpTextAndFormatters(t *testing.T) {
 	plain, htmlBody := HelpText()
-	for _, want := range []string{"Reply directly in a task thread to continue the conversation", "!new", "!steer", "!fresh", "!clean", "!shutdown"} {
+	for _, want := range []string{"Reply directly in a task or connection thread to continue the conversation", "!new", "!steer", "!fresh", "!clean", "!disconnect", "!shutdown"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpText plain missing %q:\n%s", want, plain)
 		}

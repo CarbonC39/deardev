@@ -33,13 +33,14 @@ var ErrUnauthorized = errors.New("unauthorized")
 
 // StatusResponse summarizes daemon state, tasks, and power status.
 type StatusResponse struct {
-	ActiveTasks          []*store.Task `json:"active_tasks"`
-	WaitingTasks         []*store.Task `json:"waiting_tasks"`
-	RecentTasks          []*store.Task `json:"recent_tasks"`
-	ShutdownWhenIdle     bool          `json:"shutdown_when_idle"`
-	ShutdownPending      bool          `json:"shutdown_pending"`
-	ShutdownRemainingSec int           `json:"shutdown_remaining_sec"`
-	ActivitySummary      string        `json:"activity_summary"`
+	Connections          []*MXConnectionSummary `json:"connections"`
+	ActiveTasks          []*store.Task          `json:"active_tasks"`
+	WaitingTasks         []*store.Task          `json:"waiting_tasks"`
+	RecentTasks          []*store.Task          `json:"recent_tasks"`
+	ShutdownWhenIdle     bool                   `json:"shutdown_when_idle"`
+	ShutdownPending      bool                   `json:"shutdown_pending"`
+	ShutdownRemainingSec int                    `json:"shutdown_remaining_sec"`
+	ActivitySummary      string                 `json:"activity_summary"`
 }
 
 // TaskDetailResponse returns a task and its latest run.

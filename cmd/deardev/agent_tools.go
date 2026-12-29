@@ -114,13 +114,14 @@ func newMXCmd() *cobra.Command {
 		Short: "Communicate over Matrix (managed task thread or standalone connection)",
 		Long: "When DEARDEV_TASK_ID or DEARDEV_TASK_TOKEN is set, send/ask/done stay in managed task mode " +
 			"and post to the current task's Matrix thread without falling back to standalone mode.\n" +
-			"Outside a managed task, connect/inbox/watch/send/ask/done/disconnect talk to the daemon for standalone " +
+			"Outside a managed task, connect/status/inbox/watch/send/ask/done/disconnect talk to the daemon for standalone " +
 			"Matrix messaging (24h binding; no task or git repository required).",
 	}
 	mx.PersistentFlags().BoolVar(&asJSON, "json", false, "output response as JSON")
 
 	var codex, codexResume bool
-	var connectSessionKey string
+	var connectSessionKey, connectAgent string
+	var connectPID int
 	connectCmd := &cobra.Command{
 		Use:   "connect [message... | -]",
 		Short: "Create a standalone Matrix connection (valid for 24h)",
@@ -136,7 +137,7 @@ func newMXCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req := ipc.MXRequest{Action: "connect"}
+			req := ipc.MXRequest{Action: "connect", Agent: connectAgent, PID: connectPID}
 			if len(args) > 0 {
 				msg, err := readMXMessage(cmd, args)
 				if err != nil {
@@ -149,7 +150,18 @@ func newMXCmd() *cobra.Command {
 			} else if key := autoMXSessionKey(); key != "" {
 				req.SessionKey = key
 			}
+			if !cmd.Flags().Changed("agent") {
+				req.Agent = ipc.MXAgentForSessionKey(req.SessionKey)
+			} else if !ipc.ValidMXAgent(req.Agent) {
+				return errors.New("--agent must be codex, pi, opencode, agy, or standalone")
+			}
 			if codex {
+				if cmd.Flags().Changed("agent") && req.Agent != "codex" {
+					return errors.New("--codex requires agent codex")
+				}
+				if !cmd.Flags().Changed("pid") {
+					req.PID = os.Getppid()
+				}
 				sid := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
 				if sid == "" {
 					return errors.New("CODEX_THREAD_ID is required when using --codex")
@@ -186,7 +198,9 @@ func newMXCmd() *cobra.Command {
 	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (falls back to inbox)")
 	connectCmd.Flags().BoolVar(&codexResume, "resume", false, "pass --resume to `codex queue` to wake an idle session (requires --codex)")
 	connectCmd.Flags().StringVar(&connectSessionKey, "session-key", "", "logical session key for automatic connection lookup (auto-detected when available)")
-	mx.AddCommand(connectCmd)
+	connectCmd.Flags().StringVar(&connectAgent, "agent", "", "agent driver (codex, pi, opencode, agy, or standalone)")
+	connectCmd.Flags().IntVar(&connectPID, "pid", 0, "agent process ID to verify on the host")
+	mx.AddCommand(connectCmd, newMXStatusCmd(&asJSON))
 
 	var inboxConn, inboxSessionKey string
 	var inboxPeek, inboxWait, inboxExact bool
@@ -553,6 +567,90 @@ func newMXCmd() *cobra.Command {
 	return mx
 }
 
+func newMXStatusCmd(asJSON *bool) *cobra.Command {
+	var connection, sessionKey string
+	var req ipc.MXRequest
+	cmd := &cobra.Command{
+		Use: "status", Short: "Read or report a standalone Matrix connection's status", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasManagedTaskEnv() {
+				return errors.New("mx status is only available in standalone mode (unset DEARDEV_TASK_ID and DEARDEV_TASK_TOKEN)")
+			}
+			conn, key, auto, err := resolveMXTarget(connection, sessionKey)
+			if err != nil {
+				return err
+			}
+			if conn == "" && key == "" {
+				return errors.New("a connection ID or session key is required")
+			}
+			if cmd.Flags().Changed("state") && !ipc.ValidMXState(req.State) {
+				return errors.New("--state must be running, idle, waiting, or unknown")
+			}
+			if cmd.Flags().Changed("agent") && !ipc.ValidMXAgent(req.Agent) {
+				return errors.New("--agent must be codex, pi, opencode, agy, or standalone")
+			}
+			if req.UpToSeq < 0 || (req.UpToSeq > 0 && req.State != "idle") {
+				return errors.New("a positive --up-to-seq requires --state idle")
+			}
+			client, err := daemonClient()
+			if err != nil {
+				return err
+			}
+			request := req
+			request.Action, request.ConnectionID, request.SessionKey, request.AutoSessionKey = "status", conn, key, auto
+			request.DetailSet = cmd.Flags().Changed("detail")
+			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+			defer cancel()
+			resp, err := callMX(ctx, client, request)
+			if err != nil {
+				return err
+			}
+			if resp == nil || resp.Connection == nil {
+				return errors.New("daemon returned no connection status")
+			}
+			if *asJSON {
+				return writeMXJSON(cmd.OutOrStdout(), resp)
+			}
+			c := resp.Connection
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, mxStatusLine(c))
+			if c.StateDetail != "" {
+				fmt.Fprintln(out, c.StateDetail)
+			}
+			if c.StateUpdatedAt != "" {
+				fmt.Fprintf(out, "Updated: %s\n", c.StateUpdatedAt)
+			}
+			fmt.Fprintf(out, "Mode: %s\nWaiting for an answer: %t\nAuto-shutdown: %t\nExpires: %s\n",
+				c.Mode, c.WaitingAsk, c.AutoShutdown, c.ExpiresAt.UTC().Format(time.RFC3339))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&connection, "connection", "", "standalone connection ID")
+	cmd.Flags().StringVar(&sessionKey, "session-key", "", "logical session key")
+	cmd.Flags().StringVar(&req.State, "state", "", "agent state (running, idle, waiting, or unknown)")
+	cmd.Flags().StringVar(&req.Detail, "detail", "", "short description of the agent state")
+	cmd.Flags().IntVar(&req.PID, "pid", 0, "agent process ID to verify on the host")
+	cmd.Flags().Int64Var(&req.UpToSeq, "up-to-seq", 0, "clear processing receipts through this sequence when idle")
+	cmd.Flags().StringVar(&req.Agent, "agent", "", "agent driver (codex, pi, opencode, agy, or standalone)")
+	return cmd
+}
+
+func mxStatusLine(c *ipc.MXConnectionSummary) string {
+	watcher := "watcher detached"
+	if c.WatcherAttached {
+		watcher = "watcher attached"
+	}
+	state := c.State
+	if c.StaleProcess {
+		state += ", process exited or changed"
+	}
+	line := fmt.Sprintf("%s %s [%s] · %s · %d unread", c.Tag, c.Agent, state, watcher, c.UnreadCount)
+	if c.Title != "" {
+		line += " — " + c.Title
+	}
+	return line
+}
+
 func runAgyMXHook(cmd *cobra.Command) error {
 	empty := func() error {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), "{}")
@@ -580,16 +678,31 @@ func runAgyMXHook(cmd *cobra.Command) error {
 	if err != nil {
 		return empty()
 	}
+	sessionKey := "agy:" + convID
+	reportState := func(state string) {
+		reportCtx, reportCancel := context.WithTimeout(cmd.Context(), time.Second)
+		defer reportCancel()
+		_, _ = callMX(reportCtx, client, ipc.MXRequest{
+			Action: "status", SessionKey: sessionKey, State: state, Agent: "agy", PID: os.Getppid(),
+		})
+	}
+	if in.HookEventName == "PreInvocation" {
+		reportState("running")
+	}
 	hookCtx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
 	defer cancel()
-
-	sessionKey := "agy:" + convID
 	resp, err := callMX(hookCtx, client, ipc.MXRequest{
 		Action:     "inbox",
 		SessionKey: sessionKey,
 		Peek:       true,
 	})
-	if err != nil || resp == nil || len(resp.Items) == 0 {
+	if err != nil || resp == nil {
+		return empty()
+	}
+	if len(resp.Items) == 0 {
+		if in.HookEventName == "PostInvocation" {
+			reportState("idle")
+		}
 		return empty()
 	}
 

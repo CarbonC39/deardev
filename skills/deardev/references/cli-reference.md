@@ -63,13 +63,20 @@ Pass the binding across shell invocations with `--connection <id>`,
 `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is present, `deardev mx`
 auto-binds and resolves the session key automatically).
 
-- **`deardev mx connect [message... | -] [--codex] [--resume] [--session-key <key>] [--json]`** —
+- **`deardev mx connect [message... | -] [--codex] [--resume] [--session-key <key>] [--agent <name>] [--pid <pid>] [--json]`** —
   Creates a 24h binding (optionally attaching an initial Markdown summary to the
   root card) and prints only the copyable connection ID to stdout (mode/session-key
   hint goes to stderr). Defaults to `inbox` mode. With `--codex`, validates the
   `codex` runner and binds `CODEX_THREAD_ID` + `$PWD` for native queue delivery
   (add `--resume` to also pass `--resume` to `codex queue`; falls back to
   `inbox` if queueing fails).
+- **`deardev mx status [--connection <id> | --session-key <key>] [--json]`** —
+  Shows the connection's public label, agent, state, watcher, unread count, and
+  expiry. Adapters can report status with `--agent`, `--state`, `--detail`, and
+  `--pid`. Use `--state idle --up-to-seq <seq>` to clear processing reactions
+  through the last delivered sequence for the completed turn. Pi, OpenCode,
+  and Agy report lifecycle state. Codex reports running on native queue delivery,
+  waiting on `mx ask`, and idle on `mx done`.
 - **`deardev mx install [--agent pi|opencode|agy] [--json]`** —
   Installs the bundled standalone Matrix adapters (`~/.pi/agent/extensions/deardev-mx.ts`,
   `~/.config/opencode/plugins/deardev-mx.ts`, and merges the `deardev-mx` hook into

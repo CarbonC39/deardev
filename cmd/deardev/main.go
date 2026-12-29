@@ -172,7 +172,7 @@ func newStatusCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show active tasks, recent runs, and power guard status",
+		Short: "Show tasks, standalone connections, and power guard status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
 			if err != nil {
@@ -205,6 +205,10 @@ func newStatusCmd() *cobra.Command {
 					fmt.Fprintf(out, "  #%-4d %-24s %-8s %-10s %s  %s\n",
 						task.ShortID, task.ID, task.Status, task.Agent, target, task.IssueTitle)
 				}
+			}
+			fmt.Fprintf(out, "Connections (%d)\n", len(st.Connections))
+			for _, connection := range st.Connections {
+				fmt.Fprintln(out, "  "+mxStatusLine(connection))
 			}
 			fmt.Fprintf(out, "\nSystem: %s\n", st.ActivitySummary)
 			switch {

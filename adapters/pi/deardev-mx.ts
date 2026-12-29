@@ -30,9 +30,9 @@ function formatMatrixMessage(frame: WatchFrame): string {
 	return `${header}\n${frame.body ?? ""}`;
 }
 
-function runDeardev(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function runDeardev(args: string[], timeout = 0): Promise<{ ok: boolean; stdout: string; stderr: string }> {
 	return new Promise((resolve) => {
-		execFile(DEARDEV_BIN, args, { env: process.env }, (err, stdout, stderr) => {
+		execFile(DEARDEV_BIN, args, { env: process.env, timeout }, (err, stdout, stderr) => {
 			resolve({ ok: !err, stdout: stdout.trim(), stderr: stderr.trim() });
 		});
 	});
@@ -49,6 +49,22 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 	let stopping = false;
 	let deliveryChain = Promise.resolve();
 	const pendingConnectCalls = new Set<string>();
+	const lastAckedSeq = new Map<string, number>();
+	let wakeDelivery: { seq: number; acked: boolean } | undefined;
+	let turn: { seq: number; wake?: typeof wakeDelivery } | undefined;
+	let stateReports = Promise.resolve();
+
+	const reportState = (key: string, state: "running" | "idle", seq = 0) => {
+		if (!key) {
+			return stateReports;
+		}
+		const args = ["mx", "status", "--session-key", key, "--agent", "pi", "--state", state, "--pid", String(process.pid)];
+		if (state === "idle") {
+			args.push("--up-to-seq", String(seq));
+		}
+		stateReports = stateReports.then(async () => { await runDeardev(args, 3000); });
+		return stateReports;
+	};
 
 	const stopWatcher = () => {
 		generation += 1;
@@ -70,6 +86,9 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		}
 		if (restart) {
 			stopWatcher();
+			lastAckedSeq.delete(key);
+			turn = undefined;
+			wakeDelivery = undefined;
 		} else if (watcher && !watcher.killed && watcher.exitCode === null) {
 			return;
 		}
@@ -103,14 +122,27 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 				if (stopping || myGen !== generation || isManagedTask()) {
 					return;
 				}
+				// An idle session can start a turn before the inbox ack finishes.
+				const delivery = { seq, acked: false };
+				if (!turn) {
+					wakeDelivery = delivery;
+				}
 				try {
 					pi.sendUserMessage(text, { deliverAs: "followUp" });
 					const ackArgs = connID
 						? ["mx", "inbox", "--connection", connID, "--ack", String(seq), "--exact"]
 						: ["mx", "inbox", "--session-key", key, "--ack", String(seq), "--exact"];
-					await runDeardev(ackArgs);
+					const ack = await runDeardev(ackArgs);
+					if (ack.ok && myGen === generation) {
+						delivery.acked = true;
+						lastAckedSeq.set(key, Math.max(lastAckedSeq.get(key) ?? 0, seq));
+					}
 				} catch {
-					// Leave only this exact message unacked so a subsequent reconnect can redeliver it.
+					// Leave this message unacked so a subsequent reconnect can redeliver it.
+				} finally {
+					if (wakeDelivery === delivery) {
+						wakeDelivery = undefined;
+					}
 				}
 			});
 		});
@@ -133,6 +165,8 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		const changed = sessionKey !== "" && sessionKey !== nextKey;
 		if (changed) {
 			stopWatcher();
+			turn = undefined;
+			wakeDelivery = undefined;
 		}
 		sessionKey = nextKey;
 		process.env.DEARDEV_SESSION_KEY = sessionKey;
@@ -169,9 +203,36 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("agent_start", async () => {
+		if (stopping) {
+			return;
+		}
+		turn = { seq: lastAckedSeq.get(sessionKey) ?? 0, wake: wakeDelivery };
+		await reportState(sessionKey, "running");
+	});
+
+	pi.on("agent_end", async () => {
+		if (stopping) {
+			return;
+		}
+		// Follow-ups acknowledged during this turn belong to the next one.
+		const finished = turn;
+		turn = undefined;
+		const seq = Math.max(finished?.seq ?? 0, finished?.wake?.acked ? finished.wake.seq : 0);
+		await reportState(sessionKey, "idle", seq);
+	});
+
 	pi.on("session_shutdown", async () => {
 		stopping = true;
 		stopWatcher();
+		const key = sessionKey;
+		lastAckedSeq.delete(key);
+		turn = undefined;
+		wakeDelivery = undefined;
+		await stateReports;
+		if (key) {
+			await runDeardev(["mx", "disconnect", "--session-key", key], 3000);
+		}
 	});
 
 	process.once("exit", () => {
@@ -189,7 +250,7 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 			const trimmed = (args ?? "").trim();
 			const [sub, ...rest] = trimmed.split(/\s+/).filter(Boolean);
 			if (sub === "connect") {
-				const cmdArgs = ["mx", "connect", "--session-key", sessionKey];
+				const cmdArgs = ["mx", "connect", "--session-key", sessionKey, "--agent", "pi", "--pid", String(process.pid)];
 				if (rest.length > 0) {
 					cmdArgs.push(rest.join(" "));
 				}
@@ -213,13 +274,8 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 				ctx.ui?.notify?.("Matrix disconnected", "info");
 				return;
 			}
-			const active = Boolean(watcher && !watcher.killed && watcher.exitCode === null);
-			ctx.ui?.notify?.(
-				active
-					? `deardev mx watcher active (${sessionKey})`
-					: `deardev mx watcher inactive (${sessionKey || "no session"})`,
-				"info",
-			);
+			const res = await runDeardev(["mx", "status", "--session-key", sessionKey], 3000);
+			ctx.ui?.notify?.(res.ok ? res.stdout : res.stderr || "Matrix status unavailable", res.ok ? "info" : "error");
 		},
 	});
 }

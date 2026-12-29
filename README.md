@@ -69,8 +69,9 @@ See [skills/deardev/references/cli-reference.md](skills/deardev/references/cli-r
 
 Outside a `deardev`-managed task (when **neither** `DEARDEV_TASK_ID` nor `DEARDEV_TASK_TOKEN` is set), users and independent agents can talk to Matrix through a running daemon with Matrix configured — **no task, managed repo, or git operations required**:
 
-- **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode; standalone-only commands (`connect`, `inbox`, `watch`, `disconnect`) fail clearly.
+- **Managed vs standalone**: if either `DEARDEV_TASK_ID` or `DEARDEV_TASK_TOKEN` is set, `send`/`ask`/`done` stay in managed task mode and **never** fall back to standalone mode; standalone-only commands (`connect`, `status`, `inbox`, `watch`, `disconnect`) fail clearly.
 - **24h binding & session keys**: `deardev mx connect ["short context"]` prints a copyable connection ID on stdout (default `inbox` mode). Pass it across shells via `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>` (auto-detected from `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `DEARDEV_SESSION_KEY`).
+- **Connection status**. Use `deardev mx status` with the same connection ID or session key. `deardev status` and Matrix `!status` list active connections by public labels such as `c1`. Use `!task c1` (or `!info c1`) and `!disconnect c1` in the room. Inside a connection thread, `!info` and `!disconnect` use that thread's connection.
 - **Four-agent live delivery (`codex` / `pi` / `opencode` / `agy`)**:
   - `codex`: pass `--codex` (and optionally `--resume`) to `mx connect` for native `codex queue` delivery.
   - `pi` / `opencode` / `agy`: run `deardev mx install` once to install the bundled Pi extension (`~/.pi/agent/extensions/deardev-mx.ts`), OpenCode plugin (`~/.config/opencode/plugins/deardev-mx.ts`), and Antigravity lifecycle hook (`~/.gemini/config/hooks.json` -> `deardev mx hook agy`). Check status anytime with `deardev mx check` or `deardev doctor`.
@@ -105,6 +106,6 @@ deardev stop <id>                                 # Stop a task
 deardev clean <id>                                # Clean up worktree and task artifacts (alias: cleanup)
 deardev gc [--dry-run]                            # Collect expired task artifacts
 deardev doc pull <url|gdrive:path> [-o out]       # Pull Google Docs / Drive files
-deardev mx connect|inbox|watch|send|ask|done|disconnect|install|check # Standalone Matrix messaging & adapters
+deardev mx connect|status|inbox|watch|send|ask|done|disconnect|install|check # Standalone Matrix messaging & adapters
 deardev shutdown [--from-task <id>]               # Request activity-checked shutdown
 ```

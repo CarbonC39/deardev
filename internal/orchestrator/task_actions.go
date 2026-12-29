@@ -49,6 +49,16 @@ func (o *Orchestrator) Status(ctx context.Context) (*ipc.StatusResponse, error) 
 			}
 		}
 	}
+	connections := make([]*ipc.MXConnectionSummary, 0)
+	if o.matrix != nil {
+		active, err := o.store.ListActiveMXConnections(ctx, o.matrix.RoomID())
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range active {
+			connections = append(connections, o.mxSummary(c))
+		}
+	}
 	pState := o.power.State()
 	report := o.power.CheckActivity(ctx, "", 0)
 	actSummary := "idle"
@@ -57,6 +67,7 @@ func (o *Orchestrator) Status(ctx context.Context) (*ipc.StatusResponse, error) 
 	}
 	return &ipc.StatusResponse{
 		ActiveTasks:          active,
+		Connections:          connections,
 		WaitingTasks:         waiting,
 		RecentTasks:          recent,
 		ShutdownWhenIdle:     pState.WhenIdleArmed,

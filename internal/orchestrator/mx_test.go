@@ -24,7 +24,7 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	mx, rec := recordMatrix(t)
 	o := workflowOrchestrator(t, &config.Config{}, nil, mx)
 	ctx := context.Background()
-	res, err := o.MX(ctx, ipc.MXRequest{Action: "connect", Agent: "other"})
+	res, err := o.MX(ctx, ipc.MXRequest{Action: "connect"})
 	must(t, err)
 	if res.ConnectionID == "" || res.Mode != "inbox" {
 		t.Fatalf("connect = %+v", res)
@@ -44,9 +44,8 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	cmd.EventID, cmd.Body, cmd.IsCommand = "$command", "!status", true
 	o.HandleMatrixMessage(ctx, cmd)
 	rec.reaction(t, "$message", "📥")
-	rec.reaction(t, "$command", "❌")
 	events := rec.snapshot()
-	if len(events) != 3 || !strings.Contains(events[0].Body, "Inbox connected") {
+	if len(events) != 3 || !strings.Contains(events[0].Body, "Inbox connected") || !strings.Contains(events[2].Body, "Connections:") || events[2].Rel.Event != binding.ThreadID {
 		t.Fatalf("Matrix events = %+v", events)
 	}
 
@@ -93,10 +92,9 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	cmd.EventID = "$closed-command"
 	reopened.HandleMatrixMessage(ctx, cmd)
 	rec.reaction(t, "$closed-command", "❌")
-	if slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
-		return ev.Body != "" && !strings.Contains(ev.Body, "Inbox connected") && !strings.Contains(ev.Body, "Complete")
-	}) {
-		t.Fatal("closed independent thread leaked into task command handling")
+	closedEvents := rec.snapshot()
+	if notice := closedEvents[len(closedEvents)-1]; notice.Rel.Event != binding.ThreadID || !strings.Contains(notice.Body, "closed or expired") {
+		t.Fatalf("missing closed connection notice: %+v", notice)
 	}
 }
 
@@ -227,6 +225,11 @@ test "$6" = -C && test "$7" = "$PWD" && test -z "$MX_TEST_TOKEN"
 	o.HandleMatrixMessage(ctx, msg)
 	rec.requireActiveReactions(t, "$queued", "👀")
 	rec.reaction(t, "$fallback", "📥")
+	status, err := o.MX(ctx, ipc.MXRequest{Action: "status", ConnectionID: conn.ConnectionID})
+	must(t, err)
+	if c := status.Connection; c == nil || c.State != "running" || c.Agent != "codex" {
+		t.Fatalf("Codex injection status = %+v", c)
+	}
 	inbox, err := o.MX(ctx, ipc.MXRequest{Action: "inbox", ConnectionID: conn.ConnectionID})
 	must(t, err)
 	if !slices.Equal(inbox.Messages, []string{"Keep this"}) {
@@ -271,14 +274,14 @@ func TestMXExpiredConnection(t *testing.T) {
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$command",
 		ThreadRootID: c.ThreadID, Body: "!status", IsCommand: true})
 	rec.reaction(t, "$command", "❌")
-	if len(rec.snapshot()) != 1 {
-		t.Fatal("expired thread leaked into task command handling")
+	if events := rec.snapshot(); len(events) != 2 || events[1].Rel.Event != c.ThreadID || !strings.Contains(events[1].Body, "closed or expired") {
+		t.Fatalf("unexpected events for expired command: %+v", events)
 	}
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$late",
 		ThreadRootID: c.ThreadID, Body: "More information"})
 	rec.reaction(t, "$late", "❌")
 	events := rec.snapshot()
-	if len(events) != 3 || events[2].Rel.Event != c.ThreadID || !strings.Contains(events[2].Body, "not delivered") {
+	if len(events) != 4 || events[3].Rel.Event != c.ThreadID || !strings.Contains(events[3].Body, "not delivered") {
 		t.Fatalf("missing expiry notice: %+v", events)
 	}
 }
@@ -695,6 +698,11 @@ func TestMXWatchReceiptStaysQueuedUntilAckAndAskClearsIt(t *testing.T) {
 			t.Fatal("ask did not post")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	waiting, err := o.MX(ctx, ipc.MXRequest{Action: "status", ConnectionID: conn.ConnectionID})
+	must(t, err)
+	if c := waiting.Connection; c == nil || c.State != "waiting" || !c.WaitingAsk || !c.WatcherAttached {
+		t.Fatalf("waiting status = %+v", c)
 	}
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$yes", ThreadRootID: root, Body: "Yes"})
 	must(t, <-asked)
