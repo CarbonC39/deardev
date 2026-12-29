@@ -40,17 +40,20 @@ Each task gets its own **Matrix Thread**. Plain text replies inside a task threa
 | `!new <repo> [-a <agent>] [-m <model>] [--auto-shutdown] <goal...>` | Start a freeform task (or `!new <repo> [agent] [model] -- <goal>`) |
 | `!run <repo#issue\|URL> [agent] [model] [--auto-shutdown] [-- <note>]` | Run a Forgejo issue or comment |
 | `!issue <repo> [--run] <title> [-- <body>]` | Create a Forgejo issue (`--run` dispatches immediately) |
-| `!status` (`!ps`) | Show running, waiting, and recent tasks plus shutdown status |
-| `!task [id]` | Inspect task details |
+| `!status` (`!ps`) | Show tasks, connections, and power status |
+| `!task [id]` (`!info`) | Show task or connection details (`#3` or `c3`) |
 | `!logs [id] [N]` | Show the last `N` log lines (default 20, max 200) |
 | `!steer [id] [-- <note>]` | Interrupt the current turn and continue with new guidance (in-thread: `!steer <note>`) |
 | `!fresh [id] [--agent <a>] [--model <m>] [-- <note>]` | Start a fresh agent session in the existing worktree |
+| `!disconnect [cN]` (`!close`) | Close a standalone connection |
 | `!stop [id]` | Stop a task (keeps worktree and session) |
 | `!clean [id]` (`!cleanup`) | Remove local worktree and task artifacts |
-| `!shutdown [after <id>\|when-idle\|now\|cancel] [--force]` | Guarded safe shutdown or post-task / when-idle latch |
+| `!shutdown [after <id>\|when-idle\|now\|cancel] [--force]` | Guarded safe shutdown or arm after a task or connection's `mx done` |
 | `!help` | Show command reference |
 
-Agents call `deardev mx ask` / `deardev mx done` for prominent `@mention` alerts; if an agent exits cleanly without calling either, the daemon sends a fallback `@mention` completion card so tasks never finish silently.
+When `matrix.register_commands = true` (default), `deardev` also publishes MSC4391 command schemas so supporting clients (like Sable) offer autocomplete. Agents can pass `-o` / `--option` (2–20 times) to `deardev mx ask` for MSC3381 single-select polls.
+
+Agents call `deardev mx ask` / `deardev mx done` for prominent `@mention` alerts; if an agent exits cleanly without calling either, the daemon sends a fallback `@mention` completion card so tasks never finish silently. Inside task threads, `!steer`, `!fresh`, and `!stop` acknowledge with quiet emoji reactions instead of extra receipt messages.
 
 ## Agent CLI Toolkit
 
@@ -76,7 +79,7 @@ Outside a `deardev`-managed task (when **neither** `DEARDEV_TASK_ID` nor `DEARDE
   - `codex`: pass `--codex` (and optionally `--resume`) to `mx connect` for native `codex queue` delivery.
   - `pi` / `opencode` / `agy`: run `deardev mx install` once to install the bundled Pi extension (`~/.pi/agent/extensions/deardev-mx.ts`), OpenCode plugin (`~/.config/opencode/plugins/deardev-mx.ts`), and Antigravity lifecycle hook (`~/.gemini/config/hooks.json` -> `deardev mx hook agy`). Check status anytime with `deardev mx check` or `deardev doctor`.
 - **Consumption & streaming**: `inbox` supports `--peek`, `--ack <seq>`, and blocking `--wait --timeout <dur>`. `deardev mx watch` streams incoming replies as NDJSON (used by the Pi and OpenCode adapters).
-- **Clean reactions & one-off calls**: inbound replies are acknowledged with Matrix reactions (`📥` inbox, `👀` live-delivered/watched, `✅` answered, `❌` rejected/expired) instead of noisy text receipts. `send`, `ask`, and `done` also work one-off without a connection ID. All `mx` subcommands support `--json`.
+- **Clean reactions, polls & safe shutdown**: inbound replies are acknowledged with Matrix reactions (`📥` inbox, `👀` live-delivered/watched, `✅` answered, `❌` rejected/expired) instead of noisy text receipts. `mx ask` accepts repeatable `-o` / `--option` flags (2–20) for single-select MSC3381 polls, and `send`, `ask`, and `done` also work one-off without a connection ID. With `power.allow_agent_shutdown = true`, `mx connect --auto-shutdown` or `deardev shutdown --from-connection <private-id>` arms safe shutdown after `mx done` with an empty unread inbox. All `mx` subcommands support `--json`.
 
 ```bash
 CONN=$(deardev mx connect "Debugging auth") || exit 1 # or connect --codex inside Codex

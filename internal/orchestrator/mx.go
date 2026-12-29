@@ -240,7 +240,7 @@ func (o *Orchestrator) finishTimedOutMXPoll(ctx context.Context, waiter *mxWaite
 	if !waiter.expiresAt.IsZero() && !time.Now().Before(waiter.expiresAt) {
 		reason = "the connection expired"
 	} else if errors.Is(ctx.Err(), context.Canceled) {
-		reason = "the question was canceled"
+		reason = "the question was cancelled"
 	}
 	if err := o.closePoll(saveCtx, waiter.eventID, reason); err != nil {
 		return nil, err

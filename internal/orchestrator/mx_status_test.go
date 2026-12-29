@@ -128,9 +128,9 @@ func TestMXClosedWhitelistAndMainRoomCommands(t *testing.T) {
 	}
 	for _, tc := range []struct{ cmd, text string }{
 		{"!status", "Connections:"}, {"!task c1", "Connection c1"}, {"!info #C1", "State: running"},
-		{"!help", "deardev command reference"}, {"!task c2", "target differs"},
-		{"!disconnect c2", "target differs"}, {"!shutdown when-idle", "unavailable"},
-		{"!shutdown --force", "Forced shutdown"}, {"!shutdown after c2", "target differs"},
+		{"!help", "deardev command reference"}, {"!task c2", "does not match"},
+		{"!disconnect c2", "does not match"}, {"!shutdown when-idle", "unavailable"},
+		{"!shutdown --force", "Forced shutdown"}, {"!shutdown after c2", "does not match"},
 		{"!new repo do work", "only available for managed tasks"}, {"!run repo#1", "only available for managed tasks"},
 		{"!issue repo title", "only available for managed tasks"}, {"!logs", "only available for managed tasks"},
 		{"!steer continue", "only available for managed tasks"}, {"!fresh", "only available for managed tasks"},

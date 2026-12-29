@@ -67,7 +67,7 @@ deardev daemon
 
 ## 2. Matrix Thread 工作流
 
-`deardev` 在配置的**未加密私有房间**里运行，每个任务拥有一条独立的 **Matrix Thread**。
+`deardev` 在配置的**未加密私有房间**里运行，每个任务拥有一条独立的 **Matrix Thread**。当 `matrix.register_commands = true`（默认开启）时，Daemon 会同步 MSC4391 指令定义，支持该规范的客户端（如 Sable）可直接显示命令与参数补全；纯文本 `!` 指令始终可用。
 
 ### 2.1 启动任务：`!new` 与 `!run`
 
@@ -100,13 +100,17 @@ deardev daemon
 
 ### 2.3 Emoji Reaction 反馈与 `@mention` 提醒
 
-- **Reaction 反馈**：机器人用简短的 Emoji Reaction 表达指令与消息状态，例如：
-  - `👀`：已收到指令 / 正在处理
+- **Reaction 反馈**：机器人用简短的 Emoji Reaction 表达指令与消息状态，减少刷屏式回执回复：
+  - `📥`：已入箱 / 已排队
+  - `👀`：已实时投递或已被消费
   - `🚀`：任务已启动
+  - `✅`：已完成 / 已回答
   - `🛑`：任务已停止
-  - `❌`：命令解析或执行失败
+  - `🔒`：独立连接已关闭
+  - `❌`：命令解析、投递失败或已过期
+  - 在任务 Thread 内执行 `!steer`、`!fresh`、`!stop` 时仅用 Reaction 反馈，不额外发送文字回执。
 - **`@mention` 强提醒**：以下事件会在任务 Thread 内发送带 `@mention` 的明显卡片，避免你在手机上漏看：
-  - Agent 调用 `deardev mx ask` 提问（任务转入 `waiting`）
+  - Agent 调用 `deardev mx ask` 提问（任务转入 `waiting`；重复传 `-o` / `--option` 可发起 MSC3381 单选投票）
   - Agent 调用 `deardev mx done` 报告完成（附摘要与 PR 链接）
   - Agent 正常退出（exit 0）但未调 `mx done` / `mx ask` 时的 **Daemon 兜底完成卡片**（含最后摘要 + diff stat，绝不静默结束）
   - Agent 进程异常失败或启动报错
@@ -123,12 +127,13 @@ deardev daemon
 ```text
 !shutdown                 # 空闲时进入宽限期倒计时关机；忙碌时自动预约 when-idle
 !shutdown after 3         # 指定任务 #3 结束后且机器空闲时关机（简写 !shutdown 3）
+!shutdown after c1        # 指定独立连接 c1 调用 mx done 且收件箱为空后关机
 !shutdown when-idle       # 所有任务结束且机器空闲后关机
 !shutdown now [--force]   # 立即检查并关机（--force 跳过活跃检查）
 !shutdown cancel          # 取消倒计时或预约
 ```
 
-关机前会依次检查：内部活跃任务、`watch_processes`（`/proc`）、远程 SSH / 桌面空闲时间（`loginctl`）以及可选的 `pre_shutdown_check_cmd`；倒计时结束前还会再次复检，任意一项忙碌都会拦截。
+在独立连接 Thread 内发 `!shutdown` 仅会为当前连接预约关机，不会触发全局立即关机。关机前会依次检查：内部活跃任务、活跃独立连接、`watch_processes`（`/proc`）、远程 SSH / 桌面空闲时间（`loginctl`）以及可选的 `pre_shutdown_check_cmd`；倒计时结束前还会再次复检，任意一项忙碌都会拦截。
 
 ---
 
@@ -144,7 +149,7 @@ deardev daemon
 | 命令 | 用途 |
 | :--- | :--- |
 | `deardev mx send <msg \| ->` | 发送静默 Markdown 进度更新到任务 Thread（传 `-` 从 stdin 读多行） |
-| `deardev mx ask <question \| ->` | 发送带 `@mention` 的提问卡片，本轮结束后等待用户在 Thread 回复 |
+| `deardev mx ask <question \| -> [-o <opt>...]` | 发送带 `@mention` 的提问卡片（重复 2–20 次 `-o` / `--option` 发起单选投票），本轮结束后等待用户在 Thread 投票或回复 |
 | `deardev mx done <summary \| ->` | 发送带 `@mention` 的完成卡片，抑制 Daemon 重复兜底通知 |
 | `deardev fj [--] <fj-args...>` | 通过 Daemon 安全代理执行本机 `fj`（`EDITOR=false`、`VISUAL=false`、`GIT_TERMINAL_PROMPT=0`；拦截 `auth`、`repo delete` 及默认禁止的 `pr merge`） |
 | `deardev fj-api <METHOD> <PATH> [--body <json> \| --body-file <file\|->]` | 通用 Forgejo REST API 逃生舱（查附件列表、发 Reaction、写 PR 行内评论等；`--body` 与 `--body-file` 互斥） |
@@ -172,17 +177,19 @@ access_token_env = "MATRIX_ACCESS_TOKEN"
 用户可以在连接对应的 Matrix 线程内随时补充要求。要回答 `ask`，请在问题消息上选「回复」。以 `!` 开头的指令不会作为答复或补充投递。关闭连接会清空未读消息，请先检查收件箱。Daemon 需要保持在线。断线重连时，现有同步机制会跳过超过两分钟的旧消息。若没有收到入箱或排队回执，请检查连接。
 
 - **托管 vs 独立**：只要 `DEARDEV_TASK_ID` 或 `DEARDEV_TASK_TOKEN` 任意一个存在，`send` / `ask` / `done` 都会锁定在托管任务模式，**绝不会降级**为独立模式。
-- **跨 shell 传递连接 ID（有效期 24h）**：`deardev mx connect` 会在 stdout 输出可直接复制的连接 ID（stderr 提示模式与有效期）。由于每次 shell 调用可能是全新进程，后续命令请显式传 `--connection <id>` 或先 `export DEARDEV_CONNECTION=<id>`。
-- **收件箱不会自动唤醒**：默认 `inbox` 模式是拉取式的，收到回复**不会自动唤醒** Agent，需要主动运行 `deardev mx inbox` 消费未读消息。显式传 `--codex` 时会携带 `CODEX_THREAD_ID` 与当前目录尝试原生 Codex queue 投递（无 resume），失败自动回落到 `inbox`。
-- **单次发送、阻塞提问与关闭**：`send` / `ask` / `done` 允许不带连接 ID 单次发送。`ask --timeout <dur>`（默认 `30m`）会阻塞等待用户在 Matrix 中直接回复该问题。非 `--json` 模式下 stdout 只输出答复本身。`done` 发送完成通知并关闭绑定；`disconnect` 直接关闭绑定。所有子命令均支持 `--json`。
+- **跨 shell 传递连接 ID 与状态查询（有效期 24h）**：`deardev mx connect` 会在 stdout 输出可直接复制的连接 ID（stderr 提示模式、session key 与有效期）。后续命令可通过 `--connection <id>`、`export DEARDEV_CONNECTION=<id>` 或 `--session-key <key>` 解析（支持 `CODEX_THREAD_ID` / `ANTIGRAVITY_CONVERSATION_ID` 自动绑定）。用 `deardev mx status` 查看连接状态；`deardev status` 与 Matrix `!status` 会以 `c1` 等短编号列出活跃连接，主房间支持 `!task c1`（别名 `!info c1`）与 `!disconnect c1`（别名 `!close`），连接 Thread 内可省略编号。
+- **四端实时投递（`codex` / `pi` / `opencode` / `agy`）**：默认 `inbox` 模式是拉取式的，收到回复**不会自动唤醒** Agent，需要主动运行 `deardev mx inbox`（支持 `--peek`、`--after`、`--ack`、`--wait`）或 `deardev mx watch`（NDJSON 流）。显式传 `--codex`（可选 `--resume`）时会尝试原生 Codex queue 投递，失败自动回落到 `inbox`；`deardev mx install` 可为 `pi`、`opencode`、`agy` 安装内置适配器（用 `deardev mx check` 检查）。
+- **单选投票、安静 Reaction 与安全关机**：`ask --timeout <dur>`（默认 `30m`）支持无连接单次提问，重复传 `-o` / `--option`（2–20 项）可发起 MSC3381 单选投票（首次投票即刻提交，也支持直接文字回复）。入箱回复以 Reaction（`📥` / `👀` / `✅` / `❌`）代替刷屏回执。启用 `power.allow_agent_shutdown = true` 后，可用 `mx connect --auto-shutdown` 或 `deardev shutdown --from-connection <private-id>` 预约在 `mx done`（且未读收件箱为空）后安全关机。所有子命令均支持 `--json`。
 
 ```bash
-CONN=$(deardev mx connect) || exit 1                            # 默认 inbox；加 --codex 尝试原生 queue（失败回落 inbox）
+CONN=$(deardev mx connect) || exit 1                            # 默认 inbox；加 --codex [--resume] 尝试原生 queue
 deardev mx send --connection "$CONN" "开始检查日志"
-deardev mx inbox --connection "$CONN"                 # 消费未读回复（不会自动唤醒 Agent）
-ANSWER=$(deardev mx ask --timeout 30m "是否继续？")    # 可无连接单次阻塞提问，stdout 仅输出答复
-deardev mx done --connection "$CONN" "处理完成"        # 通知并关闭绑定
-# deardev mx disconnect --connection "$CONN"            # 可代替 done，仅关闭绑定
+deardev mx status --connection "$CONN"                          # 查看状态、watcher 与未读数
+deardev mx inbox --connection "$CONN" --peek --json             # 查看未读而不消费
+deardev mx watch --connection "$CONN" --auto-ack                # NDJSON 实时流
+ANSWER=$(deardev mx ask --timeout 30m -o "继续" -o "暂停" "是否继续？")
+deardev mx done --connection "$CONN" "处理完成"                  # 通知并关闭绑定
+# deardev mx disconnect --connection "$CONN"                    # 可代替 done，仅关闭绑定
 ```
 
 ---
@@ -214,7 +221,7 @@ deardev stop <id>                                 # 停止任务（保留 worktr
 deardev clean <id>                                # 清理本地 worktree 与任务产物（别名 cleanup）
 deardev gc [--dry-run]                            # 清理过期任务产物
 deardev doc pull <url|gdrive:path> [-o out]       # 本地或任务内拉取 Google Docs / Drive 文件
-deardev mx connect|inbox|send|ask|done|disconnect # 独立 Matrix 通信（无需任务或 git）
+deardev mx connect|status|inbox|watch|send|ask|done|disconnect|install|check # 独立 Matrix 通信与适配器
 deardev skill install | show | check              # 安装 / 查看 / 检查内置 Agent Skill
 deardev shutdown [--from-task <id>]               # 安全关机检查与触发
 ```
@@ -226,17 +233,18 @@ deardev shutdown [--from-task <id>]               # 安全关机检查与触发
 | `!new <repo> [-a <agent>] [-m <model>] [--auto-shutdown] <目标>` | 新建自由任务（也支持 `!new <repo> [agent] [model] -- <目标>`） |
 | `!run <repo#issue\|URL> [agent] [model] [--auto-shutdown] [-- <补充>]` | 执行 Forgejo Issue 或评论 |
 | `!issue <repo> [--run] <标题> [-- <正文>]` | 创建 Forgejo Issue（加 `--run` 立即开跑） |
-| `!status`（别名 `!ps`） | 查看运行中 / 等待回复 / 最近任务及关机状态 |
-| `!task [id]` | 查看任务详情 |
+| `!status`（别名 `!ps`） | 查看任务、独立连接与关机状态 |
+| `!task [id]`（别名 `!info`） | 查看任务或连接详情（如 `#3`、`c3`） |
 | `!logs [id] [N]` | 查看最近 `N` 行日志（默认 20，上限 200） |
 | `!steer [id] [-- <指示>]` | 打断当前轮次并按新指示继续（Thread 内直接 `!steer <指示>`） |
 | `!fresh [id] [--agent <a>] [--model <m>] [-- <指示>]` | 在现有 worktree 中新开 Agent 会话 |
+| `!disconnect [cN]`（别名 `!close`） | 关闭独立连接 |
 | `!stop [id]` | 停止任务（保留 worktree 与会话） |
 | `!clean [id]`（别名 `!cleanup`） | 清理本地 worktree 与任务产物 |
-| `!shutdown [after <id>\|when-idle\|now\|cancel] [--force]` | 检查空闲状态并关机，或预约任务完成后关机 |
+| `!shutdown [after <id>\|when-idle\|now\|cancel] [--force]` | 检查空闲状态并关机，或预约任务/连接（`mx done`）完成后关机 |
 | `!help` | 显示命令速查 |
 
-> 提示：所有 `<id>` 参数均支持数字短 ID（如 `3` 或 `#3`）；在任务 Thread 内可直接省略 `[id]`。
+> 提示：任务 `<id>` 支持数字短 ID（如 `3` 或 `#3`），连接支持 `c3`；在任务或连接 Thread 内可直接省略 `[id]`。
 
 ---
 

@@ -29,7 +29,7 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 		if cmd.Target != "" {
 			id, ok := parseMXShortID(cmd.Target)
 			if !ok || id != c.ShortID {
-				return "❌", "The target differs from the connection in this thread.", nil
+				return "❌", "Target does not match the connection in this thread.", nil
 			}
 		}
 	}

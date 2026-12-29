@@ -301,7 +301,7 @@ func TestStandaloneShutdownDisarmsWithoutCompletion(t *testing.T) {
 					Sender: mxTestUser, EventID: "$unread", ThreadRootID: c.ThreadID, Body: "Unread work",
 				}))
 				res := runMXDone(t, o, c)
-				if !strings.Contains(res.Warning, "unread messages") {
+				if !strings.Contains(res.Warning, "1 unread message") {
 					t.Fatalf("missing unread warning: %+v", res)
 				}
 				rec.requireActiveReactions(t, c.ThreadID, "✅")

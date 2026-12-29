@@ -21,14 +21,14 @@ Use a running Matrix-enabled daemon. No repository or Git operations are require
 For a one-off notification or question, use `deardev mx send "<text>"` or
 `deardev mx ask "<question>"` directly.
 
-1. Create a 24h binding with `deardev mx connect ["short context"]` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` (optionally `--resume`) inside Codex to use native `codex queue` delivery via `CODEX_THREAD_ID` (falls back to `inbox` on failure).
+1. Create a 24h binding with `deardev mx connect ["short context"]` (stdout is only the copyable connection ID; default mode is `inbox`). Pass `--codex` (optionally `--resume`) inside Codex to use native `codex queue` delivery via `CODEX_THREAD_ID` (falls back to `inbox` on failure). Add `--auto-shutdown` only if the user explicitly asked to shut down the machine after `mx done` (requires `power.allow_agent_shutdown = true`).
 2. Carry the binding across shell calls with `--connection <id>`, `export DEARDEV_CONNECTION=<id>`, or `--session-key <key>`. When running under Codex (`CODEX_THREAD_ID`), Agy (`ANTIGRAVITY_CONVERSATION_ID`), or the installed Pi/OpenCode adapters (`deardev mx install`), `DEARDEV_SESSION_KEY` / session keys are bound and resolved automatically.
 3. With `deardev mx install` (for `pi`, `opencode`, and `agy`) or `connect --codex`, replies are pushed or drained automatically into your session. Without an adapter, **`inbox` does not auto-wake you**: call `deardev mx inbox`, `deardev mx inbox --peek` + `--ack <seq>`, `deardev mx inbox --wait --timeout 30m`, `deardev mx watch`, or `deardev mx ask --timeout 30m "<question>"`.
-4. `send`, `ask`, and `done` can also be called one-off without a connection ID. `done` notifies and closes the binding; `disconnect` closes it without a summary. Add `--json` on any `mx` subcommand for structured output.
+4. Use `deardev mx status` to inspect the connection state, watcher attachment, unread count, and expiry (adapters report lifecycle state via `--state`, `--detail`, `--pid`, and `--up-to-seq`).
+5. For single-select questions, repeat `-o "<option>"` (2 to 20 options) on `deardev mx ask` to send a Matrix poll; the first vote submits immediately, and text replies still work.
+6. `send`, `ask`, and `done` can also be called one-off without a connection ID. `done` notifies and closes the binding (marking the thread root ✅ and clearing processing reactions); `disconnect` closes it without a summary. Add `--json` on any `mx` subcommand for structured output.
 
-Check the inbox between milestones and before closing. For a blocking question,
-keep it in the connected thread so the user can reply directly in that thread.
-Continue with the answer in this same turn. A timeout grants no approval.
+The daemon uses quiet Matrix reactions instead of receipt replies (`📥` queued, `👀` live-delivered/consumed, `✅` answered/done, `❌` rejected/expired). Check the inbox between milestones and before closing. For a blocking question, keep it in the connected thread so the user can reply directly in that thread. Continue with the answer in this same turn. A timeout grants no approval.
 
 ## Managed tasks
 
@@ -77,10 +77,17 @@ or attachment fails to fetch, or a design/scope decision needs human input:
 deardev mx ask "<clear, concise question with relevant context and options>"
 ```
 
+For single-select decisions, repeat `-o "<option>"` (2 to 20 options) to send a
+Matrix poll:
+
+```bash
+deardev mx ask -o "Option A" -o "Option B" "<concise question>"
+```
+
 Then **stop and finish your turn cleanly**. `deardev mx ask` sends a prominent
 `@mention` prompt in the task's Matrix thread and puts the task into `waiting`
-state. When the user replies in that Matrix thread, your session automatically
-resumes with their answer.
+state. When the user votes or replies in that Matrix thread, your session
+automatically resumes with their answer.
 
 Do not guess on destructive, irreversible, or high-impact ambiguities, and do
 not silently skip missing context.
@@ -133,6 +140,9 @@ deardev shutdown
 
 It automatically reads `DEARDEV_TASK_ID` and `DEARDEV_TASK_TOKEN` (or pass
 `--from-task <id>` explicitly) and requests a power-guard-checked shutdown.
+In standalone mode, use `deardev mx connect --auto-shutdown` or
+`deardev shutdown --from-connection <private-connection-id>` (both require
+`power.allow_agent_shutdown = true` and close via `mx done` with an empty inbox).
 Only call it when requested by the task or user. The daemon enforces its
 configured idle checks and grace-period countdown, and the user can cancel with
 `!shutdown cancel` in Matrix.

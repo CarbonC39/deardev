@@ -181,7 +181,11 @@ func (o *Orchestrator) mxDone(ctx context.Context, c store.MXConnection, resp *i
 		return nil, nil
 	}
 	if unread > 0 {
-		resp.Warning = fmt.Sprintf("Automatic shutdown for connection c%d was skipped because it closed with %d unread messages.", c.ShortID, unread)
+		noun := "messages"
+		if unread == 1 {
+			noun = "message"
+		}
+		resp.Warning = fmt.Sprintf("Automatic shutdown for connection c%d was skipped because it closed with %d unread %s.", c.ShortID, unread, noun)
 		o.logger.Print(resp.Warning)
 		return nil, nil
 	}

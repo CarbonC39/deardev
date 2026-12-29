@@ -35,30 +35,108 @@ func BotCommands(repos []string) []cmdschema.EventContent {
 	for _, name := range runner.DriverNames() {
 		drivers = append(drivers, name)
 	}
-	param := func(key string, schema *cmdschema.ParameterSchema, optional bool) *cmdschema.Parameter {
-		return &cmdschema.Parameter{Key: key, Schema: schema, Optional: optional}
+	desc := func(text string) *event.ExtensibleTextContainer {
+		return event.MakeExtensibleText(text)
 	}
-	target := param("target", str, true)
-	agent := param("agent", cmdschema.Enum(drivers...), true)
-	model := param("model", str, true)
-	auto := param("auto_shutdown", boolean, true)
-	note := param("note", str, true)
-	lines := param("lines", cmdschema.PrimitiveTypeInteger.Schema(), true)
+	param := func(key string, schema *cmdschema.ParameterSchema, optional bool, description string) *cmdschema.Parameter {
+		return &cmdschema.Parameter{Key: key, Schema: schema, Optional: optional, Description: desc(description)}
+	}
+	target := param("target", str, true, "Task (#3) or connection (c3) ID; optional inside a thread")
+	agent := param("agent", cmdschema.Enum(drivers...), true, "Agent driver to use")
+	model := param("model", str, true, "Model override for the agent")
+	auto := param("auto_shutdown", boolean, true, "Arm safe shutdown after completion")
+	note := param("note", str, true, "Additional guidance or context")
+	lines := param("lines", cmdschema.PrimitiveTypeInteger.Schema(), true, "Number of trailing log lines (1-200)")
 	lines.DefaultValue = float64(defaultLogsLines) // Match the type decoded from JSON state.
 	return []cmdschema.EventContent{
-		{Command: "new", TailParam: "goal", Parameters: []*cmdschema.Parameter{param("repo", repo, false), param("goal", str, false), agent, model, auto}},
-		{Command: "run", TailParam: "note", Parameters: []*cmdschema.Parameter{target, agent, model, auto, note}},
-		{Command: "issue", TailParam: "body", Parameters: []*cmdschema.Parameter{param("repo", repo, false), param("title", str, false), param("run", boolean, true), param("body", str, true)}},
-		{Command: "status", Aliases: []string{"ps"}},
-		{Command: "task", Aliases: []string{"info"}, Parameters: []*cmdschema.Parameter{target}},
-		{Command: "logs", Parameters: []*cmdschema.Parameter{target, lines}},
-		{Command: "steer", TailParam: "note", Parameters: []*cmdschema.Parameter{param("note", str, false), target}},
-		{Command: "fresh", TailParam: "note", Parameters: []*cmdschema.Parameter{target, agent, model, note}},
-		{Command: "stop", Parameters: []*cmdschema.Parameter{target}},
-		{Command: "clean", Aliases: []string{"cleanup"}, Parameters: []*cmdschema.Parameter{target}},
-		{Command: "disconnect", Aliases: []string{"close"}, Parameters: []*cmdschema.Parameter{target}},
-		{Command: "shutdown", Parameters: []*cmdschema.Parameter{param("mode", cmdschema.Enum("when-idle", "now", "after", "cancel"), true), target, param("force", boolean, true)}},
-		{Command: "help"},
+		{
+			Command:     "new",
+			Description: desc("Start a freeform task without a Forgejo issue"),
+			TailParam:   "goal",
+			Parameters: []*cmdschema.Parameter{
+				param("repo", repo, false, "Repository name or alias"),
+				param("goal", str, false, "Task goal description"),
+				agent, model, auto,
+			},
+		},
+		{
+			Command:     "run",
+			Description: desc("Dispatch a Forgejo issue or comment"),
+			TailParam:   "note",
+			Parameters:  []*cmdschema.Parameter{target, agent, model, auto, note},
+		},
+		{
+			Command:     "issue",
+			Description: desc("Create a Forgejo issue"),
+			TailParam:   "body",
+			Parameters: []*cmdschema.Parameter{
+				param("repo", repo, false, "Repository name or alias"),
+				param("title", str, false, "Issue title"),
+				param("run", boolean, true, "Dispatch the issue immediately"),
+				param("body", str, true, "Issue body text"),
+			},
+		},
+		{
+			Command:     "status",
+			Aliases:     []string{"ps"},
+			Description: desc("Show tasks, connections, and power status"),
+		},
+		{
+			Command:     "task",
+			Aliases:     []string{"info"},
+			Description: desc("Show task or connection details"),
+			Parameters:  []*cmdschema.Parameter{target},
+		},
+		{
+			Command:     "logs",
+			Description: desc("Show trailing log lines for a task"),
+			Parameters:  []*cmdschema.Parameter{target, lines},
+		},
+		{
+			Command:     "steer",
+			Description: desc("Interrupt the current turn and continue with new guidance"),
+			TailParam:   "note",
+			Parameters: []*cmdschema.Parameter{
+				param("note", str, false, "New guidance for the agent"),
+				target,
+			},
+		},
+		{
+			Command:     "fresh",
+			Description: desc("Start a fresh agent session in the existing worktree"),
+			TailParam:   "note",
+			Parameters:  []*cmdschema.Parameter{target, agent, model, note},
+		},
+		{
+			Command:     "stop",
+			Description: desc("Stop a task while keeping its worktree and session"),
+			Parameters:  []*cmdschema.Parameter{target},
+		},
+		{
+			Command:     "clean",
+			Aliases:     []string{"cleanup"},
+			Description: desc("Remove the local worktree and task artifacts"),
+			Parameters:  []*cmdschema.Parameter{target},
+		},
+		{
+			Command:     "disconnect",
+			Aliases:     []string{"close"},
+			Description: desc("Close a standalone connection"),
+			Parameters:  []*cmdschema.Parameter{target},
+		},
+		{
+			Command:     "shutdown",
+			Description: desc("Shut down safely or arm shutdown after work completes"),
+			Parameters: []*cmdschema.Parameter{
+				param("mode", cmdschema.Enum("when-idle", "now", "after", "cancel"), true, "Shutdown mode (when-idle, now, after, or cancel)"),
+				target,
+				param("force", boolean, true, "Skip activity checks when shutting down now"),
+			},
+		},
+		{
+			Command:     "help",
+			Description: desc("Show command reference"),
+		},
 	}
 }
 
