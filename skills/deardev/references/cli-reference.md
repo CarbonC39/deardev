@@ -98,6 +98,12 @@ auto-binds and resolves the session key automatically).
   Closes the binding without sending a completion message (marks the thread root
   with `🔒`).
 
+For Codex, Pi, Antigravity (`agy`), and OpenCode, standalone inbox replies
+keep 📥 until consumed or acknowledged. Watching without acknowledgement leaves
+them queued. Consumption or successful Codex queue delivery changes the
+reaction to 👀. In a connected thread, `mx ask` and `mx done` clear processing
+reactions. `mx done` marks the thread root ✅.
+
 ```bash
 # Save the connection ID (or rely on automatic session-key binding inside Codex/Agy)
 CONN=$(deardev mx connect "Investigating auth timeout")

@@ -17,7 +17,7 @@ import (
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
-func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool) {
+func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool, sourceEventID string) {
 	taskCopy := *task
 	baseCtx := o.daemonContext()
 	execCtx, cancel := context.WithCancel(childenv.WithSecrets(baseCtx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv))
@@ -29,7 +29,7 @@ func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.T
 	go func() {
 		defer o.wg.Done()
 		defer cancel()
-		o.executeTask(execCtx, repoCfg, &taskCopy, kind, prompt, resume)
+		o.executeTask(execCtx, repoCfg, &taskCopy, kind, prompt, resume, sourceEventID)
 	}()
 }
 
@@ -40,6 +40,7 @@ func (o *Orchestrator) executeTask(
 	kind string,
 	initialPrompt string,
 	resume bool,
+	sourceEventID string,
 ) {
 	released := false
 	defer func() {
@@ -74,6 +75,7 @@ func (o *Orchestrator) executeTask(
 		o.failTask(ctx, t, err)
 		return
 	}
+	o.setReaction(ctx, t.MatrixThreadID, "task_root", t.ID, "", 0)
 	startTime := time.Now().UTC()
 	t.Status = store.StatusRunning
 	t.StartedAt = &startTime
@@ -83,6 +85,7 @@ func (o *Orchestrator) executeTask(
 		o.failTask(ctx, t, err)
 		return
 	}
+	o.setReaction(ctx, sourceEventID, "task", t.ID, "🚀", ex.gen)
 
 	taskDir, err := taskArtifactPath(o.cfg.DataDir, t.ID)
 	if err != nil {
@@ -128,6 +131,7 @@ func (o *Orchestrator) executeTask(
 			ids := make([]int64, 0, len(sups))
 			for _, sup := range sups {
 				ids = append(ids, sup.ID)
+				o.setReaction(ctx, sup.SourceEventID, "task", t.ID, "🚀", ex.gen)
 			}
 			o.tracker.recordClaimedSupplements(ex, ids)
 		}
@@ -312,7 +316,7 @@ func (o *Orchestrator) executeTask(
 			if len(sups) != 0 {
 				break
 			}
-			stopping, retry, _ := o.tracker.checkCompletion(t.ID, ex, seq, false)
+			stopping, retry, _, _ := o.tracker.checkCompletion(t.ID, ex, seq, nil)
 			if stopping || ctx.Err() != nil {
 				o.markStopped(t, "stopped while finalizing")
 				return
@@ -331,18 +335,23 @@ func (o *Orchestrator) executeTask(
 					o.discoverTaskPR(ctx, t)
 				}
 			}
-			o.taskMu.Lock()
 			if !asked {
 				t.AutoShutdown = false
 			}
-			err := o.persistTaskLocked(ctx, t, !asked)
-			o.taskMu.Unlock()
-			if err != nil {
-				o.failTask(ctx, t, err)
-				return
+			rootEmoji := "✅"
+			if asked {
+				rootEmoji = "❓"
 			}
 			for {
-				stopping, retry, pending := o.tracker.checkCompletion(t.ID, ex, seq, true)
+				o.taskMu.Lock()
+				stopping, retry, pending, err := o.tracker.checkCompletion(t.ID, ex, seq, func() error {
+					return o.persistTerminalTaskLocked(ctx, t, !asked, ex.gen, "", rootEmoji)
+				})
+				o.taskMu.Unlock()
+				if err != nil {
+					o.failTask(ctx, t, err)
+					return
+				}
 				if stopping {
 					o.markStopped(t, "stopped while finalizing")
 					return
@@ -363,10 +372,6 @@ func (o *Orchestrator) executeTask(
 					return
 				}
 				t.Status, t.FinishedAt = store.StatusRunning, nil
-				if err := o.persistTask(ctx, t); err != nil {
-					o.failTask(ctx, t, err)
-					return
-				}
 				break
 			}
 		}
@@ -385,7 +390,7 @@ func (o *Orchestrator) markStopped(t *store.Task, reason string) {
 	t.Status = store.StatusIdle
 	t.LastError = reason
 	t.FinishedAt = &now
-	if err := o.persistTask(context.Background(), t); err != nil {
+	if err := o.persistStoppedOrFailedTask(context.Background(), t, "🛑", ""); err != nil {
 		o.logger.Printf("persist %s status for %s: %v", t.Status, t.ID, err)
 		return
 	}
@@ -420,12 +425,26 @@ func (o *Orchestrator) failTask(ctx context.Context, t *store.Task, err error) {
 	t.Status = store.StatusFailed
 	t.LastError = err.Error()
 	t.FinishedAt = &now
-	if persistErr := o.persistTask(context.Background(), t); persistErr != nil {
+	if persistErr := o.persistStoppedOrFailedTask(ctx, t, "❌", "❌"); persistErr != nil {
 		err = errors.Join(err, fmt.Errorf("persist failed status: %w", persistErr))
 	}
 
 	o.logger.Printf("task %s failed: %v", t.ID, err)
 	plain, html := o.prominentCard("❌", "Task failed", t, "")
+	hadRoot := t.MatrixThreadID != ""
 	o.notifyTaskMention(context.Background(), t, plain+"\n"+err.Error(), html+matrix.FormatPre(err.Error()))
+	if !hadRoot {
+		o.setReaction(ctx, t.MatrixThreadID, "task_root", t.ID, "❌", 0)
+	}
 	o.power.TickWhenIdle(context.Background())
+}
+
+func (o *Orchestrator) persistStoppedOrFailedTask(ctx context.Context, t *store.Task, emoji, rootEmoji string) error {
+	o.taskMu.Lock()
+	defer o.taskMu.Unlock()
+	var err error
+	o.tracker.endExecution(t.ID, func(gen uint64) {
+		err = o.persistTerminalTaskLocked(ctx, t, false, gen, emoji, rootEmoji)
+	})
+	return err
 }

@@ -27,10 +27,17 @@ CREATE TABLE IF NOT EXISTS mx_received (
 	sender TEXT NOT NULL DEFAULT '',
 	pending TEXT NOT NULL,
 	received_at TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT '',
 	UNIQUE (room_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mx_received_connection ON mx_received(connection_id, seq);
 `
+
+const (
+	MXQueued     = "queued"
+	MXProcessing = "processing"
+	MXDone       = "done"
+)
 
 type MXConnection struct {
 	ID, RoomID, ThreadID, Mode, SessionID, Directory, SessionKey string
@@ -67,6 +74,7 @@ func (s *Store) migrateMXTables() error {
 			cols: []struct{ name, def string }{
 				{"sender", "TEXT NOT NULL DEFAULT ''"},
 				{"received_at", "TEXT NOT NULL DEFAULT ''"},
+				{"state", "TEXT NOT NULL DEFAULT ''"},
 			},
 		},
 	} {
@@ -102,6 +110,9 @@ func (s *Store) migrateMXTables() error {
 	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_mx_connections_session_key
 		ON mx_connections(room_id, session_key) WHERE session_key <> '' AND closed = 0`); err != nil {
 		return fmt.Errorf("index mx_connections session_key: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE mx_received SET state='queued' WHERE state='' AND pending<>''`); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -141,34 +152,68 @@ ORDER BY expires_at DESC, rowid DESC LIMIT 1`,
 }
 
 func (s *Store) CloseMXConnection(ctx context.Context, id string) error {
-	return s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='' WHERE id=?`, id); err != nil {
+	_, err := s.CloseMXConnectionWithStatus(ctx, MXConnection{ID: id}, "")
+	return err
+}
+
+func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection, emoji string) ([]string, error) {
+	var targets []string
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		targets, err = finishMXProcessing(ctx, tx, c.ID)
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, id)
+		if c.ThreadID != "" {
+			if err := setMatrixReactionDesired(ctx, tx, MatrixReaction{
+				RoomID: c.RoomID, TargetEventID: c.ThreadID, ScopeKind: "mx_root", ScopeID: c.ID, DesiredEmoji: emoji,
+			}); err != nil {
+				return err
+			}
+			targets = append(targets, c.ThreadID)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='' WHERE id=?`, c.ID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, c.ID)
 		return err
 	})
+	return targets, err
 }
 
 // RecordMXEvent claims an event and optionally saves its text for inbox delivery.
 func (s *Store) RecordMXEvent(ctx context.Context, roomID, eventID, connectionID, sender, pending string) (int64, bool, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO mx_received(room_id,event_id,connection_id,sender,pending,received_at)
-VALUES (?,?,?,?,?,?) ON CONFLICT(room_id,event_id) DO NOTHING`,
-		roomID, eventID, connectionID, sender, pending, formatTime(time.Now().UTC()))
-	if err != nil {
-		return 0, false, err
+	var seq int64
+	state := ""
+	if pending != "" {
+		state = MXQueued
 	}
-	n, err := res.RowsAffected()
-	if err != nil || n != 1 {
-		return 0, false, err
-	}
-	seq, err := res.LastInsertId()
-	return seq, true, err
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `INSERT INTO mx_received(room_id,event_id,connection_id,sender,pending,received_at,state)
+VALUES (?,?,?,?,?,?,?) ON CONFLICT(room_id,event_id) DO NOTHING RETURNING seq`,
+			roomID, eventID, connectionID, sender, pending, reactionTime(), state).Scan(&seq)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil || state == "" {
+			return err
+		}
+		return setMatrixReactionDesired(ctx, tx, MatrixReaction{
+			RoomID: roomID, TargetEventID: eventID, ScopeKind: "mx", ScopeID: connectionID, DesiredEmoji: "📥",
+		})
+	})
+	return seq, seq != 0 && err == nil, err
 }
 
-func (s *Store) ClearMXPending(ctx context.Context, roomID, eventID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE mx_received SET pending='' WHERE room_id=? AND event_id=?`, roomID, eventID)
-	return err
+// MXReceivedByState lists receipt targets within (afterSeq, throughSeq].
+// A zero throughSeq leaves the upper bound open.
+func (s *Store) MXReceivedByState(ctx context.Context, id, state string, afterSeq, throughSeq int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT event_id FROM mx_received
+WHERE connection_id=? AND state=? AND seq>? AND (?=0 OR seq<=?) ORDER BY seq`, id, state, afterSeq, throughSeq, throughSeq)
+	if err != nil {
+		return nil, err
+	}
+	return scanEventIDs(rows)
 }
 
 func (s *Store) PeekMXInbox(ctx context.Context, id string, afterSeq int64) ([]MXMessage, error) {
@@ -182,28 +227,72 @@ FROM mx_received WHERE connection_id=? AND seq>? AND pending<>'' ORDER BY seq`, 
 }
 
 func (s *Store) AckMXInbox(ctx context.Context, id string, upToSeq int64) (int64, error) {
-	if upToSeq <= 0 {
-		return 0, nil
-	}
-	res, err := s.db.ExecContext(ctx, `UPDATE mx_received SET pending=''
-WHERE connection_id=? AND seq<=? AND pending<>''`, id, upToSeq)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return s.ackMX(ctx, id, 0, upToSeq)
 }
 
 // AckMXMessage marks a single inbox message consumed without touching earlier skipped sequences.
 func (s *Store) AckMXMessage(ctx context.Context, id string, seq int64) (int64, error) {
-	if seq <= 0 {
+	return s.ackMX(ctx, id, seq-1, seq)
+}
+
+func (s *Store) ackMX(ctx context.Context, id string, afterSeq, throughSeq int64) (int64, error) {
+	if throughSeq <= 0 {
 		return 0, nil
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE mx_received SET pending=''
-WHERE connection_id=? AND seq=? AND pending<>''`, id, seq)
+	var targets []string
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		targets, err = consumeMXMessages(ctx, tx, id, afterSeq, throughSeq)
+		return err
+	})
+	return int64(len(targets)), err
+}
+
+func consumeMXMessages(ctx context.Context, tx *sql.Tx, id string, afterSeq, throughSeq int64) ([]string, error) {
+	return transitionMXMessages(ctx, tx, id, MXProcessing, "👀", `UPDATE mx_received SET pending='',state=?
+WHERE connection_id=? AND seq>? AND seq<=? AND pending<>'' RETURNING room_id,event_id`, afterSeq, throughSeq)
+}
+
+func (s *Store) FinishMXProcessing(ctx context.Context, id string) ([]string, error) {
+	var targets []string
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		targets, err = finishMXProcessing(ctx, tx, id)
+		return err
+	})
+	return targets, err
+}
+
+func finishMXProcessing(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
+	return transitionMXMessages(ctx, tx, id, MXDone, "", `UPDATE mx_received SET state=?
+WHERE connection_id=? AND state='processing' RETURNING room_id,event_id`)
+}
+
+func transitionMXMessages(ctx context.Context, tx *sql.Tx, id, state, emoji, query string, bounds ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, append([]any{state, id}, bounds...)...)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.RowsAffected()
+	defer rows.Close()
+	var reactions []MatrixReaction
+	var targets []string
+	for rows.Next() {
+		r := MatrixReaction{ScopeKind: "mx", ScopeID: id, DesiredEmoji: emoji}
+		if err := rows.Scan(&r.RoomID, &r.TargetEventID); err != nil {
+			return nil, err
+		}
+		reactions = append(reactions, r)
+		targets = append(targets, r.TargetEventID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, r := range reactions {
+		if err := setMatrixReactionDesired(ctx, tx, r); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
 }
 
 func (s *Store) PopMXInboxItems(ctx context.Context, id string) ([]MXMessage, error) {
@@ -223,7 +312,7 @@ FROM mx_received WHERE connection_id=? AND pending<>'' ORDER BY seq`, id)
 			return nil
 		}
 		maxSeq := messages[len(messages)-1].Seq
-		_, err = tx.ExecContext(ctx, `UPDATE mx_received SET pending='' WHERE connection_id=? AND seq<=? AND pending<>''`, id, maxSeq)
+		_, err = consumeMXMessages(ctx, tx, id, 0, maxSeq)
 		return err
 	})
 	return messages, err

@@ -43,12 +43,12 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	cmd := msg
 	cmd.EventID, cmd.Body, cmd.IsCommand = "$command", "!status", true
 	o.HandleMatrixMessage(ctx, cmd)
+	rec.reaction(t, "$message", "📥")
+	rec.reaction(t, "$command", "❌")
 	events := rec.snapshot()
 	if len(events) != 3 || !strings.Contains(events[0].Body, "Inbox connected") {
 		t.Fatalf("Matrix events = %+v", events)
 	}
-	rec.reaction(t, "$message", "📥")
-	rec.reaction(t, "$command", "❌")
 
 	// Reopen the database to verify the inbox and deduplication records
 	// survive daemon restarts.
@@ -58,6 +58,7 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	reopened, err := New(Options{Config: o.cfg, Store: db, Matrix: mx, Runners: o.runners, Logger: o.logger})
 	must(t, err)
 	defer reopened.power.Close()
+	defer reopened.wg.Wait()
 	reopened.HandleMatrixMessage(ctx, msg)
 	inbox := ipc.MXRequest{Action: "inbox", ConnectionID: res.ConnectionID}
 	got, err := reopened.MX(ctx, inbox)
@@ -70,12 +71,21 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	if len(got.Messages) != 0 {
 		t.Fatalf("inbox was not consumed: %+v", got)
 	}
+	rec.requireActiveReactions(t, "$message", "👀")
 	_, err = reopened.MX(ctx, ipc.MXRequest{Action: "done", ConnectionID: res.ConnectionID, Message: "Complete"})
 	must(t, err)
-	events = rec.snapshot()
-	if len(events) != 4 || !strings.Contains(events[3].Body, "Complete") || events[3].Rel.Event != binding.ThreadID || len(events[3].Mentions.UserIDs) != 1 {
-		t.Fatalf("completion events = %+v", events)
+	rec.requireActiveReactions(t, "$message")
+	rec.requireActiveReactions(t, binding.ThreadID, "✅")
+	if !slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+		return strings.Contains(ev.Body, "Complete") && ev.Rel.Event == binding.ThreadID && len(ev.Mentions.UserIDs) == 1
+	}) {
+		t.Fatalf("missing completion message: %+v", rec.snapshot())
 	}
+	_, err = reopened.MX(ctx, ipc.MXRequest{Action: "disconnect", ConnectionID: res.ConnectionID})
+	if !errors.Is(err, ipc.ErrNotFound) {
+		t.Fatalf("disconnect after done: %v", err)
+	}
+	rec.requireActiveReactions(t, binding.ThreadID, "✅")
 	_, err = reopened.MX(ctx, inbox)
 	if !errors.Is(err, ipc.ErrNotFound) {
 		t.Fatalf("closed inbox error = %v", err)
@@ -83,7 +93,9 @@ func TestMXConnectionInboxAndClose(t *testing.T) {
 	cmd.EventID = "$closed-command"
 	reopened.HandleMatrixMessage(ctx, cmd)
 	rec.reaction(t, "$closed-command", "❌")
-	if len(rec.snapshot()) != 5 {
+	if slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+		return ev.Body != "" && !strings.Contains(ev.Body, "Inbox connected") && !strings.Contains(ev.Body, "Complete")
+	}) {
 		t.Fatal("closed independent thread leaked into task command handling")
 	}
 }
@@ -142,7 +154,7 @@ func TestMXAskOverIPC(t *testing.T) {
 			t.Fatalf("ask response = %+v", res.resp)
 		}
 	}
-	rec.reaction(t, "$answer", "✅")
+	rec.requireActiveReactions(t, "$answer")
 
 	// A follow-up reply after the one-off ask has already been answered gets explicit feedback.
 	late := matrix.IncomingMessage{Sender: mxTestUser, EventID: "$late-answer", ThreadRootID: question.ID,
@@ -213,11 +225,7 @@ test "$6" = -C && test "$7" = "$PWD" && test -z "$MX_TEST_TOKEN"
 	o.HandleMatrixMessage(ctx, msg)
 	msg.EventID, msg.Body = "$fallback", "Keep this"
 	o.HandleMatrixMessage(ctx, msg)
-	events := rec.snapshot()
-	if len(events) != 3 {
-		t.Fatalf("Matrix events = %+v", events)
-	}
-	rec.reaction(t, "$queued", "👀")
+	rec.requireActiveReactions(t, "$queued", "👀")
 	rec.reaction(t, "$fallback", "📥")
 	inbox, err := o.MX(ctx, ipc.MXRequest{Action: "inbox", ConnectionID: conn.ConnectionID})
 	must(t, err)
@@ -321,7 +329,7 @@ func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
 		Body: "Reply to old question",
 	})
 	rec.reaction(t, "$reply-old-q", "📥")
-	// Plain thread fallback reply answers the sole active ask (✅).
+	// Plain thread fallback reply answers the sole active ask.
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{
 		Sender: mxTestUser, EventID: "$plain-thread-answer",
 		ThreadRootID: binding.ThreadID, ReplyToEventID: binding.ThreadID, ReplyIsFallback: true,
@@ -337,7 +345,7 @@ func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("ask did not complete")
 	}
-	rec.reaction(t, "$plain-thread-answer", "✅")
+	rec.requireActiveReactions(t, "$plain-thread-answer")
 }
 
 type fakeInjectRunner struct {
@@ -386,14 +394,16 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 	// Agent asks a question, then user answers quickly while agent is still running.
 	_, err := client.ToolMXAsk(ctx, auth, ipc.ToolMXMessageRequest{Question: "Need approval"})
 	must(t, err)
-	_, err = o.AppendTask(ctx, id, ipc.SupplementRequest{Content: "Approved"})
-	must(t, err)
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$live", ThreadRootID: task.MatrixThreadID, Body: "Approved"})
+	rec.requireActiveReactions(t, "$live", "👀")
 
 	// Because live injection succeeded, ex.asked was cleared so ToolMXDone succeeds in the same turn.
 	_, err = client.ToolMXDone(ctx, auth, ipc.ToolMXMessageRequest{Summary: "Completed after approval"})
 	must(t, err)
 	turn.finish(t, "")
 	o.wg.Wait()
+	rec.requireActiveReactions(t, "$live")
+	rec.requireActiveReactions(t, task.MatrixThreadID, "✅")
 	if got := taskFromStore(t, o, id); got.Status != store.StatusIdle {
 		t.Fatalf("task status after live-injected answer + done = %s, want idle", got.Status)
 	}
@@ -512,6 +522,7 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 	if acked.Acked != 1 {
 		t.Fatalf("acked = %+v", acked)
 	}
+	rec.requireActiveReactions(t, "$m1", "👀")
 
 	// inbox --wait blocks until a message arrives.
 	waitCh := make(chan *ipc.MXResponse, 1)
@@ -623,4 +634,93 @@ func TestMXSessionKeyPeekAckWaitWatchAndGC(t *testing.T) {
 	if pruned < 2 {
 		t.Fatalf("expected PruneMX to prune old connection and received rows, pruned=%d", pruned)
 	}
+}
+
+func TestMXWatchReceiptStaysQueuedUntilAckAndAskClearsIt(t *testing.T) {
+	mx, rec := recordMatrix(t)
+	o := workflowOrchestrator(t, &config.Config{}, nil, mx)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := o.MX(ctx, ipc.MXRequest{Action: "connect", Agent: "opencode"})
+	must(t, err)
+	root := rec.snapshot()[0].ID
+	watched := make(chan ipc.MXMessage, 1)
+	watchReady := make(chan struct{})
+	watchDone := make(chan error, 1)
+	go func() {
+		watchDone <- o.MXWatch(ctx, ipc.MXRequest{ConnectionID: conn.ConnectionID}, func() { close(watchReady) },
+			func(msg ipc.MXMessage) error {
+				watched <- msg
+				return nil
+			})
+	}()
+	select {
+	case <-watchReady:
+	case <-ctx.Done():
+		t.Fatal("watch did not start")
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$watched", ThreadRootID: root, Body: "Watch this"})
+	var msg ipc.MXMessage
+	select {
+	case msg = <-watched:
+	case <-ctx.Done():
+		t.Fatal("watch did not emit")
+	}
+	requireState := func(state string, ids ...string) {
+		t.Helper()
+		got, err := o.store.MXReceivedByState(ctx, conn.ConnectionID, state, 0, 0)
+		must(t, err)
+		if !slices.Equal(got, ids) {
+			t.Fatalf("%s receipts = %v, want %v", state, got, ids)
+		}
+	}
+	requireState(store.MXQueued, "$watched")
+	rec.requireActiveReactions(t, "$watched", "📥")
+	_, err = o.MX(ctx, ipc.MXRequest{Action: "inbox", ConnectionID: conn.ConnectionID, AckSeq: msg.Seq, Exact: true})
+	must(t, err)
+	requireState(store.MXQueued)
+	requireState(store.MXProcessing, "$watched")
+	rec.requireActiveReactions(t, "$watched", "👀")
+
+	asked := make(chan error, 1)
+	go func() {
+		resp, err := o.MX(ctx, ipc.MXRequest{Action: "ask", ConnectionID: conn.ConnectionID, Message: "Ready?"})
+		if err == nil && resp.Answer != "Yes" {
+			err = errors.New("unexpected ask response")
+		}
+		asked <- err
+	}()
+	for !slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool { return strings.Contains(ev.Body, "Ready?") }) {
+		if ctx.Err() != nil {
+			t.Fatal("ask did not post")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{Sender: mxTestUser, EventID: "$yes", ThreadRootID: root, Body: "Yes"})
+	must(t, <-asked)
+	requireState(store.MXProcessing)
+	requireState(store.MXDone, "$watched")
+	rec.requireActiveReactions(t, "$watched")
+	rec.requireActiveReactions(t, "$yes")
+
+	_, err = o.MX(ctx, ipc.MXRequest{Action: "disconnect", ConnectionID: conn.ConnectionID})
+	must(t, err)
+	must(t, <-watchDone)
+	rec.requireActiveReactions(t, root, "🔒")
+}
+
+func TestMXDisconnectPreservesCompletedRoot(t *testing.T) {
+	mx, rec := recordMatrix(t)
+	o := workflowOrchestrator(t, &config.Config{}, nil, mx)
+	ctx := context.Background()
+	conn, err := o.MX(ctx, ipc.MXRequest{Action: "connect"})
+	must(t, err)
+	root := rec.snapshot()[0].ID
+	o.setReaction(ctx, root, "mx_root", conn.ConnectionID, "✅", 0)
+	rec.requireActiveReactions(t, root, "✅")
+
+	_, err = o.MX(ctx, ipc.MXRequest{Action: "disconnect", ConnectionID: conn.ConnectionID})
+	must(t, err)
+	o.wg.Wait()
+	rec.requireActiveReactions(t, root, "✅")
 }

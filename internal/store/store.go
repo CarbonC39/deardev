@@ -81,12 +81,13 @@ type Run struct {
 
 // Supplement represents a queued append or steer instruction for a task.
 type Supplement struct {
-	ID        int64     `json:"id"`
-	TaskID    string    `json:"task_id"`
-	Kind      string    `json:"kind"`
-	Content   string    `json:"content"`
-	Consumed  bool      `json:"consumed"`
-	CreatedAt time.Time `json:"created_at"`
+	ID            int64     `json:"id"`
+	TaskID        string    `json:"task_id"`
+	Kind          string    `json:"kind"`
+	Content       string    `json:"content"`
+	SourceEventID string    `json:"source_event_id,omitempty"`
+	Consumed      bool      `json:"consumed"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // Store provides SQLite-backed persistence for tasks, runs, supplements, and key-value state.
@@ -203,6 +204,7 @@ CREATE TABLE IF NOT EXISTS supplements (
 	task_id TEXT NOT NULL,
 	kind TEXT NOT NULL,
 	content TEXT NOT NULL,
+	source_event_id TEXT NOT NULL DEFAULT '',
 	consumed INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
@@ -215,16 +217,34 @@ CREATE TABLE IF NOT EXISTS kv (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema + matrixRefsSchema + mxSchema); err != nil {
+	if _, err := s.db.Exec(schema + matrixRefsSchema + mxSchema + reactionSchema); err != nil {
 		return err
 	}
 	if err := s.addTaskColumns(); err != nil {
+		return err
+	}
+	if err := s.migrateSupplements(); err != nil {
 		return err
 	}
 	if err := s.migrateMXTables(); err != nil {
 		return err
 	}
 	return s.migrateShortIDs()
+}
+
+func (s *Store) migrateSupplements() error {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('supplements') WHERE name='source_event_id'`).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE supplements ADD COLUMN source_event_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_supplements_source ON supplements(task_id,source_event_id)
+WHERE source_event_id<>''`)
+	return err
 }
 
 func (s *Store) addTaskColumns() error {
@@ -366,7 +386,7 @@ func (s *Store) UpsertTaskAndSetKV(ctx context.Context, t *Task, key, value stri
 	return s.upsertTask(ctx, t, func(tx *sql.Tx) error { return setKV(ctx, tx, key, value) })
 }
 
-func (s *Store) upsertTask(ctx context.Context, t *Task, updateKV func(*sql.Tx) error) error {
+func (s *Store) upsertTask(ctx context.Context, t *Task, relatedWrite func(*sql.Tx) error) error {
 	if t == nil {
 		return errors.New("task must not be nil")
 	}
@@ -459,8 +479,8 @@ ON CONFLICT(id) DO UPDATE SET
 	); err != nil {
 		return fmt.Errorf("upsert task %s: %w", t.ID, err)
 	}
-	if updateKV != nil {
-		if err := updateKV(tx); err != nil {
+	if relatedWrite != nil {
+		if err := relatedWrite(tx); err != nil {
 			return err
 		}
 	}
@@ -712,6 +732,26 @@ func (s *Store) EnqueueSupplement(ctx context.Context, taskID, kind, content str
 	return id, nil
 }
 
+// EnqueueMatrixSupplement saves the message and its queued reaction together.
+// A zero ID indicates a replay of an already recorded Matrix event.
+func (s *Store) EnqueueMatrixSupplement(ctx context.Context, taskID, kind, content, roomID, eventID string) (int64, error) {
+	var id int64
+	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `INSERT INTO supplements (task_id,kind,content,source_event_id,created_at)
+VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`, taskID, kind, content, eventID, reactionTime()).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return setMatrixReactionDesired(ctx, tx, MatrixReaction{
+			RoomID: roomID, TargetEventID: eventID, ScopeKind: "task", ScopeID: taskID, DesiredEmoji: "📥",
+		})
+	})
+	return id, err
+}
+
 // PopPendingSupplements atomically consumes and returns all pending supplements for taskID ordered by id ASC.
 func (s *Store) PopPendingSupplements(ctx context.Context, taskID string) ([]*Supplement, error) {
 	return s.takePendingSupplements(ctx, taskID, 1)
@@ -762,7 +802,7 @@ func (s *Store) takePendingSupplements(ctx context.Context, taskID string, state
 	}()
 
 	const selQ = `
-SELECT id, task_id, kind, content, created_at
+SELECT id, task_id, kind, content, source_event_id, created_at
 FROM supplements
 WHERE task_id = ? AND consumed = 0
 ORDER BY id ASC
@@ -777,7 +817,7 @@ ORDER BY id ASC
 	for rows.Next() {
 		var sup Supplement
 		var createdStr string
-		if err := rows.Scan(&sup.ID, &sup.TaskID, &sup.Kind, &sup.Content, &createdStr); err != nil {
+		if err := rows.Scan(&sup.ID, &sup.TaskID, &sup.Kind, &sup.Content, &sup.SourceEventID, &createdStr); err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("scan supplement: %w", err)
 		}

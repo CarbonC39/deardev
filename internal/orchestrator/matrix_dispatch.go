@@ -43,31 +43,6 @@ func (o *Orchestrator) notifyMatrixRef(ctx context.Context, plain, htmlBody, kin
 // =============================================================================
 
 func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
-	messages := make(chan matrix.IncomingMessage, 32)
-	o.wg.Add(1)
-	go func() {
-		defer o.wg.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case msg := <-messages:
-				if ctx.Err() != nil {
-					return
-				}
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							o.logger.Printf("panic handling matrix message %s: %v", msg.EventID, r)
-						}
-					}()
-					cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-					defer cancel()
-					o.HandleMatrixMessage(cmdCtx, msg)
-				}()
-			}
-		}
-	}()
 	backoffs := []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 	attempt := 0
 
@@ -81,16 +56,25 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 			o.logger.Printf("matrix connected as %s", userID)
 		}
 
-		since, _, _ := o.store.GetKV(ctx, kvMatrixNextBatch)
+		since, _, err := o.store.GetKV(ctx, kvMatrixNextBatch)
 		startedAt := time.Now()
-		err := o.matrix.RunSyncLoopWithStaleReplies(ctx, since, func(nextBatch string) {
-			_ = o.store.SetKV(context.Background(), kvMatrixNextBatch, nextBatch)
-		}, func(_ context.Context, msg matrix.IncomingMessage) {
-			select {
-			case messages <- msg:
-			case <-ctx.Done():
-			}
-		})
+		if err == nil {
+			err = o.matrix.RunSyncLoopWithHandoff(ctx, since, func(nextBatch string) error {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return o.store.SetKV(saveCtx, kvMatrixNextBatch, nextBatch)
+			}, func(evCtx context.Context, msg matrix.IncomingMessage) error {
+				if err := evCtx.Err(); err != nil {
+					return err
+				}
+				cmdCtx, cancel := context.WithTimeout(evCtx, 3*time.Minute)
+				defer cancel()
+				if err := o.handleMatrixMessage(cmdCtx, msg); err != nil {
+					return err
+				}
+				return cmdCtx.Err()
+			})
+		}
 
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return
@@ -114,8 +98,14 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 
 // HandleMatrixMessage routes commands and conversational messages from the Matrix sync loop.
 func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) {
-	if o.routeMX(ctx, msg) {
-		return
+	if err := o.handleMatrixMessage(ctx, msg); err != nil {
+		o.logger.Printf("handle Matrix event %s: %v", msg.EventID, err)
+	}
+}
+
+func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) error {
+	if handled, err := o.routeMX(ctx, msg); handled || err != nil {
+		return err
 	}
 	task, issue, err := o.matrixContext(ctx, msg)
 	reply := func(plain, html string) {
@@ -132,73 +122,70 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		reply("❌ "+err.Error(), "❌ "+matrix.EscapeHTML(err.Error()))
 	}
 	if err != nil {
-		if msg.Stale {
-			return
-		}
-		reportError(err)
-		return
+		return err
 	}
 	if msg.UnsupportedReason != "" {
 		if task == nil {
-			return
+			return nil
 		}
 		if msg.Stale && msg.EventID != "" {
 			claimed, claimErr := o.store.ClaimKV(ctx, "matrix:stale_ev:"+msg.EventID, task.ID)
-			if claimErr != nil || !claimed {
-				return
+			if claimErr != nil {
+				return claimErr
+			}
+			if !claimed {
+				return nil
 			}
 		}
 		o.react(ctx, msg.EventID, "⚠️")
 		reply("⚠️ "+msg.UnsupportedReason, "⚠️ "+matrix.EscapeHTML(msg.UnsupportedReason))
-		return
+		return nil
 	}
 	if msg.Stale {
 		if task == nil || msg.IsCommand {
-			return
+			return nil
 		}
 		if msg.EventID != "" {
 			claimed, claimErr := o.store.ClaimKV(ctx, "matrix:stale_ev:"+msg.EventID, task.ID)
-			if claimErr != nil || !claimed {
-				return
+			if claimErr != nil {
+				return claimErr
+			}
+			if !claimed {
+				return nil
 			}
 		}
 		if task.Status != store.StatusWaiting {
 			o.react(ctx, msg.EventID, "❌")
 			reply("Message arrived while deardev was offline and was not delivered; please resend if still needed.", "")
-			return
+			return nil
 		}
-		action, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body})
-		if err != nil {
+		if _, err := o.AppendTask(withMatrixSource(ctx, msg.EventID), task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
 			reportError(err)
-			return
 		}
-		o.react(ctx, msg.EventID, deliveryReaction(action))
-		return
+		return nil
 	}
 	if !msg.IsCommand {
 		if task == nil {
-			return
+			return nil
 		}
-		action, err := o.AppendTask(ctx, task.ID, ipc.SupplementRequest{Content: msg.Body})
-		if err != nil {
+		if _, err := o.AppendTask(withMatrixSource(ctx, msg.EventID), task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
 			reportError(err)
-			return
 		}
-		o.react(ctx, msg.EventID, deliveryReaction(action))
-		return
+		return nil
 	}
 	cmd, ok := matrix.ParseCommandInContext(msg.Body, task != nil, issue != "")
 	if !ok {
-		return
+		return nil
 	}
 	if err := o.applyMatrixContext(ctx, &cmd, task, issue); err != nil {
 		reportError(err)
-		return
+		return nil
 	}
 
 	inTaskContext := task != nil
 	var action *ipc.ActionResponse
 	var reaction string
+	sourceCtx := withMatrixSource(ctx, msg.EventID)
 	switch cmd.Kind {
 	case matrix.CmdHelp:
 		plain, html := matrix.HelpText()
@@ -219,17 +206,15 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		var target forgejo.ParsedTarget
 		target, err = forgejo.ParseIssueTarget(cmd.Target)
 		if err == nil {
-			_, err = o.RunTask(ctx, ipc.RunTaskRequest{
+			_, err = o.RunTask(sourceCtx, ipc.RunTaskRequest{
 				Repo: target.Repo, IssueNumber: target.IssueNumber, Agent: cmd.Agent,
 				Model: cmd.Model, Note: target.NoteWithCommentFocus(cmd.Note), AutoShutdown: cmd.AutoShutdown,
 			})
 		}
-		reaction = "🚀"
 	case matrix.CmdNew:
-		_, err = o.NewTask(ctx, ipc.NewTaskRequest{
+		_, err = o.NewTask(sourceCtx, ipc.NewTaskRequest{
 			Repo: cmd.Target, Goal: cmd.Note, Agent: cmd.Agent, Model: cmd.Model, AutoShutdown: cmd.AutoShutdown,
 		})
-		reaction = "🚀"
 	case matrix.CmdTask:
 		var det *ipc.TaskDetailResponse
 		det, err = o.TaskDetail(ctx, cmd.Target)
@@ -252,17 +237,9 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 			reply(header+"\n"+body, matrix.FormatBold(header)+matrix.FormatPre(body))
 		}
 	case matrix.CmdSteer:
-		active := task != nil && o.tracker.hasActiveExecution(task.ID)
-		if task == nil && cmd.Target != "" {
-			if resolved, rerr := o.resolveTask(ctx, cmd.Target); rerr == nil {
-				active = o.tracker.hasActiveExecution(resolved.ID)
-			}
-		}
-		reaction = wakeReaction(active)
-		action, err = o.SteerTask(ctx, cmd.Target, cmd.Note)
+		action, err = o.SteerTask(sourceCtx, cmd.Target, cmd.Note)
 	case matrix.CmdFresh:
-		reaction = "🚀"
-		action, err = o.FreshTask(ctx, cmd.Target, ipc.FreshRequest{Agent: cmd.Agent, Model: cmd.Model, Note: cmd.Note})
+		action, err = o.FreshTask(sourceCtx, cmd.Target, ipc.FreshRequest{Agent: cmd.Agent, Model: cmd.Model, Note: cmd.Note})
 	case matrix.CmdStop:
 		reaction = "🛑"
 		action, err = o.StopTask(ctx, cmd.Target)
@@ -286,7 +263,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 	}
 	if err != nil {
 		reportError(err)
-		return
+		return nil
 	}
 	if reaction != "" {
 		o.react(ctx, msg.EventID, reaction)
@@ -300,27 +277,7 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 		}
 		reply(action.Message, "")
 	}
-}
-
-func deliveryReaction(action *ipc.ActionResponse) string {
-	if action != nil {
-		switch action.Delivery {
-		case "live":
-			return "👀"
-		case "queued":
-			return "📥"
-		case "resumed":
-			return "🚀"
-		}
-	}
-	return "🚀"
-}
-
-func wakeReaction(active bool) string {
-	if active {
-		return "👀"
-	}
-	return "🚀"
+	return nil
 }
 
 func (o *Orchestrator) react(ctx context.Context, eventID, reaction string) {

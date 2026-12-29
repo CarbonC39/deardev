@@ -241,6 +241,11 @@ func buildMentions(userIDs []string) *event.Mentions {
 
 // SendReaction sends an m.reaction annotation targeting targetEventID.
 func (c *Client) SendReaction(ctx context.Context, targetEventID, emoji string) (string, error) {
+	return c.SendReactionWithTransaction(ctx, targetEventID, emoji, "")
+}
+
+// SendReactionWithTransaction lets a caller recover the event ID after an uncertain send.
+func (c *Client) SendReactionWithTransaction(ctx context.Context, targetEventID, emoji, transactionID string) (string, error) {
 	if c.roomID == "" {
 		return "", errors.New("matrix react: room ID is empty")
 	}
@@ -263,11 +268,29 @@ func (c *Client) SendReaction(ctx context.Context, targetEventID, emoji string) 
 			Key:     key,
 		},
 	}
-	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventReaction, content)
+	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventReaction, content, mautrix.ReqSendEvent{TransactionID: transactionID})
 	if err != nil {
 		return "", fmt.Errorf("matrix send reaction: %w", err)
 	}
 	return string(resp.EventID), nil
+}
+
+// RedactEvent removes an event from the configured room.
+func (c *Client) RedactEvent(ctx context.Context, eventID, reason string) error {
+	if c.roomID == "" || strings.TrimSpace(eventID) == "" {
+		return errors.New("matrix redact: room and event IDs are required")
+	}
+	cli, err := c.sdkClient()
+	if err != nil {
+		return err
+	}
+	_, err = cli.RedactEvent(ctx, c.roomID, id.EventID(eventID), mautrix.ReqRedact{
+		Reason: reason, TxnID: "deardev-redact-" + eventID,
+	})
+	if err != nil && !errors.Is(err, mautrix.MNotFound) {
+		return fmt.Errorf("matrix redact event: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) send(ctx context.Context, content *event.MessageEventContent) (string, error) {
@@ -314,7 +337,7 @@ func (c *Client) RunSyncLoop(
 	onToken func(nextBatch string),
 	onMessage func(ctx context.Context, msg IncomingMessage),
 ) error {
-	return c.runSyncLoop(ctx, sinceToken, onToken, onMessage, false)
+	return c.runSyncLoopWithCallbacks(ctx, sinceToken, onToken, onMessage, false)
 }
 
 // RunSyncLoopWithStaleReplies marks old conversation events as stale so
@@ -325,14 +348,45 @@ func (c *Client) RunSyncLoopWithStaleReplies(
 	onToken func(nextBatch string),
 	onMessage func(ctx context.Context, msg IncomingMessage),
 ) error {
+	return c.runSyncLoopWithCallbacks(ctx, sinceToken, onToken, onMessage, true)
+}
+
+// RunSyncLoopWithHandoff dispatches stale replies and advances the cursor only
+// once the caller has successfully handled the response's events.
+func (c *Client) RunSyncLoopWithHandoff(
+	ctx context.Context,
+	sinceToken string,
+	onToken func(nextBatch string) error,
+	onMessage func(ctx context.Context, msg IncomingMessage) error,
+) error {
 	return c.runSyncLoop(ctx, sinceToken, onToken, onMessage, true)
+}
+
+func (c *Client) runSyncLoopWithCallbacks(
+	ctx context.Context,
+	sinceToken string,
+	onToken func(string),
+	onMessage func(context.Context, IncomingMessage),
+	allowStaleReplies bool,
+) error {
+	return c.runSyncLoop(ctx, sinceToken, func(nextBatch string) error {
+		if onToken != nil {
+			onToken(nextBatch)
+		}
+		return nil
+	}, func(ctx context.Context, msg IncomingMessage) error {
+		if onMessage != nil {
+			onMessage(ctx, msg)
+		}
+		return nil
+	}, allowStaleReplies)
 }
 
 func (c *Client) runSyncLoop(
 	ctx context.Context,
 	sinceToken string,
-	onToken func(nextBatch string),
-	onMessage func(ctx context.Context, msg IncomingMessage),
+	onToken func(nextBatch string) error,
+	onMessage func(ctx context.Context, msg IncomingMessage) error,
 	allowStaleReplies bool,
 ) error {
 	if c.roomID == "" {
@@ -366,15 +420,15 @@ func (c *Client) runSyncLoop(
 		}
 		sinceToken = resp.NextBatch
 		if sinceToken != "" && onToken != nil {
-			onToken(sinceToken)
+			if err := onToken(sinceToken); err != nil {
+				return err
+			}
 		}
 	}
 
-	syncStore := &callbackSyncStore{
-		filterID:  filterID,
-		nextBatch: sinceToken,
-		onToken:   onToken,
-	}
+	syncStore := mautrix.NewMemorySyncStore()
+	syncStore.Filters[cli.UserID] = filterID
+	syncStore.NextBatch[cli.UserID] = sinceToken
 	cli.Store = syncStore
 
 	syncer := mautrix.NewDefaultSyncer()
@@ -384,8 +438,9 @@ func (c *Client) runSyncLoop(
 			c.logf("warning: received encrypted Matrix event %s in %s; deardev requires an unencrypted ops room", evt.ID, evt.RoomID)
 		}
 	})
+	var handoffErr error
 	syncer.OnEventType(event.EventMessage, func(evCtx context.Context, evt *event.Event) {
-		if onMessage == nil || evt == nil {
+		if handoffErr != nil || onMessage == nil || evt == nil {
 			return
 		}
 		if evt.RoomID != c.roomID {
@@ -397,7 +452,7 @@ func (c *Client) runSyncLoop(
 		if !c.isAllowedSender(evt.Sender) {
 			return
 		}
-		if evt.ID != "" && !c.markEventSeen(evt.ID) {
+		if evt.ID != "" && c.eventSeen(evt.ID) {
 			return
 		}
 		msg := evt.Content.AsMessage()
@@ -424,9 +479,23 @@ func (c *Client) runSyncLoop(
 		parsed.EventID = string(evt.ID)
 		parsed.Sender = string(evt.Sender)
 		parsed.Timestamp = ts
-		onMessage(evCtx, parsed)
+		handoffErr = onMessage(evCtx, parsed)
+		if handoffErr == nil && evt.ID != "" {
+			c.markEventSeen(evt.ID)
+		}
 	})
-	cli.Syncer = syncer
+	cli.Syncer = &cursorSyncer{
+		DefaultSyncer: syncer,
+		commit: func(nextBatch, since string) error {
+			if handoffErr != nil {
+				return handoffErr
+			}
+			if onToken != nil && nextBatch != "" && nextBatch != since {
+				return onToken(nextBatch)
+			}
+			return nil
+		},
+	}
 
 	err = cli.SyncWithContext(ctx)
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
@@ -440,11 +509,18 @@ func (c *Client) isAllowedSender(sender id.UserID) bool {
 	return ok
 }
 
-func (c *Client) markEventSeen(eventID id.EventID) bool {
+func (c *Client) eventSeen(eventID id.EventID) bool {
+	c.seenMu.Lock()
+	defer c.seenMu.Unlock()
+	_, seen := c.seenSet[eventID]
+	return seen
+}
+
+func (c *Client) markEventSeen(eventID id.EventID) {
 	c.seenMu.Lock()
 	defer c.seenMu.Unlock()
 	if _, exists := c.seenSet[eventID]; exists {
-		return false
+		return
 	}
 	if len(c.seenQueue) >= maxSeenEventIDs {
 		oldest := c.seenQueue[0]
@@ -453,7 +529,6 @@ func (c *Client) markEventSeen(eventID id.EventID) bool {
 	}
 	c.seenSet[eventID] = struct{}{}
 	c.seenQueue = append(c.seenQueue, eventID)
-	return true
 }
 
 func (c *Client) getSelfUserID() id.UserID {
@@ -485,42 +560,18 @@ func truncateUTF8(s string, maxBytes int, suffix string) string {
 	return s[:cut] + suffix
 }
 
-type callbackSyncStore struct {
-	mu        sync.Mutex
-	filterID  string
-	nextBatch string
-	onToken   func(string)
+// The SDK saves its in-memory cursor before ProcessResponse. Persist only
+// after the default syncer has finished calling the event handlers.
+type cursorSyncer struct {
+	*mautrix.DefaultSyncer
+	commit func(nextBatch, since string) error
 }
 
-func (s *callbackSyncStore) SaveFilterID(_ context.Context, _ id.UserID, filterID string) error {
-	s.mu.Lock()
-	s.filterID = filterID
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *callbackSyncStore) LoadFilterID(_ context.Context, _ id.UserID) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.filterID, nil
-}
-
-func (s *callbackSyncStore) SaveNextBatch(_ context.Context, _ id.UserID, nextBatch string) error {
-	s.mu.Lock()
-	changed := nextBatch != "" && nextBatch != s.nextBatch
-	s.nextBatch = nextBatch
-	cb := s.onToken
-	s.mu.Unlock()
-	if changed && cb != nil {
-		cb(nextBatch)
+func (s *cursorSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, since string) error {
+	if err := s.DefaultSyncer.ProcessResponse(ctx, resp, since); err != nil {
+		return err
 	}
-	return nil
-}
-
-func (s *callbackSyncStore) LoadNextBatch(_ context.Context, _ id.UserID) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.nextBatch, nil
+	return s.commit(resp.NextBatch, since)
 }
 
 // FormatMention returns plain-text and Matrix pill HTML representations of a user mention.

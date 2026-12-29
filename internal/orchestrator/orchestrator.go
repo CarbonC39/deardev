@@ -40,17 +40,18 @@ type Orchestrator struct {
 
 	sem        dynamicSemaphore
 	tracker    taskTracker
+	reactions  reactionCoordinator
 	runCtx     atomic.Pointer[context.Context]
 	taskMu     sync.Mutex // Serializes full task writes with PR discovery.
 	shutdownMu sync.Mutex // Serializes shutdown intent creation with cancellation.
 	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
 	cloneMu    sync.Mutex // Serializes publishing workspace clones.
 	pollMu     sync.Mutex
-	mxGate    chan struct{}
-	mxWaiters sync.Map // Matrix question event ID to *mxWaiter.
-	mxSubMu   sync.Mutex
-	mxSubs    map[string]map[chan struct{}]struct{}
-	wg        sync.WaitGroup
+	mxGate     chan struct{}
+	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
+	mxSubMu    sync.Mutex
+	mxSubs     map[string]map[chan struct{}]struct{}
+	wg         sync.WaitGroup
 }
 
 type Options struct {
@@ -101,6 +102,11 @@ func New(opts Options) (*Orchestrator, error) {
 	}
 	if o.matrix != nil {
 		o.matrix.SetLogger(o.logger)
+		gen, err := o.store.MaxMatrixReactionTurn(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("read Matrix reaction generation: %w", err)
+		}
+		o.tracker.nextGen = gen
 	}
 	if o.power == nil {
 		o.power = power.NewGuard(power.OptionsFromConfig(cfg.Power), o.activeTaskDescriptions, o.notifyMatrix)
@@ -117,6 +123,13 @@ func (o *Orchestrator) persistTask(ctx context.Context, t *store.Task) error {
 }
 
 func (o *Orchestrator) persistTaskLocked(ctx context.Context, t *store.Task, updateAutoShutdown bool) error {
+	if err := o.mergeTaskLocked(ctx, t, updateAutoShutdown); err != nil {
+		return err
+	}
+	return o.store.UpsertTask(ctx, t)
+}
+
+func (o *Orchestrator) mergeTaskLocked(ctx context.Context, t *store.Task, updateAutoShutdown bool) error {
 	current, err := o.store.GetTask(ctx, t.ID)
 	if err == nil {
 		if current.Status != store.StatusCleaned && t.Branch == current.Branch {
@@ -131,7 +144,7 @@ func (o *Orchestrator) persistTaskLocked(ctx context.Context, t *store.Task, upd
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	return o.store.UpsertTask(ctx, t)
+	return nil
 }
 
 func (o *Orchestrator) daemonContext() context.Context {
@@ -159,8 +172,13 @@ func (o *Orchestrator) run(ctx context.Context) error {
 		return fmt.Errorf("recover interrupted tasks: %w", err)
 	}
 
+	if err := o.recoverPendingReactions(ctx); err != nil {
+		return err
+	}
+
 	ipcSrv := ipc.NewServer(o.cfg.SocketPath, o)
 	if err := ipcSrv.Start(ctx); err != nil {
+		o.wg.Wait()
 		return fmt.Errorf("start ipc server: %w", err)
 	}
 	defer ipcSrv.Close()
@@ -193,6 +211,9 @@ func (o *Orchestrator) run(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				o.power.TickWhenIdle(ctx)
+				if err := o.recoverPendingReactions(ctx); err != nil {
+					o.logger.Print(err)
+				}
 			}
 		}
 	}()
@@ -256,7 +277,13 @@ func (o *Orchestrator) recoverInterruptedTasks(ctx context.Context) error {
 			t.Status = store.StatusIdle
 			t.LastError = "interrupted by daemon restart"
 			t.FinishedAt = &now
-			if err := o.store.UpsertTask(ctx, t); err != nil {
+			var err error
+			if o.matrix != nil {
+				err = o.store.UpsertInterruptedMatrixTask(ctx, t, o.matrix.RoomID())
+			} else {
+				err = o.store.UpsertTask(ctx, t)
+			}
+			if err != nil {
 				return err
 			}
 			o.logger.Printf("marked stale task %s as idle after restart", t.ID)

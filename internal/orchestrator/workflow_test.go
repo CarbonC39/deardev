@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -80,11 +81,17 @@ type matrixEvent struct {
 }
 
 type matrixRecorder struct {
-	mu     sync.Mutex
-	events []matrixEvent
+	mu       sync.Mutex
+	events   []matrixEvent
+	redacted []string
 }
 
 func recordMatrix(t *testing.T) (*matrix.Client, *matrixRecorder) {
+	t.Helper()
+	return recordMatrixWithHook(t, nil)
+}
+
+func recordMatrixWithHook(t *testing.T, hook func(*http.Request, matrixEvent)) (*matrix.Client, *matrixRecorder) {
 	t.Helper()
 	rec := &matrixRecorder{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -93,7 +100,20 @@ func recordMatrix(t *testing.T) (*matrix.Client, *matrixRecorder) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if hook != nil {
+			hook(req, ev)
+		}
 		rec.mu.Lock()
+		if path, ok := strings.CutPrefix(req.URL.EscapedPath(), "/_matrix/client/v3/rooms/"); ok {
+			if _, redaction, ok := strings.Cut(path, "/redact/"); ok {
+				target, _, _ := strings.Cut(redaction, "/")
+				target, _ = url.PathUnescape(target)
+				rec.redacted = append(rec.redacted, target)
+				rec.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]string{"event_id": "$redaction"})
+				return
+			}
+		}
 		ev.ID = fmt.Sprintf("$event%d", len(rec.events)+1)
 		rec.events = append(rec.events, ev)
 		rec.mu.Unlock()
@@ -109,14 +129,47 @@ func (rec *matrixRecorder) snapshot() []matrixEvent {
 	return append([]matrixEvent(nil), rec.events...)
 }
 
-func (rec *matrixRecorder) reaction(t *testing.T, eventID, emoji string) {
+func (rec *matrixRecorder) reaction(t *testing.T, eventID, emoji string) string {
 	t.Helper()
-	for _, event := range rec.snapshot() {
-		if event.Rel.Type == "m.annotation" && event.Rel.Event == eventID && event.Rel.Key == emoji {
-			return
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		for _, event := range rec.snapshot() {
+			if event.Rel.Type == "m.annotation" && event.Rel.Event == eventID && event.Rel.Key == emoji {
+				return event.ID
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing %s reaction to %s", emoji, eventID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (rec *matrixRecorder) activeReactions(eventID string) []string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	var active []string
+	for _, event := range rec.events {
+		if event.Rel.Type == "m.annotation" && event.Rel.Event == eventID && !slices.Contains(rec.redacted, event.ID) {
+			active = append(active, event.Rel.Key)
 		}
 	}
-	t.Fatalf("missing %s reaction to %s", emoji, eventID)
+	return active
+}
+
+func (rec *matrixRecorder) requireActiveReactions(t *testing.T, eventID string, want ...string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		active := rec.activeReactions(eventID)
+		if slices.Equal(active, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active reactions to %s = %v, want %v", eventID, active, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 type observedTurn struct {
@@ -247,6 +300,7 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 		t.Fatalf("task and prompt: %+v %q", task, turn.request.Prompt)
 	}
 	thread := task.MatrixThreadID
+	rec.requireActiveReactions(t, "$new", "🚀")
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$unknown", ThreadRootID: thread, IsCommand: true, Body: "!unrecognized"})
 	rec.reaction(t, "$unknown", "❌")
 	if events := rec.snapshot(); !slices.ContainsFunc(events, func(ev matrixEvent) bool {
@@ -279,8 +333,12 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	if _, err := client.ToolMXDone(ctx, auth, msg); !errors.Is(err, ipc.ErrBadRequest) {
 		t.Fatalf("done after ask: %v", err)
 	}
+	rec.requireActiveReactions(t, "$new", "🚀")
+	rec.requireActiveReactions(t, thread)
 	turn.finish(t, "")
 	o.wg.Wait()
+	rec.requireActiveReactions(t, "$new")
+	rec.requireActiveReactions(t, thread, "❓")
 	if task := taskFromStore(t, o, id); task.Status != store.StatusWaiting || task.SessionID != "test-session" {
 		t.Fatalf("asked task: %+v", task)
 	}
@@ -309,7 +367,8 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	if turn.session != "test-session" || turn.request.Prompt != "Use route **A**\nplease" || turn.auth() == auth {
 		t.Fatalf("unexpected resumed turn: session=%q prompt=%q", turn.session, turn.request.Prompt)
 	}
-	rec.reaction(t, "$answer", "🚀")
+	rec.requireActiveReactions(t, "$answer", "🚀")
+	rec.requireActiveReactions(t, thread)
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$running", ThreadRootID: thread, Body: "One more thing"})
 	rec.reaction(t, "$running", "📥")
 	_, err = client.ToolMXAsk(ctx, turn.auth(), ipc.ToolMXMessageRequest{Question: "**Queued reply will be used**"})
@@ -340,6 +399,9 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	if got := taskFromStore(t, o, id).Status; got != store.StatusIdle {
 		t.Fatalf("finished task status %q", got)
 	}
+	rec.requireActiveReactions(t, "$answer")
+	rec.requireActiveReactions(t, "$running")
+	rec.requireActiveReactions(t, thread, "✅")
 
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$legacyReply", ReplyToEventID: thread, Body: "An idle follow-up"})
 	turn = r.next(t)
@@ -360,6 +422,8 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	}
 	turn.finish(t, "fail")
 	o.wg.Wait()
+	rec.requireActiveReactions(t, "$steer", "❌")
+	rec.requireActiveReactions(t, thread, "❌")
 	if got := taskFromStore(t, o, id).Status; got != store.StatusFailed {
 		t.Fatalf("failed task status %q", got)
 	}
@@ -374,12 +438,15 @@ func TestMatrixGatewayAndConversation(t *testing.T) {
 	}
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$stop", ThreadRootID: thread, IsCommand: true, Body: "!stop"})
 	o.wg.Wait()
+	rec.requireActiveReactions(t, "$fresh", "🛑")
+	rec.requireActiveReactions(t, thread)
 	rec.reaction(t, "$stop", "🛑")
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$dirty", ThreadRootID: thread, IsCommand: true, Body: "!clean"})
 	rec.reaction(t, "$dirty", "❌")
 	must(t, os.Remove(filepath.Join(task.WorktreePath, "uncommitted")))
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$clean", ThreadRootID: thread, IsCommand: true, Body: "!clean"})
 	rec.reaction(t, "$clean", "🧹")
+	rec.requireActiveReactions(t, thread, "🧹")
 	if got := taskFromStore(t, o, id).Status; got != store.StatusCleaned {
 		t.Fatalf("cleaned task status %q", got)
 	}

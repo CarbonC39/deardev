@@ -3,9 +3,12 @@ package matrix
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -293,9 +296,10 @@ func TestRunSyncLoopThreadsRepliesAndFiltering(t *testing.T) {
 						]}}
 					}}
 				}`))
+			case 3:
+				_, _ = w.Write([]byte(`{"next_batch":"empty_batch"}`))
 			default:
 				cancel()
-				_, _ = w.Write([]byte(`{"next_batch":"batch_2"}`))
 			}
 		default:
 			http.NotFound(w, r)
@@ -307,15 +311,21 @@ func TestRunSyncLoopThreadsRepliesAndFiltering(t *testing.T) {
 	err := c.RunSyncLoop(ctx, "", func(next string) {
 		mu.Lock()
 		tokens = append(tokens, next)
-		mu.Unlock()
-	}, func(_ context.Context, msg IncomingMessage) {
-		mu.Lock()
-		received = append(received, msg)
 		count := len(received)
 		mu.Unlock()
-		if count == 3 {
+		if next == "batch_2" && count != 3 {
+			t.Fatalf("batch saved before event handoff completed, handled %d messages", count)
+		}
+		if next == "empty_batch" {
 			cancel()
 		}
+	}, func(_ context.Context, msg IncomingMessage) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(tokens) != 1 || tokens[0] != "batch_1" {
+			t.Fatalf("cursor advanced during event handoff: %v", tokens)
+		}
+		received = append(received, msg)
 	})
 	if err != nil && err != context.Canceled {
 		t.Fatalf("RunSyncLoop error: %v", err)
@@ -335,8 +345,63 @@ func TestRunSyncLoopThreadsRepliesAndFiltering(t *testing.T) {
 	if received[2].EventID != "$reply_chat" || received[2].IsCommand || received[2].ThreadRootID != "" || received[2].ReplyToEventID != "$ask" || received[2].Body != "看起来不错" {
 		t.Fatalf("unexpected reply msg: %+v", received[2])
 	}
-	if len(tokens) == 0 || tokens[0] != "batch_1" {
-		t.Fatalf("expected batch_1 saved on cold start, got %v", tokens)
+	if !slices.Equal(tokens, []string{"batch_1", "batch_2", "empty_batch"}) {
+		t.Fatalf("cold, populated, and empty sync cursors = %v", tokens)
+	}
+}
+
+func TestSyncHandoffFailureKeepsPreviousCursor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/whoami"):
+			fmt.Fprint(w, `{"user_id":"@bot:example.com"}`)
+		case strings.HasSuffix(r.URL.Path, "/filter"):
+			fmt.Fprint(w, `{"filter_id":"f1"}`)
+		case strings.HasSuffix(r.URL.Path, "/sync"):
+			if got := r.URL.Query().Get("since"); got != "previous" {
+				t.Errorf("sync requested cursor %q, want previous", got)
+				http.Error(w, "unexpected cursor", http.StatusBadRequest)
+				return
+			}
+			fmt.Fprint(w, `{"next_batch":"new","rooms":{"join":{"!ops:example.com":{"timeline":{"events":[
+				{"type":"m.room.message","sender":"@cc:example.com","event_id":"$first","content":{"msgtype":"m.text","body":"!status"}},
+				{"type":"m.room.message","sender":"@cc:example.com","event_id":"$second","content":{"msgtype":"m.text","body":"!status"}}
+			]}}}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "!ops:example.com", []string{"@cc:example.com"})
+	var committed []string
+	save := func(next string) error {
+		committed = append(committed, next)
+		return nil
+	}
+	var handled []string
+	writeErr := errors.New("inbox write failed")
+	err := c.RunSyncLoopWithHandoff(ctx, "previous", save, func(_ context.Context, msg IncomingMessage) error {
+		if msg.EventID == "$second" {
+			return writeErr
+		}
+		handled = append(handled, msg.EventID)
+		return nil
+	})
+	if !errors.Is(err, writeErr) || len(committed) != 0 {
+		t.Fatalf("failed handoff returned %v and committed %v", err, committed)
+	}
+	err = c.RunSyncLoopWithHandoff(ctx, "previous", save, func(_ context.Context, msg IncomingMessage) error {
+		handled = append(handled, msg.EventID)
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || !slices.Equal(handled, []string{"$first", "$second"}) ||
+		!slices.Equal(committed, []string{"new"}) {
+		t.Fatalf("retry returned %v with handoffs %v and cursors %v", err, handled, committed)
 	}
 }
 
@@ -404,11 +469,11 @@ func TestParseCommandsV2(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		input    string
-		inTask   bool
-		inIssue  bool
-		check    func(t *testing.T, c Command)
+		name    string
+		input   string
+		inTask  bool
+		inIssue bool
+		check   func(t *testing.T, c Command)
 	}{
 		// !run
 		{

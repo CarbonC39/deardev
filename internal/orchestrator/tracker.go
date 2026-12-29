@@ -201,12 +201,37 @@ func (tr *taskTracker) liveSnapshot(id string) (uint64, runner.Runner, *runner.R
 	}
 	return 0, nil, nil
 }
-func (tr *taskTracker) isLiveGen(id string, gen uint64, expected *runner.RunningProcess) bool {
+func (tr *taskTracker) admitLive(id string, gen uint64, expected *runner.RunningProcess, admit func()) bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	ex := tr.entries[id]
-	return ex != nil && ex.gen == gen && ex.phase == phaseRunning && ex.proc == expected
+	if ex == nil || ex.gen != gen || ex.phase != phaseRunning || ex.proc != expected || ex.stopRequested {
+		return false
+	}
+	admit()
+	return true
 }
+
+func (tr *taskTracker) executionGen(id string) uint64 {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if ex := tr.entries[id]; ex != nil {
+		return ex.gen
+	}
+	return 0
+}
+
+func (tr *taskTracker) endExecution(id string, finish func(uint64)) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var gen uint64
+	if ex := tr.entries[id]; ex != nil {
+		ex.phase = phaseFinishing
+		gen = ex.gen
+	}
+	finish(gen)
+}
+
 func (tr *taskTracker) hasActiveExecution(id string) bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -290,27 +315,30 @@ func (tr *taskTracker) beginCheckSupplements(ex *activeExecution) uint64 {
 
 // The same sequence must survive the empty claim and final task write.
 // A writer that announces after deletion owns the next reservation instead.
-func (tr *taskTracker) checkCompletion(id string, ex *activeExecution, seq uint64, complete bool) (stopping, retry bool, pending <-chan struct{}) {
+func (tr *taskTracker) checkCompletion(id string, ex *activeExecution, seq uint64, finish func() error) (stopping, retry bool, pending <-chan struct{}, err error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if ex.stopRequested {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	if ex.supplementSeq != seq {
 		ex.phase = phaseRunning
-		return false, true, nil
+		return false, true, nil, nil
 	}
-	if complete {
+	if finish != nil {
 		// A row can already have been claimed before its writer announces it.
 		// Keep ownership until that handoff finishes to avoid an empty restart.
 		if writers := tr.writers[id]; writers.handoffs != 0 {
-			return false, false, writers.done
+			return false, false, writers.done, nil
+		}
+		if err := finish(); err != nil {
+			return false, false, nil, err
 		}
 		delete(tr.entries, id)
 	} else {
 		ex.phase = phaseFinishing
 	}
-	return false, false, nil
+	return false, false, nil, nil
 }
 
 func (tr *taskTracker) setAutoShutdown(id string, gen uint64) {

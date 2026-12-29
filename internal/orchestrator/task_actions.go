@@ -268,7 +268,10 @@ func (o *Orchestrator) queueTask(ctx context.Context, repo *config.RepoConfig, t
 		// Execution retries the root before starting the agent.
 		o.logger.Printf("create Matrix thread for %s: %v", t.ID, err)
 	}
-	o.launchExecution(repo, t, kind, prompt, resume)
+	o.setReaction(ctx, t.MatrixThreadID, "task_root", t.ID, "", 0)
+	source := matrixSource(ctx)
+	o.setReaction(ctx, source, "task", t.ID, "📥", o.tracker.executionGen(t.ID))
+	o.launchExecution(repo, t, kind, prompt, resume, source)
 	return &ipc.ActionResponse{OK: true, TaskID: t.ID, Message: fmt.Sprintf("Queued %s with %s", taskTag(t), t.Agent)}, nil
 }
 
@@ -338,7 +341,10 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 			}
 			if sid != "" {
 				injectCtx := childenv.WithSecrets(ctx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv)
-				if !o.tracker.isLiveGen(t.ID, gen, proc) {
+				source := matrixSource(ctx)
+				if !o.tracker.admitLive(t.ID, gen, proc, func() {
+					o.setReaction(ctx, source, "task", t.ID, "", gen)
+				}) {
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
 				if err := injector.Inject(injectCtx, sid, t.WorktreePath, req.Content); err != nil {
@@ -346,6 +352,16 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
 				o.tracker.clearAsked(t.ID, gen)
+				if o.matrix != nil && source != "" {
+					saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)
+					err := o.store.SetTaskLiveReaction(saveCtx, o.matrix.RoomID(), source, gen)
+					cancel()
+					if err != nil {
+						o.logger.Printf("record live Matrix delivery for %s: %v", source, err)
+					} else {
+						o.reconcileReaction(ctx, source)
+					}
+				}
 				return &ipc.ActionResponse{OK: true, TaskID: t.ID, Delivery: "live", Message: fmt.Sprintf("Injected supplement live into running %s session for %s", t.Agent, taskTag(t))}, nil
 			}
 		}
@@ -385,9 +401,22 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if err != nil {
 		return nil, err
 	}
-	supID, err := o.store.EnqueueSupplement(ctx, id, kind, content)
+	var supID int64
+	if source := matrixSource(ctx); source != "" && o.matrix != nil {
+		o.tracker.claimMu.Lock()
+		supID, err = o.store.EnqueueMatrixSupplement(ctx, id, kind, content, o.matrix.RoomID(), source)
+		o.tracker.claimMu.Unlock()
+		if err == nil && supID != 0 {
+			o.reconcileReaction(ctx, source)
+		}
+	} else {
+		supID, err = o.store.EnqueueSupplement(ctx, id, kind, content)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if supID == 0 {
+		return nil, nil
 	}
 
 	// Finish handing off an already committed supplement even if the caller leaves.
@@ -451,7 +480,10 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 			now := time.Now().UTC()
 			t.LastError = "stopped while " + t.Status
 			t.Status, t.FinishedAt = store.StatusIdle, &now
-			if err := o.persistTask(ctx, t); err != nil {
+			o.taskMu.Lock()
+			err := o.persistTerminalTaskLocked(ctx, t, false, 0, "", "")
+			o.taskMu.Unlock()
+			if err != nil {
 				return nil, err
 			}
 			o.power.TickWhenIdle(ctx)
@@ -520,7 +552,10 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 		return nil, fmt.Errorf("remove task artifacts for %s: %w", t.ID, err)
 	}
 	t.Status = store.StatusCleaned
-	if err := o.persistTask(ctx, t); err != nil {
+	o.taskMu.Lock()
+	err = o.persistTerminalTaskLocked(ctx, t, false, 0, "", "🧹")
+	o.taskMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 

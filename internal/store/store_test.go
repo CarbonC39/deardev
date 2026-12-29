@@ -703,3 +703,66 @@ func TestListAllPollableTasks(t *testing.T) {
 		t.Fatalf("pollable tasks = %+v, %v", tasks, err)
 	}
 }
+
+func TestMatrixReactionMigrationsPreserveLegacyInboxAndSupplements(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-matrix.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`
+CREATE TABLE supplements (
+	id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL,
+	content TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+INSERT INTO supplements VALUES (1,'task','append','Old note',0,'2026-01-01T00:00:00Z');
+CREATE TABLE mx_received (
+	seq INTEGER PRIMARY KEY, room_id TEXT NOT NULL, event_id TEXT NOT NULL, connection_id TEXT NOT NULL,
+	pending TEXT NOT NULL, UNIQUE (room_id,event_id)
+);
+INSERT INTO mx_received VALUES (1,'!room','$legacy','conn','Old reply');
+`)
+	closeErr := raw.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("seed legacy database: %v, close: %v", err, closeErr)
+	}
+	for range 2 {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queued, err := st.MXReceivedByState(ctx, "conn", MXQueued, 0, 1)
+		if err != nil || len(queued) != 1 || queued[0] != "$legacy" {
+			t.Fatalf("migrated inbox: %v, %v", queued, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sups, err := st.PopPendingSupplements(ctx, "task")
+	if err != nil || len(sups) != 1 || sups[0].Content != "Old note" || sups[0].SourceEventID != "" {
+		t.Fatalf("migrated supplements: %v, %v", sups, err)
+	}
+	n, err := st.AckMXMessage(ctx, "conn", 1)
+	if err != nil || n != 1 {
+		t.Fatalf("ack migrated message: %d, %v", n, err)
+	}
+	pending, err := st.ListPendingMatrixReactions(ctx, "!room")
+	if err != nil || len(pending) != 1 || pending[0].TargetEventID != "$legacy" || pending[0].DesiredEmoji != "👀" {
+		t.Fatalf("migrated message reaction: %+v, %v", pending, err)
+	}
+	if _, err := st.FinishMXProcessing(ctx, "conn"); err != nil {
+		t.Fatal(err)
+	}
+	done, err := st.MXReceivedByState(ctx, "conn", MXDone, 0, 1)
+	if err != nil || len(done) != 1 || done[0] != "$legacy" {
+		t.Fatalf("finished inbox: %v, %v", done, err)
+	}
+}
