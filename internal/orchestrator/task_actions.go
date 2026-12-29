@@ -613,10 +613,17 @@ func (o *Orchestrator) worktreeDirty(ctx context.Context, path string, protectIg
 }
 
 func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*ipc.ShutdownResponse, error) {
-	after := req.AfterTask != ""
+	after := req.AfterTask != "" || req.AfterConnection != ""
+	if req.FromConnection != "" {
+		if req.FromTask != "" || req.TaskToken != "" || req.Force || req.Cancel || req.DryRun || after || req.WhenIdle {
+			return nil, fmt.Errorf("%w: connection-originated shutdown can only arm shutdown after its own connection", ipc.ErrBadRequest)
+		}
+		return o.shutdownAfterMX(ctx, req.FromConnection, true, "")
+	}
 	if req.Cancel && (req.WhenIdle || after || req.Force || req.DryRun) ||
 		req.DryRun && (req.WhenIdle || after || req.Force) ||
-		req.WhenIdle && (after || req.Force) || after && req.Force {
+		req.WhenIdle && (after || req.Force) || after && req.Force ||
+		req.AfterTask != "" && req.AfterConnection != "" {
 		return nil, fmt.Errorf("%w: conflicting shutdown options", ipc.ErrBadRequest)
 	}
 
@@ -649,6 +656,15 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 		return &ipc.ShutdownResponse{Accepted: true, ArmedWhenIdle: true,
 			Message: fmt.Sprintf("Shutdown armed for after task %s completes and system is idle", t.ID)}, nil
 	}
+	if req.TaskToken != "" {
+		return nil, ipc.ErrUnauthorized
+	}
+	if req.AfterConnection != "" {
+		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterConnection), false, req.Source)
+	}
+	if _, ok := parseMXShortID(strings.TrimSpace(req.AfterTask)); ok {
+		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterTask), false, req.Source)
+	}
 	if req.Cancel {
 		o.shutdownMu.Lock()
 		defer o.shutdownMu.Unlock()
@@ -665,6 +681,12 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 		ExpectedCancelGen: &intentGen,
 	})
 	if req.Cancel {
+		if len(o.mxShutdownIntents) > 0 {
+			res.Message = "Standalone shutdown requests cleared. " + res.Message
+		}
+		clear(o.mxShutdownIntents)
+		clear(o.doneExcludedProcs)
+		o.tracker.clearShutdownIntents()
 		o.taskMu.Lock()
 		defer o.taskMu.Unlock()
 		ctx = context.WithoutCancel(ctx)

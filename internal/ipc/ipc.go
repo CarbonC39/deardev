@@ -90,15 +90,17 @@ type SupplementRequest struct {
 
 // ShutdownRequest requests immediate, delayed-idle, after-task, or cancelled shutdown.
 type ShutdownRequest struct {
-	WhenIdle  bool   `json:"when_idle,omitempty"`
-	Cancel    bool   `json:"cancel,omitempty"`
-	DryRun    bool   `json:"dry_run,omitempty"`
-	Force     bool   `json:"force,omitempty"`
-	FromTask  string `json:"from_task,omitempty"`
-	TaskToken string `json:"task_token,omitempty"`
-	AfterTask string `json:"after_task,omitempty"`
-	CallerPID int    `json:"caller_pid,omitempty"`
-	Source    string `json:"source,omitempty"`
+	WhenIdle        bool   `json:"when_idle,omitempty"`
+	Cancel          bool   `json:"cancel,omitempty"`
+	DryRun          bool   `json:"dry_run,omitempty"`
+	Force           bool   `json:"force,omitempty"`
+	FromTask        string `json:"from_task,omitempty"`
+	FromConnection  string `json:"from_connection,omitempty"`
+	TaskToken       string `json:"task_token,omitempty"`
+	AfterTask       string `json:"after_task,omitempty"`
+	AfterConnection string `json:"after_connection,omitempty"`
+	CallerPID       int    `json:"caller_pid,omitempty"`
+	Source          string `json:"source,omitempty"`
 }
 
 // ShutdownResponse describes how the daemon handled a shutdown request.
@@ -468,6 +470,10 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	var req ShutdownRequest
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	if req.FromConnection != "" && hasForbiddenMXHeaders(r) {
+		writeHandlerError(w, ErrUnauthorized)
 		return
 	}
 	resp, err := s.handler.Shutdown(r.Context(), req)

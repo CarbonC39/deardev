@@ -66,7 +66,7 @@ func (o *Orchestrator) GC(ctx context.Context, dryRun bool) (*ipc.GCResponse, er
 		}
 	}
 	if !dryRun && ctx.Err() == nil {
-		if _, err := o.store.PruneMX(ctx, cutoff); err != nil {
+		if err := o.pruneMX(ctx, cutoff); err != nil {
 			errs = append(errs, fmt.Errorf("prune standalone Matrix records: %w", err))
 		}
 	}

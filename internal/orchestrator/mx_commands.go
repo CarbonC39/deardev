@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
@@ -44,7 +45,7 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 	case matrix.CmdTask:
 		plain, html = formatMXConnectionDetail(o.mxSummary(c))
 	case matrix.CmdDisconnect:
-		if err := o.mxClose(ctx, c, "🔒"); err != nil {
+		if _, err := o.mxClose(ctx, c, "🔒"); err != nil {
 			return "❌", "Could not close this connection. Please retry.", nil
 		}
 		return "🔒", "", nil
@@ -54,7 +55,22 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 		if cmd.ShutdownForce {
 			return "❌", "Forced shutdown is unavailable in connection threads.", nil
 		}
-		return "❌", "Shutdown controls are unavailable in connection threads.", nil
+		source := "matrix:" + msg.Sender
+		if cmd.ShutdownCancel {
+			res, err := o.Shutdown(ctx, ipc.ShutdownRequest{Cancel: true, Source: source})
+			if err != nil {
+				return "", "", err
+			}
+			return "", "⏻ " + res.Message, nil
+		}
+		if cmd.ShutdownNow || cmd.ShutdownWhenIdle {
+			return "❌", "Immediate and global idle shutdown are unavailable in connection threads. Use !shutdown to arm this connection.", nil
+		}
+		res := o.armMXShutdown(c, mxShutdownIntent{cancelGen: o.power.CancelGen(), source: source})
+		if !res.Accepted {
+			return "❌", res.Message, nil
+		}
+		return "", "⏻ " + res.Message, nil
 	case matrix.CmdRun, matrix.CmdNew, matrix.CmdIssue, matrix.CmdLogs, matrix.CmdSteer, matrix.CmdFresh, matrix.CmdStop, matrix.CmdClean:
 		return "❌", "This command is only available for managed tasks.", nil
 	default:

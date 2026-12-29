@@ -240,7 +240,9 @@ func parseStructuredCommand(input *event.MSC4391BotCommandInput) Command {
 		return unknownCmd(raw, fmt.Sprintf("Line count must be between 1 and %d.", MaxLogLines))
 	}
 	switch mode {
-	case "", "after":
+	case "":
+	case "after":
+		cmd.ShutdownAfter = true
 	case "now":
 		cmd.ShutdownNow = true
 	case "when-idle":
@@ -250,11 +252,8 @@ func parseStructuredCommand(input *event.MSC4391BotCommandInput) Command {
 	default:
 		return unknownCmd(raw, fmt.Sprintf("Invalid shutdown mode %q.", mode))
 	}
-	if (mode != "" && mode != "after" && cmd.Target != "") || (cmd.ShutdownForce && (cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "")) {
+	if (mode != "" && mode != "after" && cmd.Target != "") || (cmd.ShutdownForce && (cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.ShutdownAfter || cmd.Target != "")) {
 		return unknownCmd(raw, "Conflicting arguments for !shutdown.")
-	}
-	if mode == "after" && cmd.Target == "" {
-		return unknownCmd(raw, "Shutdown mode \"after\" requires a target.")
 	}
 	return cmd
 }
@@ -301,6 +300,10 @@ func (msg IncomingMessage) CommandInContext(inTaskOrConnection, inIssue bool) (C
 	cmd := *msg.StructuredCommand
 	if cmd.Target == "" {
 		switch cmd.Kind {
+		case CmdShutdown:
+			if cmd.ShutdownAfter && !inTaskOrConnection {
+				cmd = unknownCmd(cmd.Raw, "Shutdown mode \"after\" requires a target outside a connection thread.")
+			}
 		case CmdRun:
 			if !inIssue {
 				cmd = unknownCmd(cmd.Raw, "Matrix command !run requires a target or an issue reply.")

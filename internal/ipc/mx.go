@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,18 @@ import (
 	"strings"
 	"time"
 )
+
+// MXConnectionIDBytes is the number of random bytes in a connection credential.
+const MXConnectionIDBytes = 24
+
+// ValidMXConnectionID reports whether id has the form of a connection credential.
+func ValidMXConnectionID(id string) bool {
+	if len(id) != 2*MXConnectionIDBytes {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
 
 // MXMessage represents a single inbound message stored in a standalone inbox.
 type MXMessage struct {
@@ -30,6 +43,7 @@ type MXRequest struct {
 	ConnectionID   string        `json:"connection_id,omitempty"`
 	SessionKey     string        `json:"session_key,omitempty"`
 	AutoSessionKey bool          `json:"auto_session_key,omitempty"`
+	AutoShutdown   bool          `json:"auto_shutdown,omitempty"`
 	Agent          string        `json:"agent,omitempty"`
 	State          string        `json:"state,omitempty"`
 	Detail         string        `json:"detail,omitempty"`
@@ -123,6 +137,7 @@ type MXResponse struct {
 	Items        []MXMessage          `json:"items,omitempty"`
 	Acked        int64                `json:"acked,omitempty"`
 	Answer       string               `json:"answer,omitempty"`
+	Warning      string               `json:"warning,omitempty"`
 }
 
 type mxHandler interface {

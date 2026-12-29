@@ -276,12 +276,20 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 		reaction = "🧹"
 		action, err = o.CleanupTask(ctx, cmd.Target)
 	case matrix.CmdShutdown:
+		if cmd.ShutdownAfter && cmd.Target == "" {
+			reportError(errors.New("usage: !shutdown after <task-id or connection short ID>"))
+			return nil
+		}
 		req := ipc.ShutdownRequest{
 			WhenIdle: cmd.ShutdownWhenIdle, Cancel: cmd.ShutdownCancel, Force: cmd.ShutdownForce,
 			AfterTask: cmd.Target, Source: "matrix:" + msg.Sender,
 		}
 		if req.AfterTask == "" && !req.Cancel && !cmd.ShutdownNow && !req.Force && !req.WhenIdle {
-			active, _ := o.store.ListOpenTasks(ctx)
+			active, err := o.activeTaskDescriptions(ctx, "")
+			if err != nil {
+				reportError(err)
+				return nil
+			}
 			req.WhenIdle = len(active) > 0
 		}
 		var resp *ipc.ShutdownResponse
@@ -322,7 +330,7 @@ func (o *Orchestrator) handleMainRoomMXCommand(ctx context.Context, id int64, ki
 		return err
 	}
 	if kind == matrix.CmdDisconnect {
-		if err := o.mxClose(ctx, c, "🔒"); err != nil {
+		if _, err := o.mxClose(ctx, c, "🔒"); err != nil {
 			return err
 		}
 		o.react(ctx, eventID, "🔒")

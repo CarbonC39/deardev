@@ -46,6 +46,17 @@ type Options struct {
 // ActiveTasksFunc returns descriptions of active or queued tasks, excluding excludeTaskID if non-empty.
 type ActiveTasksFunc func(ctx context.Context, excludeTaskID string) ([]string, error)
 
+// VerifiedProcess identifies one process instance using Linux /proc metadata.
+type VerifiedProcess struct {
+	PID       int
+	StartTime uint64
+	UID       int
+	Comm      string
+}
+
+// SingleExcludedProcsFunc returns process identities to exempt individually.
+type SingleExcludedProcsFunc func(ctx context.Context) ([]VerifiedProcess, error)
+
 // NotifierFunc broadcasts shutdown lifecycle messages (countdown, cancelled, aborted, failed).
 type NotifierFunc func(ctx context.Context, plain, html string)
 
@@ -86,11 +97,13 @@ type StateSnapshot struct {
 }
 
 type procEntry struct {
-	pid     int
-	ppid    int
-	state   byte
-	comm    string
-	cmdline []string
+	pid       int
+	ppid      int
+	state     byte
+	comm      string
+	cmdline   []string
+	startTime uint64
+	uid       int
 }
 
 type cmdRunnerFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -112,6 +125,7 @@ type Guard struct {
 	countdownSource   string
 	countdownCancel   context.CancelFunc
 	countdownGen      uint64
+	singleExcluded    SingleExcludedProcsFunc
 
 	procReader      procReaderFunc
 	cmdRunner       cmdRunnerFunc
@@ -183,10 +197,19 @@ func (g *Guard) options() Options {
 	return g.opts
 }
 
+// SetSingleExcludedProcs installs the callback used on every activity check.
+func (g *Guard) SetSingleExcludedProcs(fn SingleExcludedProcsFunc) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.singleExcluded = fn
+}
+
 // CheckActivity inspects tasks, watched processes, loginctl sessions, and any
 // configured pre-shutdown hook to determine whether the host is idle.
 func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerPID int) ActivityReport {
-	opts := g.options()
+	g.mu.Lock()
+	opts, singleExcluded := g.opts, g.singleExcluded
+	g.mu.Unlock()
 	var reasons []string
 
 	// 1. Active/queued tasks managed by daemon.
@@ -199,9 +222,18 @@ func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerP
 		}
 	}
 
-	// 2. Watched processes in /proc (excluding self, callerPID, and their ancestor/descendant chains).
+	// 2. Watched processes in /proc.
+	var verified []VerifiedProcess
+	if singleExcluded != nil {
+		procs, err := singleExcluded(ctx)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("failed to check process exemptions: %v", err))
+		} else {
+			verified = procs
+		}
+	}
 	if len(opts.WatchProcesses) > 0 {
-		procReasons := g.checkWatchedProcesses(ctx, callerPID, opts.WatchProcesses)
+		procReasons := g.checkWatchedProcesses(ctx, callerPID, opts.WatchProcesses, verified)
 		reasons = append(reasons, procReasons...)
 	}
 
@@ -276,6 +308,7 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 			return Result{Message: "shutdown request was cancelled"}
 		}
 		g.whenIdleArmed = true
+		gen := g.cancelGen
 		alreadyCountdown := g.countdownActive
 		g.mu.Unlock()
 
@@ -287,21 +320,25 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 			}
 		}
 
-		if !req.Force {
-			report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
-			if !report.Idle {
-				return Result{
-					Accepted:      true,
-					ArmedWhenIdle: true,
-					Busy:          true,
-					Reasons:       report.Reasons,
-					Message:       "armed shutdown when idle; system is currently busy",
-				}
+		report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
+		if g.CancelGen() != gen {
+			return Result{Message: "shutdown request was cancelled"}
+		}
+		if !report.Idle {
+			return Result{
+				Accepted:      true,
+				ArmedWhenIdle: true,
+				Busy:          true,
+				Reasons:       report.Reasons,
+				Message:       "armed shutdown when idle; system is currently busy",
 			}
 		}
 
-		started := g.startCountdown(req.Source, req.Force, true)
+		started := g.startCountdown(req.Source, false, true, gen)
 		if !started {
+			if g.CancelGen() != gen {
+				return Result{Message: "shutdown request was cancelled"}
+			}
 			return Result{
 				Accepted:      true,
 				ArmedWhenIdle: true,
@@ -316,6 +353,10 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 	}
 
 	// Immediate shutdown request.
+	gen := g.CancelGen()
+	if req.ExpectedCancelGen != nil && gen != *req.ExpectedCancelGen {
+		return Result{Message: "shutdown request was cancelled"}
+	}
 	if !req.Force {
 		report := g.CheckActivity(ctx, req.FromTask, req.CallerPID)
 		if !report.Idle {
@@ -328,8 +369,11 @@ func (g *Guard) Handle(ctx context.Context, req Request) Result {
 		}
 	}
 
-	started := g.startCountdown(req.Source, req.Force, false)
+	started := g.startCountdown(req.Source, req.Force, false, gen)
 	if !started {
+		if g.CancelGen() != gen {
+			return Result{Message: "shutdown request was cancelled"}
+		}
 		snap := g.State()
 		return Result{
 			Accepted:      true,
@@ -356,6 +400,7 @@ func (g *Guard) TickWhenIdle(ctx context.Context) {
 	g.mu.Lock()
 	armed := g.whenIdleArmed
 	active := g.countdownActive
+	gen := g.cancelGen
 	g.mu.Unlock()
 
 	if !armed || active {
@@ -367,7 +412,7 @@ func (g *Guard) TickWhenIdle(ctx context.Context) {
 		return
 	}
 
-	g.startCountdown("when-idle", false, true)
+	g.startCountdown("when-idle", false, true, gen)
 }
 
 // Close cancels any active countdown and waits for background goroutines to finish.
@@ -456,9 +501,9 @@ func (g *Guard) handleCancel(ctx context.Context, req Request) Result {
 	}
 }
 
-func (g *Guard) startCountdown(source string, force, requireArmed bool) bool {
+func (g *Guard) startCountdown(source string, force, requireArmed bool, cancelGen uint64) bool {
 	g.mu.Lock()
-	if g.closed || !g.opts.Enabled || g.countdownActive {
+	if g.closed || !g.opts.Enabled || g.countdownActive || g.cancelGen != cancelGen {
 		g.mu.Unlock()
 		return false
 	}
@@ -596,18 +641,8 @@ func (g *Guard) defaultNotifyDesktop(parentCtx context.Context, summary, body st
 	_, _ = g.cmdRunner(ctx, "notify-send", "-u", "critical", summary, body)
 }
 
-func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int, watch []string) []string {
-	targets := make(map[string]struct{}, len(watch))
-	for _, w := range watch {
-		w = strings.TrimSpace(w)
-		if w == "" {
-			continue
-		}
-		targets[w] = struct{}{}
-		if base := filepath.Base(w); base != "" && base != "." && base != string(filepath.Separator) {
-			targets[base] = struct{}{}
-		}
-	}
+func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int, watch []string, verified []VerifiedProcess) []string {
+	targets := processNames(watch)
 	if len(targets) == 0 {
 		return nil
 	}
@@ -636,7 +671,7 @@ func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int, watch 
 		if isIgnoredBackgroundGit(e) {
 			continue
 		}
-		if matchWatchedProcess(e, targets) {
+		if matchWatchedProcess(e, targets) && !slices.ContainsFunc(verified, e.matchesIdentity) {
 			matched = append(matched, e)
 		}
 	}
@@ -650,6 +685,58 @@ func (g *Guard) checkWatchedProcesses(ctx context.Context, callerPID int, watch 
 		reasons = append(reasons, fmt.Sprintf("watched process running: %s (pid %d)", e.comm, e.pid))
 	}
 	return reasons
+}
+
+func (e procEntry) matchesIdentity(p VerifiedProcess) bool {
+	return e.pid == p.PID && p.StartTime > 0 && e.startTime == p.StartTime &&
+		p.UID >= 0 && e.uid == p.UID && (p.Comm == "" || e.comm == p.Comm)
+}
+
+// MatchesVerifiedProcess checks a current process identity and executable name.
+func MatchesVerifiedProcess(p VerifiedProcess, names []string) bool {
+	if p.PID <= 0 || p.StartTime == 0 || p.UID < 0 {
+		return false
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(p.PID))
+	e, ok := readProcEntry(p.PID, dir)
+	if !ok || !e.matchesIdentity(p) {
+		return false
+	}
+	targets := processNames(names)
+	if matchProcessName(e.comm, targets) {
+		return true
+	}
+	exe, err := os.Readlink(filepath.Join(dir, "exe"))
+	if err != nil {
+		return false
+	}
+	if matchProcessName(exe, targets) {
+		return true
+	}
+	// Only interpreters can identify the agent by a script argument. A
+	// general watch-list match could also find an editor visiting that path.
+	switch filepath.Base(exe) {
+	case "node", "nodejs", "bun", "deno":
+		return matchWatchedProcess(e, targets)
+	case "sh", "bash", "dash", "zsh":
+		return len(e.cmdline) > 1 && matchProcessName(e.cmdline[1], targets)
+	}
+	return false
+}
+
+func processNames(names []string) map[string]struct{} {
+	targets := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		targets[name] = struct{}{}
+		if base := filepath.Base(name); base != "" && base != "." && base != string(filepath.Separator) {
+			targets[base] = struct{}{}
+		}
+	}
+	return targets
 }
 
 func computeExcludedPIDs(byPID map[int]procEntry, children map[int][]int, selfPID, callerPID int) map[int]bool {
@@ -713,62 +800,83 @@ func readProcFS(ctx context.Context, procRoot string) ([]procEntry, error) {
 			continue
 		}
 
-		pidDir := filepath.Join(procRoot, de.Name())
-		statBytes, err := os.ReadFile(filepath.Join(pidDir, "stat"))
-		if err != nil {
-			// Process may have exited between ReadDir and ReadFile.
-			continue
+		if e, ok := readProcEntry(pid, filepath.Join(procRoot, de.Name())); ok {
+			entries = append(entries, e)
 		}
-		statComm, state, ppid, ok := parseProcStat(string(statBytes))
-		if !ok || state == 'Z' {
-			continue
-		}
-
-		comm := statComm
-		if commBytes, err := os.ReadFile(filepath.Join(pidDir, "comm")); err == nil {
-			if trimmed := strings.TrimSpace(string(commBytes)); trimmed != "" {
-				comm = trimmed
-			}
-		}
-
-		var cmdline []string
-		if rawCmd, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil && len(rawCmd) > 0 {
-			for _, part := range strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00") {
-				if part != "" {
-					cmdline = append(cmdline, part)
-				}
-			}
-		}
-
-		entries = append(entries, procEntry{
-			pid:     pid,
-			ppid:    ppid,
-			state:   state,
-			comm:    comm,
-			cmdline: cmdline,
-		})
 	}
 	return entries, nil
 }
 
+func readProcEntry(pid int, dir string) (procEntry, bool) {
+	statPath := filepath.Join(dir, "stat")
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return procEntry{}, false
+	}
+	e, ok := parseProcStat(string(raw))
+	if !ok || e.state == 'Z' || e.state == 'X' {
+		return procEntry{}, false
+	}
+	e.pid = pid
+	if rawCmd, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
+		e.cmdline = strings.FieldsFunc(string(rawCmd), func(r rune) bool { return r == 0 })
+	}
+	e.uid = readProcUID(filepath.Join(dir, "status"))
+	if e.uid >= 0 && e.startTime > 0 {
+		// Prevent mixing the UID or command line of a reused PID with the original stat.
+		raw, err := os.ReadFile(statPath)
+		after, ok := parseProcStat(string(raw))
+		if err != nil || !ok || after.startTime != e.startTime || after.comm != e.comm ||
+			after.state == 'Z' || after.state == 'X' {
+			e.startTime = 0
+		}
+	}
+	return e, true
+}
+
+func readProcUID(path string) int {
+	status, err := os.ReadFile(path)
+	if err != nil {
+		return -1
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if value, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(value)
+			if len(fields) == 4 {
+				if uid, err := strconv.Atoi(fields[0]); err == nil {
+					return uid
+				}
+			}
+			break
+		}
+	}
+	return -1
+}
+
 // parseProcStat parses `/proc/<pid>/stat` safely even when comm contains spaces or parentheses.
-func parseProcStat(raw string) (comm string, state byte, ppid int, ok bool) {
+func parseProcStat(raw string) (procEntry, bool) {
 	openIdx := strings.IndexByte(raw, '(')
 	closeIdx := strings.LastIndexByte(raw, ')')
 	if openIdx < 0 || closeIdx <= openIdx {
-		return "", 0, 0, false
+		return procEntry{}, false
 	}
-	comm = raw[openIdx+1 : closeIdx]
 	rest := strings.Fields(raw[closeIdx+1:])
-	// After "(comm)", fields[0] is state and fields[1] is ppid.
-	if len(rest) < 2 || len(rest[0]) == 0 {
-		return "", 0, 0, false
+	if len(rest) < 2 {
+		return procEntry{}, false
 	}
 	p, err := strconv.Atoi(rest[1])
 	if err != nil {
-		return "", 0, 0, false
+		return procEntry{}, false
 	}
-	return comm, rest[0][0], p, true
+	e := procEntry{comm: raw[openIdx+1 : closeIdx], state: rest[0][0], ppid: p}
+	if len(rest) > 19 {
+		// The first field after comm is field 3, and starttime is field 22.
+		e.startTime, err = strconv.ParseUint(rest[19], 10, 64)
+		if err != nil {
+			e.startTime = 0
+		}
+	}
+	return e, true
 }
 
 func isIgnoredBackgroundGit(e procEntry) bool {
@@ -791,26 +899,23 @@ func matchWatchedProcess(e procEntry, targets map[string]struct{}) bool {
 	if len(e.cmdline) == 0 {
 		return false
 	}
-	checkToken := func(tok string) bool {
-		base := filepath.Base(tok)
-		if _, ok := targets[base]; ok {
-			return true
-		}
-		// Handle NixOS wrappers such as ".agy-wrapped".
-		if strings.HasPrefix(base, ".") && strings.HasSuffix(base, "-wrapped") {
-			unwrapped := strings.TrimSuffix(strings.TrimPrefix(base, "."), "-wrapped")
-			if _, ok := targets[unwrapped]; ok {
-				return true
-			}
-		}
-		return false
-	}
-	if checkToken(e.cmdline[0]) {
+	if matchProcessName(e.cmdline[0], targets) {
 		return true
 	}
 	// Check argv[1] for interpreter-launched CLIs (e.g. `node /.../codex`).
-	if len(e.cmdline) > 1 && checkToken(e.cmdline[1]) {
+	return len(e.cmdline) > 1 && matchProcessName(e.cmdline[1], targets)
+}
+
+func matchProcessName(name string, targets map[string]struct{}) bool {
+	base := filepath.Base(name)
+	if _, ok := targets[base]; ok {
 		return true
+	}
+	// Handle NixOS wrappers such as ".agy-wrapped".
+	if strings.HasPrefix(base, ".") && strings.HasSuffix(base, "-wrapped") {
+		unwrapped := strings.TrimSuffix(strings.TrimPrefix(base, "."), "-wrapped")
+		_, ok := targets[unwrapped]
+		return ok
 	}
 	return false
 }

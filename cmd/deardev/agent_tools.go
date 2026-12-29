@@ -119,7 +119,7 @@ func newMXCmd() *cobra.Command {
 	}
 	mx.PersistentFlags().BoolVar(&asJSON, "json", false, "output response as JSON")
 
-	var codex, codexResume bool
+	var codex, codexResume, autoShutdown bool
 	var connectSessionKey, connectAgent string
 	var connectPID int
 	connectCmd := &cobra.Command{
@@ -137,7 +137,7 @@ func newMXCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req := ipc.MXRequest{Action: "connect", Agent: connectAgent, PID: connectPID}
+			req := ipc.MXRequest{Action: "connect", Agent: connectAgent, PID: connectPID, AutoShutdown: autoShutdown}
 			if len(args) > 0 {
 				msg, err := readMXMessage(cmd, args)
 				if err != nil {
@@ -183,6 +183,9 @@ func newMXCmd() *cobra.Command {
 				return writeMXJSON(cmd.OutOrStdout(), resp)
 			}
 			if resp != nil {
+				if resp.Warning != "" {
+					fmt.Fprintln(cmd.ErrOrStderr(), resp.Warning)
+				}
 				fmt.Fprintln(cmd.OutOrStdout(), resp.ConnectionID)
 				if resp.Mode != "" {
 					if resp.SessionKey != "" {
@@ -197,6 +200,7 @@ func newMXCmd() *cobra.Command {
 	}
 	connectCmd.Flags().BoolVar(&codex, "codex", false, "use Codex native queue delivery via CODEX_THREAD_ID (falls back to inbox)")
 	connectCmd.Flags().BoolVar(&codexResume, "resume", false, "pass --resume to `codex queue` to wake an idle session (requires --codex)")
+	connectCmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "arm safe shutdown after this connection closes via mx done")
 	connectCmd.Flags().StringVar(&connectSessionKey, "session-key", "", "logical session key for automatic connection lookup (auto-detected when available)")
 	connectCmd.Flags().StringVar(&connectAgent, "agent", "", "agent driver (codex, pi, opencode, agy, or standalone)")
 	connectCmd.Flags().IntVar(&connectPID, "pid", 0, "agent process ID to verify on the host")
@@ -552,6 +556,9 @@ func newMXCmd() *cobra.Command {
 				}
 				if asJSON {
 					return writeMXJSON(cmd.OutOrStdout(), resp)
+				}
+				if resp != nil && resp.Warning != "" {
+					fmt.Fprintln(cmd.ErrOrStderr(), resp.Warning)
 				}
 				if tool.name == "ask" && resp != nil && resp.Answer != "" {
 					if strings.HasSuffix(resp.Answer, "\n") {

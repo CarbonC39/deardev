@@ -38,21 +38,23 @@ type Orchestrator struct {
 	power    *power.Guard
 	logger   *log.Logger
 
-	sem        dynamicSemaphore
-	tracker    taskTracker
-	reactions  reactionCoordinator
-	runCtx     atomic.Pointer[context.Context]
-	taskMu     sync.Mutex // Serializes full task writes with PR discovery.
-	shutdownMu sync.Mutex // Serializes shutdown intent creation with cancellation.
-	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
-	cloneMu    sync.Mutex // Serializes publishing workspace clones.
-	pollMu     sync.Mutex
-	pollEndMu  sync.Mutex
-	mxGate     chan struct{}
-	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
-	mxSubMu    sync.Mutex
-	mxSubs     map[string]map[chan struct{}]bool // true for a streaming watcher
-	wg         sync.WaitGroup
+	sem               dynamicSemaphore
+	tracker           taskTracker
+	reactions         reactionCoordinator
+	runCtx            atomic.Pointer[context.Context]
+	taskMu            sync.Mutex // Serializes full task writes with PR discovery.
+	shutdownMu        sync.Mutex // Protects shutdown intents and serializes them with cancellation.
+	mxShutdownIntents map[string]mxShutdownIntent
+	doneExcludedProcs map[verifiedProcKey]doneExcludedProc
+	threadMu          sync.Mutex // Serializes creation of a task's Matrix root.
+	cloneMu           sync.Mutex // Serializes publishing workspace clones.
+	pollMu            sync.Mutex
+	pollEndMu         sync.Mutex
+	mxGate            chan struct{}
+	mxWaiters         sync.Map // Matrix question event ID to *mxWaiter.
+	mxSubMu           sync.Mutex
+	mxSubs            map[string]map[chan struct{}]bool // true for a streaming watcher
+	wg                sync.WaitGroup
 }
 
 type Options struct {
@@ -97,8 +99,10 @@ func New(opts Options) (*Orchestrator, error) {
 		}
 	}
 	o := &Orchestrator{
-		mxGate: make(chan struct{}, 1),
-		cfg:    cfg, store: opts.Store, forgejo: opts.Forgejo, worktree: opts.Worktree,
+		mxGate:            make(chan struct{}, 1),
+		mxShutdownIntents: make(map[string]mxShutdownIntent),
+		doneExcludedProcs: make(map[verifiedProcKey]doneExcludedProc),
+		cfg:               cfg, store: opts.Store, forgejo: opts.Forgejo, worktree: opts.Worktree,
 		docs: opts.Docs, runners: opts.Runners, matrix: opts.Matrix, logger: opts.Logger, power: opts.Power,
 	}
 	if o.matrix != nil {
@@ -112,6 +116,7 @@ func New(opts Options) (*Orchestrator, error) {
 	if o.power == nil {
 		o.power = power.NewGuard(power.OptionsFromConfig(cfg.Power), o.activeTaskDescriptions, o.notifyMatrix)
 	}
+	o.power.SetSingleExcludedProcs(o.singleExcludedProcs)
 	o.sem.SetLimit(max(1, cfg.MaxConcurrentTasks))
 	return o, nil
 }
@@ -215,6 +220,7 @@ func (o *Orchestrator) run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				o.expireMXShutdownIntents(time.Now())
 				o.power.TickWhenIdle(ctx)
 				if err := o.recoverPendingReactions(ctx); err != nil {
 					o.logger.Print(err)
@@ -327,6 +333,13 @@ func (o *Orchestrator) activeTaskDescriptions(ctx context.Context, excludeTaskID
 			continue
 		}
 		out = append(out, fmt.Sprintf("%s (%s)", t.ID, t.Status))
+	}
+	connections, err := o.activeMXWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range connections {
+		out = append(out, fmt.Sprintf("connection c%d", c.ShortID))
 	}
 	return out, nil
 }

@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
 	"craft.lomia.uk/CarbonC/deardev/internal/runner"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
@@ -161,6 +163,9 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	if req.Action != "ask" && len(req.Options) != 0 {
 		return nil, fmt.Errorf("%w: poll options require mx ask", ipc.ErrBadRequest)
 	}
+	if req.AutoShutdown && req.Action != "connect" {
+		return nil, fmt.Errorf("%w: auto_shutdown requires mx connect", ipc.ErrBadRequest)
+	}
 	if req.Action == "inbox" && req.Wait {
 		return o.mxWaitInbox(ctx, req)
 	}
@@ -186,8 +191,13 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	if err := o.lockMX(ctx); err != nil {
 		return nil, err
 	}
-	resp, waiter, err := o.mxAction(ctx, req)
+	resp, waiter, shutdown, err := o.mxAction(ctx, req)
 	o.unlockMX()
+	if shutdown != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+		o.power.Handle(shutdownCtx, *shutdown)
+	}
 	if waiter == nil {
 		return resp, err
 	}
@@ -443,26 +453,26 @@ func (o *Orchestrator) unlockMX() {
 	<-o.mxGate
 }
 
-func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, *mxWaiter, error) {
+func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, *mxWaiter, *power.Request, error) {
 	roomID := o.matrix.RoomID()
 	if req.Action == "connect" {
 		resp, err := o.mxConnect(ctx, req)
-		return resp, nil, err
+		return resp, nil, nil, err
 	}
 	allowMissingAuto := req.AutoSessionKey && (req.Action == "send" || req.Action == "ask" || req.Action == "done")
 	c, err := o.resolveMXConnection(ctx, roomID, req.ConnectionID, req.SessionKey, allowMissingAuto)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	resp := &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}
 	switch req.Action {
 	case "status":
 		status, err := o.mxStatus(ctx, c, req)
-		return status, nil, err
+		return status, nil, nil, err
 	case "inbox":
 		if req.Ack || req.AckSeq > 0 {
 			resp.Acked, err = o.mxAck(ctx, c.ID, req.AckSeq, req.Exact)
-			return resp, nil, err
+			return resp, nil, nil, err
 		}
 		var items []store.MXMessage
 		if req.Peek {
@@ -471,9 +481,10 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 			items, err = o.mxPop(ctx, c.ID)
 		}
 		resp.Items, resp.Messages = toIPCMXMessages(c.ID, items)
-		return resp, nil, err
+		return resp, nil, nil, err
 	case "disconnect":
-		return resp, nil, o.mxClose(ctx, c, "🔒")
+		_, err := o.mxClose(ctx, c, "🔒")
+		return resp, nil, nil, err
 	}
 
 	poll := req.Action == "ask" && len(req.Options) > 0
@@ -487,7 +498,7 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		eventID, err = o.sendMXMessage(ctx, c, req)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Finish local bookkeeping once Matrix has accepted the message.
@@ -495,14 +506,15 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 	defer cancel()
 	if !poll {
 		if err := o.store.SaveMatrixRef(saveCtx, roomID, eventID, mxRef, c.ID); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if req.Action == "done" && c.ID != "" {
-		return resp, nil, o.mxClose(saveCtx, c, "✅")
+		shutdown, err := o.mxDone(saveCtx, c, resp)
+		return resp, nil, shutdown, err
 	}
 	if req.Action != "ask" {
-		return resp, nil, nil
+		return resp, nil, nil, nil
 	}
 	if c.ID != "" {
 		if !poll {
@@ -524,12 +536,12 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 			if poll {
 				err = errors.Join(err, o.closePoll(saveCtx, eventID, "the question could not be set up"))
 			}
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, expiresAt: c.ExpiresAt, ctx: ctx, poll: poll, answer: make(chan string, 1)}
 	o.mxWaiters.Store(eventID, waiter)
-	return nil, waiter, nil
+	return nil, waiter, nil, nil
 }
 
 func (o *Orchestrator) sendMXMessage(ctx context.Context, c store.MXConnection, req ipc.MXRequest) (string, error) {
@@ -561,6 +573,15 @@ func (o *Orchestrator) sendMXMessage(ctx context.Context, c store.MXConnection, 
 }
 
 func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
+	intent := mxShutdownIntent{cancelGen: o.power.CancelGen(), authorizedAgent: true, source: "agent:mx connect"}
+	if req.AutoShutdown {
+		if !o.cfg.Power.AllowAgentShutdown {
+			return nil, fmt.Errorf("%w: agent-initiated shutdown is disabled", ipc.ErrBadRequest)
+		}
+		if !config.BoolVal(o.cfg.Power.Enabled, true) {
+			return nil, fmt.Errorf("%w: power guard is disabled", ipc.ErrBadRequest)
+		}
+	}
 	c := store.MXConnection{
 		RoomID: o.matrix.RoomID(), Mode: "inbox", SessionKey: req.SessionKey, Agent: req.Agent, AgentProcUID: -1,
 	}
@@ -597,7 +618,7 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 			c.SessionKey = "codex:" + sid
 		}
 	}
-	var token [24]byte
+	var token [ipc.MXConnectionIDBytes]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
 	}
@@ -628,7 +649,13 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 	if err := o.store.CreateMXConnection(saveCtx, c); err != nil {
 		return nil, err
 	}
-	return &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}, nil
+	resp := &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}
+	if req.AutoShutdown {
+		if res := o.armMXShutdown(c, intent); !res.Accepted {
+			resp.Warning = res.Message
+		}
+	}
+	return resp, nil
 }
 
 func (o *Orchestrator) mxAck(ctx context.Context, id string, seq int64, exact bool) (int64, error) {
@@ -665,20 +692,23 @@ func (o *Orchestrator) mxPop(ctx context.Context, id string) ([]store.MXMessage,
 	return items, err
 }
 
-func (o *Orchestrator) mxClose(ctx context.Context, c store.MXConnection, emoji string) error {
+func (o *Orchestrator) mxClose(ctx context.Context, c store.MXConnection, emoji string) (int64, error) {
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)
 	defer cancel()
-	targets, err := o.store.CloseMXConnectionWithStatus(saveCtx, c, emoji)
+	targets, unread, err := o.store.CloseMXConnectionWithStatus(saveCtx, c, emoji)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	o.shutdownMu.Lock()
+	delete(o.mxShutdownIntents, c.ID)
+	o.shutdownMu.Unlock()
 	for _, target := range targets {
 		o.reconcileReaction(ctx, target)
 	}
 	o.closeMXWaiters(c.ID, false)
 	o.notifyMXSubscribers(c.ID)
 	o.schedulePollEnds()
-	return nil
+	return unread, nil
 }
 
 func (o *Orchestrator) closeMXWaiters(id string, pollsOnly bool) {
@@ -771,13 +801,20 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if ref.Target != "" {
 		c, err = o.store.GetMXConnection(ctx, roomID, ref.Target)
 		if errors.Is(err, sql.ErrNoRows) {
-			canonical, err := o.store.GetMXThreadRoot(ctx, roomID, ref.Target)
-			if err == nil {
+			canonical, rootErr := o.store.GetMXThreadRoot(ctx, roomID, ref.Target)
+			if rootErr == nil {
 				root = canonical
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return true, "", "", "", err
+			} else if !errors.Is(rootErr, sql.ErrNoRows) {
+				return true, "", "", "", rootErr
 			}
-			return reject("❌", "Message not delivered. This connection has closed or expired.")
+			cmd, _ := msg.CommandInContext(true, false)
+			if cmd.Kind != matrix.CmdShutdown || !cmd.ShutdownCancel || cmd.ShutdownForce || msg.Stale || msg.UnsupportedReason != "" {
+				return reject("❌", "Message not delivered. This connection has closed or expired.")
+			}
+			// A connection's own countdown may still be pending after mx done.
+			c.ThreadID = root
+			c.ID = ref.Target
+			err = nil
 		}
 		if err != nil {
 			return true, "", "", "", err

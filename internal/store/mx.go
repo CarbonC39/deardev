@@ -43,6 +43,7 @@ type MXConnection struct {
 	ID, RoomID, ThreadID, Mode, SessionID, Directory, SessionKey string
 	ExpiresAt                                                    time.Time
 	ShortID, UnreadCount                                         int64
+	HasProcessing                                                bool
 	Agent, Title, AgentState, StateDetail, StateUpdatedAt        string
 	AgentPID, AgentProcUID                                       int
 	AgentProcStartTime                                           int64
@@ -211,7 +212,8 @@ VALUES (?,?,'independent',?,?)`, c.RoomID, c.ThreadID, c.ID, formatTime(time.Now
 
 const activeMXConnections = `SELECT id,room_id,thread_id,mode,session_id,directory,session_key,expires_at,
 short_id,agent,title,agent_state,state_detail,state_updated_at,agent_pid,agent_proc_starttime,agent_proc_uid,agent_proc_comm,
-(SELECT COUNT(*) FROM mx_received WHERE connection_id=c.id AND (state='queued' OR pending<>''))
+(SELECT COUNT(*) FROM mx_received WHERE connection_id=c.id AND (state='queued' OR pending<>'')),
+EXISTS(SELECT 1 FROM mx_received WHERE connection_id=c.id AND state='processing')
 FROM mx_connections c WHERE room_id=? AND closed=0 AND expires_at>?`
 
 func scanMXConnection(row interface{ Scan(...any) error }) (MXConnection, error) {
@@ -219,7 +221,7 @@ func scanMXConnection(row interface{ Scan(...any) error }) (MXConnection, error)
 	var expires int64
 	err := row.Scan(&c.ID, &c.RoomID, &c.ThreadID, &c.Mode, &c.SessionID, &c.Directory, &c.SessionKey, &expires,
 		&c.ShortID, &c.Agent, &c.Title, &c.AgentState, &c.StateDetail, &c.StateUpdatedAt, &c.AgentPID,
-		&c.AgentProcStartTime, &c.AgentProcUID, &c.AgentProcComm, &c.UnreadCount)
+		&c.AgentProcStartTime, &c.AgentProcUID, &c.AgentProcComm, &c.UnreadCount, &c.HasProcessing)
 	c.ExpiresAt = time.UnixMilli(expires).UTC()
 	return c, err
 }
@@ -291,13 +293,20 @@ state_updated_at=? WHERE id=? AND closed=0 AND expires_at>?`,
 }
 
 func (s *Store) CloseMXConnection(ctx context.Context, id string) error {
-	_, err := s.CloseMXConnectionWithStatus(ctx, MXConnection{ID: id}, "")
+	_, _, err := s.CloseMXConnectionWithStatus(ctx, MXConnection{ID: id}, "")
 	return err
 }
 
-func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection, emoji string) ([]string, error) {
-	var targets []string
-	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection, emoji string) (targets []string, unread int64, err error) {
+	done := emoji == "✅"
+	err = s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		if done {
+			// Count before deletion, in the same transaction as the close.
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mx_received
+WHERE connection_id=? AND (state='queued' OR pending<>'')`, c.ID).Scan(&unread); err != nil {
+				return err
+			}
+		}
 		var err error
 		targets, err = finishMXProcessing(ctx, tx, c.ID)
 		if err != nil {
@@ -315,7 +324,7 @@ func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection,
 agent_state=CASE WHEN ? THEN 'idle' ELSE agent_state END,
 state_detail=CASE WHEN ? THEN '' ELSE state_detail END,
 state_updated_at=CASE WHEN ? THEN ? ELSE state_updated_at END WHERE id=?`,
-			emoji == "✅", emoji == "✅", emoji == "✅", reactionTime(), c.ID); err != nil {
+			done, done, done, reactionTime(), c.ID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mx_prompts SET status='closed',close_reason='the connection closed',updated_at=?
@@ -325,7 +334,7 @@ state_updated_at=CASE WHEN ? THEN ? ELSE state_updated_at END WHERE id=?`,
 		_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, c.ID)
 		return err
 	})
-	return targets, err
+	return targets, unread, err
 }
 
 // RecordMXEvent claims an event and optionally saves its text for inbox delivery.

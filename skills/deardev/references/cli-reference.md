@@ -72,7 +72,7 @@ Pass the binding across shell invocations with `--connection <id>`,
 `CODEX_THREAD_ID` or `ANTIGRAVITY_CONVERSATION_ID` is present, `deardev mx`
 auto-binds and resolves the session key automatically).
 
-- **`deardev mx connect [message... | -] [--codex] [--resume] [--session-key <key>] [--agent <name>] [--pid <pid>] [--json]`** —
+- **`deardev mx connect [message... | -] [--codex] [--resume] [--session-key <key>] [--agent <name>] [--pid <pid>] [--auto-shutdown] [--json]`** —
   Creates a 24h binding (optionally attaching an initial Markdown summary to the
   root card) and prints only the copyable connection ID to stdout (mode/session-key
   hint goes to stderr). Defaults to `inbox` mode. With `--codex`, validates the
@@ -273,16 +273,23 @@ or timeout), report the error with `deardev mx ask` and finish your turn.
 ## Safe Host Shutdown (`deardev shutdown`)
 
 ```bash
-deardev shutdown [--from-task <id>]
+deardev shutdown [--from-task <id> | --from-connection <connection-id>]
 ```
 
 Requests a host poweroff through the daemon's power guard. Inside a `deardev`
 session, `DEARDEV_TASK_ID` and `DEARDEV_TASK_TOKEN` are read automatically so
 the current task is excluded from active-task blocking checks.
 
-Notes:
-- Only invoke when explicitly requested by the user or task instructions.
-- The daemon may block shutdown if other tasks, watched processes, or active
-  SSH/desktop sessions are detected.
-- Approved requests start a cancellable grace-period countdown (users can run
-  `!shutdown cancel` in Matrix).
+Only request shutdown when explicitly authorized. For standalone Codex, Pi,
+OpenCode, and Agy, use `mx connect --auto-shutdown` or pass the private ID
+printed by `mx connect` to `shutdown --from-connection`. Both require
+`power.allow_agent_shutdown = true` and a running daemon. Matrix users can
+arm a connection with `!shutdown` in its thread or `!shutdown after c1` in the
+main room, using the connection's public label.
+
+An armed standalone connection must close via `mx done` with an empty unread
+inbox. The daemon can exempt its verified agent PID while checking for other
+work, including other active connections in the same process. Pass `--pid` to
+`mx connect` or let the adapter report the agent PID through `mx status`.
+All idle checks still apply during the countdown. `!shutdown cancel` clears
+pending shutdown requests and countdowns.

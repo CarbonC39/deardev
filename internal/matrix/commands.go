@@ -52,6 +52,7 @@ type Command struct {
 	ShutdownWhenIdle bool
 	ShutdownCancel   bool
 	ShutdownForce    bool
+	ShutdownAfter    bool
 	Error            string
 }
 
@@ -106,7 +107,7 @@ func ParseCommandInContext(body string, inTaskContext, inIssueContext bool) (Com
 	case "clean", "cleanup":
 		return parseSingleTarget(trimmed, CmdClean, name, rest, inTaskContext), true
 	case "shutdown":
-		return parseShutdown(trimmed, rest), true
+		return parseShutdown(trimmed, rest, inTaskContext), true
 	case "help":
 		return parseNoArgs(trimmed, CmdHelp, name, rest), true
 	default:
@@ -386,7 +387,7 @@ func parseFresh(raw, rest, body string, inTaskContext bool) Command {
 	return cmd
 }
 
-func parseShutdown(raw, rest string) Command {
+func parseShutdown(raw, rest string, inThread bool) Command {
 	cmd := Command{Kind: CmdShutdown, Raw: raw}
 	args := strings.Fields(rest)
 	for i := 0; i < len(args); i++ {
@@ -408,11 +409,15 @@ func parseShutdown(raw, rest string) Command {
 			}
 			cmd.ShutdownCancel = true
 		case "after", "--after":
-			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.Target != "" {
+			if cmd.ShutdownNow || cmd.ShutdownCancel || cmd.ShutdownWhenIdle || cmd.Target != "" {
 				return unknownCmd(raw, "conflicting arguments for !shutdown")
 			}
+			if inThread && len(args) == 1 {
+				cmd.ShutdownAfter = true
+				return cmd
+			}
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-				return unknownCmd(raw, "usage: !shutdown after <task-id>")
+				return unknownCmd(raw, "usage: !shutdown after <task-id or connection short ID>")
 			}
 			i++
 			cmd.Target = args[i]
@@ -535,7 +540,7 @@ func HelpText() (plain string, htmlBody string) {
 				{"!disconnect [cN]", "Close a standalone connection (alias !close)"},
 				{"!stop [id]", "Stop a task while keeping its worktree and session"},
 				{"!clean [id]", "Remove the local worktree and task artifacts (alias !cleanup)"},
-				{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Check idle status and shut down, or arm shutdown after tasks finish"},
+				{"!shutdown [after <id>|when-idle|now|cancel] [--force]", "Shut down safely or arm shutdown after a task or a connection's mx done"},
 				{"!help", "Show this help"},
 			},
 		},

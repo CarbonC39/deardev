@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
@@ -29,17 +30,16 @@ func (o *Orchestrator) mxSummary(c store.MXConnection) *ipc.MXConnectionSummary 
 			agent = ipc.MXAgentForSessionKey(c.SessionKey)
 		}
 	}
-	waiting := false
-	o.mxWaiters.Range(func(_, value any) bool {
-		w := value.(*mxWaiter)
-		waiting = w.connectionID == c.ID && w.ctx.Err() == nil
-		return !waiting
-	})
+	o.shutdownMu.Lock()
+	intent, armed := o.mxShutdownIntents[c.ID]
+	armed = armed && time.Now().Before(intent.expiresAt) && o.power.CancelGen() == intent.cancelGen
+	o.shutdownMu.Unlock()
 	return &ipc.MXConnectionSummary{
 		ShortID: c.ShortID, Tag: fmt.Sprintf("c%d", c.ShortID),
 		Agent: agent, Mode: c.Mode, Title: mxStatusText(c, c.Title, 80),
 		State: c.AgentState, StateDetail: mxStatusText(c, c.StateDetail, 160), StateUpdatedAt: c.StateUpdatedAt,
-		WatcherAttached: o.hasMXWatcher(c.ID), UnreadCount: c.UnreadCount, WaitingAsk: waiting,
+		WatcherAttached: o.hasMXWatcher(c.ID), UnreadCount: c.UnreadCount, WaitingAsk: o.hasActiveMXAsk(c.ID),
+		AutoShutdown: armed,
 		StaleProcess: isMXProcessStale(c), ExpiresAt: c.ExpiresAt,
 	}
 }

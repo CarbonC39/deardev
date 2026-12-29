@@ -307,6 +307,15 @@ func (tr *taskTracker) armShutdown(id, token string, gen uint64) bool {
 	return true
 }
 
+func (tr *taskTracker) clearShutdownIntents() {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, ex := range tr.entries {
+		ex.agentShutdown = nil
+		ex.autoShutdownGen = nil
+	}
+}
+
 func (tr *taskTracker) beginCheckSupplements(ex *activeExecution) uint64 {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
