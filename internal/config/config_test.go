@@ -669,3 +669,37 @@ func TestForgejoCloneProtocol(t *testing.T) {
 		})
 	}
 }
+
+func TestMatrixRegisterCommandsConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name, contents string
+		want           bool
+		err            string
+	}{
+		{name: "default", contents: "[matrix]\n", want: true},
+		{name: "enabled", contents: "[matrix]\nregister_commands = true\n", want: true},
+		{name: "disabled", contents: "[matrix]\nregister_commands = false\n"},
+		{name: "unknown", contents: "[matrix]\nregister_command = false\n", err: "matrix.register_command"},
+		{name: "wrong type", contents: "[matrix]\nregister_commands = \"false\"\n", err: "register_commands"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(tt.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("Load error = %v, want %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Matrix.RegisterCommands == nil || BoolVal(cfg.Matrix.RegisterCommands, !tt.want) != tt.want {
+				t.Fatalf("RegisterCommands = %v, want %t", cfg.Matrix.RegisterCommands, tt.want)
+			}
+		})
+	}
+}

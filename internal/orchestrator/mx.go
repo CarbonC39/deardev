@@ -26,6 +26,7 @@ type mxWaiter struct {
 	connectionID string
 	expiresAt    time.Time
 	ctx          context.Context
+	poll         bool
 	answer       chan string
 }
 
@@ -157,10 +158,18 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	default:
 		return nil, fmt.Errorf("%w: unknown Matrix action %q", ipc.ErrBadRequest, req.Action)
 	}
+	if req.Action != "ask" && len(req.Options) != 0 {
+		return nil, fmt.Errorf("%w: poll options require mx ask", ipc.ErrBadRequest)
+	}
 	if req.Action == "inbox" && req.Wait {
 		return o.mxWaitInbox(ctx, req)
 	}
 	if req.Action == "ask" {
+		options, err := ipc.NormalizeMXAskOptions(req.Options)
+		if err != nil {
+			return nil, err
+		}
+		req.Options = options
 		if req.Timeout < 0 {
 			return nil, fmt.Errorf("%w: timeout must be positive", ipc.ErrBadRequest)
 		}
@@ -190,13 +199,43 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	}
 	select {
 	case <-ctx.Done():
+		if waiter.poll {
+			return o.finishTimedOutMXPoll(ctx, waiter)
+		}
 		return nil, ctx.Err()
 	case answer, ok := <-waiter.answer:
 		if !ok {
-			return nil, fmt.Errorf("%w: Matrix connection closed", ipc.ErrNotFound)
+			return nil, fmt.Errorf("%w: Matrix question closed", ipc.ErrNotFound)
 		}
 		return &ipc.MXResponse{Answer: answer}, nil
 	}
+}
+
+func (o *Orchestrator) finishTimedOutMXPoll(ctx context.Context, waiter *mxWaiter) (*ipc.MXResponse, error) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := o.lockMX(saveCtx); err != nil {
+		return nil, err
+	}
+	defer o.unlockMX()
+	// An answer may have been committed while the IPC deadline was firing.
+	select {
+	case answer, ok := <-waiter.answer:
+		if ok {
+			return &ipc.MXResponse{Answer: answer}, nil
+		}
+	default:
+	}
+	reason := "the question timed out"
+	if !waiter.expiresAt.IsZero() && !time.Now().Before(waiter.expiresAt) {
+		reason = "the connection expired"
+	} else if errors.Is(ctx.Err(), context.Canceled) {
+		reason = "the question was canceled"
+	}
+	if err := o.closePoll(saveCtx, waiter.eventID, reason); err != nil {
+		return nil, err
+	}
+	return nil, ctx.Err()
 }
 
 // MXWatch streams unread standalone Matrix messages as they arrive.
@@ -437,6 +476,63 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		return resp, nil, o.mxClose(ctx, c, "🔒")
 	}
 
+	poll := req.Action == "ask" && len(req.Options) > 0
+	var eventID string
+	if poll {
+		eventID, err = o.postPoll(ctx, store.MXPrompt{
+			ThreadID: c.ThreadID, ScopeKind: "mx", ScopeID: c.ID,
+			Question: req.Message, Options: req.Options,
+		}, mxRef, o.primaryMentionUsers())
+	} else {
+		eventID, err = o.sendMXMessage(ctx, c, req)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Finish local bookkeeping once Matrix has accepted the message.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if !poll {
+		if err := o.store.SaveMatrixRef(saveCtx, roomID, eventID, mxRef, c.ID); err != nil {
+			return nil, nil, err
+		}
+	}
+	if req.Action == "done" && c.ID != "" {
+		return resp, nil, o.mxClose(saveCtx, c, "✅")
+	}
+	if req.Action != "ask" {
+		return resp, nil, nil
+	}
+	if c.ID != "" {
+		if !poll {
+			err = o.closeScopePoll(saveCtx, "mx", c.ID, "a new question was asked")
+		}
+		if err == nil {
+			// Plaintext asks can still use distinct explicit reply targets.
+			o.closeMXWaiters(c.ID, !poll)
+			err = o.store.UpdateMXConnectionStatus(saveCtx, c.ID, store.MXStatusUpdate{State: "waiting"})
+		}
+		if err == nil {
+			var targets []string
+			targets, err = o.store.FinishMXProcessing(saveCtx, c.ID)
+			for _, target := range targets {
+				o.reconcileReaction(saveCtx, target)
+			}
+		}
+		if err != nil {
+			if poll {
+				err = errors.Join(err, o.closePoll(saveCtx, eventID, "the question could not be set up"))
+			}
+			return nil, nil, err
+		}
+	}
+	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, expiresAt: c.ExpiresAt, ctx: ctx, poll: poll, answer: make(chan string, 1)}
+	o.mxWaiters.Store(eventID, waiter)
+	return nil, waiter, nil
+}
+
+func (o *Orchestrator) sendMXMessage(ctx context.Context, c store.MXConnection, req ipc.MXRequest) (string, error) {
 	plain, htmlBody := req.Message, matrix.RenderMarkdownHTML(req.Message)
 	var mentions []string
 	if req.Action == "ask" || req.Action == "done" {
@@ -456,42 +552,12 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		htmlBody += "<p><em>" + matrix.EscapeHTML(hint) + "</em></p>"
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	eventID, err := o.matrix.SendInThreadMention(sendCtx, c.ThreadID, "", plain, htmlBody, mentions)
-	cancel()
-	if err != nil {
-		return nil, nil, err
-	}
-	if eventID == "" {
-		return nil, nil, errors.New("Matrix returned no event ID")
-	}
-
-	// Finish local bookkeeping once Matrix has accepted the message.
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := o.store.SaveMatrixRef(saveCtx, roomID, eventID, mxRef, c.ID); err != nil {
-		return nil, nil, err
+	eventID, err := o.matrix.SendInThreadMention(sendCtx, c.ThreadID, "", plain, htmlBody, mentions)
+	if err == nil && eventID == "" {
+		err = errors.New("Matrix returned no event ID")
 	}
-	if req.Action == "done" && c.ID != "" {
-		return resp, nil, o.mxClose(saveCtx, c, "✅")
-	}
-	if req.Action != "ask" {
-		return resp, nil, nil
-	}
-	if c.ID != "" {
-		if err := o.store.UpdateMXConnectionStatus(saveCtx, c.ID, store.MXStatusUpdate{State: "waiting"}); err != nil {
-			return nil, nil, err
-		}
-		targets, err := o.store.FinishMXProcessing(saveCtx, c.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, target := range targets {
-			o.reconcileReaction(saveCtx, target)
-		}
-	}
-	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, expiresAt: c.ExpiresAt, ctx: ctx, answer: make(chan string, 1)}
-	o.mxWaiters.Store(eventID, waiter)
-	return nil, waiter, nil
+	return eventID, err
 }
 
 func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.MXResponse, error) {
@@ -609,17 +675,21 @@ func (o *Orchestrator) mxClose(ctx context.Context, c store.MXConnection, emoji 
 	for _, target := range targets {
 		o.reconcileReaction(ctx, target)
 	}
-	id := c.ID
+	o.closeMXWaiters(c.ID, false)
+	o.notifyMXSubscribers(c.ID)
+	o.schedulePollEnds()
+	return nil
+}
+
+func (o *Orchestrator) closeMXWaiters(id string, pollsOnly bool) {
 	o.mxWaiters.Range(func(eventID, value any) bool {
 		waiter := value.(*mxWaiter)
-		if waiter.connectionID == id {
+		if waiter.connectionID == id && (!pollsOnly || waiter.poll) {
 			close(waiter.answer)
 			o.mxWaiters.Delete(eventID)
 		}
 		return true
 	})
-	o.notifyMXSubscribers(id)
-	return nil
 }
 
 // routeMX claims independent conversations before the task command dispatcher.
@@ -737,7 +807,23 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	if strings.TrimSpace(msg.Body) == "" {
 		return reject("❌", "Please send a text message.")
 	}
+	if p, err := o.store.FindMXPromptByAnswerEvent(ctx, roomID, msg.EventID); err == nil {
+		return true, root, "", "", o.replayPollAnswer(ctx, p, msg.EventID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return true, root, "", "", err
+	}
 	if w := o.matchMXWaiter(c.ID, root, msg); w != nil {
+		if w.poll {
+			p, err := o.store.GetMXPrompt(ctx, w.eventID)
+			if err != nil {
+				return true, root, "", "", err
+			}
+			claimed, err := o.acceptPollAnswer(ctx, p, msg.Body, msg.EventID, w)
+			if err != nil || claimed {
+				return true, root, "", "", err
+			}
+			return reject("❌", "This question has already been answered or timed out.")
+		}
 		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Sender, "")
 		if claimed {
 			if c.ID != "" {
@@ -750,6 +836,15 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 			return true, "", "", "", err
 		}
 		return true, "", "", "", err
+	}
+	if c.ID != "" && msg.ReplyToEventID != "" && !msg.ReplyIsFallback {
+		p, err := o.store.GetMXPrompt(ctx, msg.ReplyToEventID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return true, root, "", "", err
+		}
+		if p != nil && p.RoomID == roomID && p.ScopeKind == "mx" && p.ScopeID == c.ID {
+			return reject("❌", "This question has already been answered or timed out.")
+		}
 	}
 	if c.ID == "" {
 		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, "", msg.Sender, "")
@@ -773,22 +868,31 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	return true, root, "", "", nil
 }
 
+func (o *Orchestrator) activeMXWaiter(eventID string) *mxWaiter {
+	value, ok := o.mxWaiters.Load(eventID)
+	if !ok {
+		return nil
+	}
+	waiter := value.(*mxWaiter)
+	if waiter.ctx.Err() != nil || (!waiter.expiresAt.IsZero() && !time.Now().Before(waiter.expiresAt)) {
+		return nil
+	}
+	return waiter
+}
+
 func (o *Orchestrator) matchMXWaiter(connectionID, root string, msg matrix.IncomingMessage) *mxWaiter {
 	// 1. Exact match by explicit reply target (or thread root for one-off asks).
 	if msg.ReplyToEventID != "" {
-		if value, ok := o.mxWaiters.Load(msg.ReplyToEventID); ok {
-			w := value.(*mxWaiter)
-			if w.connectionID == connectionID && w.ctx.Err() == nil {
-				return w
-			}
+		if w := o.activeMXWaiter(msg.ReplyToEventID); w != nil && w.connectionID == connectionID {
+			return w
 		}
 	}
 	if connectionID == "" && msg.ThreadRootID != "" {
-		if value, ok := o.mxWaiters.Load(msg.ThreadRootID); ok {
-			w := value.(*mxWaiter)
-			if w.connectionID == "" && w.ctx.Err() == nil {
-				return w
+		if w := o.activeMXWaiter(msg.ThreadRootID); w != nil && w.connectionID == "" {
+			if w.poll && msg.ReplyToEventID != "" && !msg.ReplyIsFallback && msg.ReplyToEventID != root {
+				return nil
 			}
+			return w
 		}
 	}
 	// 2. Inside a connected thread, a plain thread reply (or fallback reply / root reply)
@@ -803,7 +907,7 @@ func (o *Orchestrator) matchMXWaiter(connectionID, root string, msg matrix.Incom
 	count := 0
 	o.mxWaiters.Range(func(_, value any) bool {
 		w := value.(*mxWaiter)
-		if w.connectionID == connectionID && w.ctx.Err() == nil {
+		if w.connectionID == connectionID && o.activeMXWaiter(w.eventID) != nil {
 			sole = w
 			count++
 			return count <= 1

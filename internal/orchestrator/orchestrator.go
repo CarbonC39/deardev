@@ -47,6 +47,7 @@ type Orchestrator struct {
 	threadMu   sync.Mutex // Serializes creation of a task's Matrix root.
 	cloneMu    sync.Mutex // Serializes publishing workspace clones.
 	pollMu     sync.Mutex
+	pollEndMu  sync.Mutex
 	mxGate     chan struct{}
 	mxWaiters  sync.Map // Matrix question event ID to *mxWaiter.
 	mxSubMu    sync.Mutex
@@ -176,6 +177,10 @@ func (o *Orchestrator) run(ctx context.Context) error {
 		return err
 	}
 
+	if err := o.recoverPendingPolls(ctx); err != nil {
+		return fmt.Errorf("recover Matrix polls: %w", err)
+	}
+
 	ipcSrv := ipc.NewServer(o.cfg.SocketPath, o)
 	if err := ipcSrv.Start(ctx); err != nil {
 		o.wg.Wait()
@@ -213,6 +218,9 @@ func (o *Orchestrator) run(ctx context.Context) error {
 				o.power.TickWhenIdle(ctx)
 				if err := o.recoverPendingReactions(ctx); err != nil {
 					o.logger.Print(err)
+				}
+				if err := o.sendPendingPollEnds(ctx); err != nil {
+					o.logger.Printf("retry Matrix poll closures: %v", err)
 				}
 			}
 		}

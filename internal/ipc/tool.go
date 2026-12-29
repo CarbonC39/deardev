@@ -18,9 +18,10 @@ type ToolAuth struct {
 
 // ToolMXMessageRequest carries Markdown in the field appropriate to send, ask, or done.
 type ToolMXMessageRequest struct {
-	Message  string `json:"message,omitempty"`
-	Question string `json:"question,omitempty"`
-	Summary  string `json:"summary,omitempty"`
+	Message  string   `json:"message,omitempty"`
+	Question string   `json:"question,omitempty"`
+	Summary  string   `json:"summary,omitempty"`
+	Options  []string `json:"options,omitempty"`
 }
 
 // ToolFJExecRequest supplies arguments to the configured fj binary.

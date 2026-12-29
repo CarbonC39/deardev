@@ -217,7 +217,7 @@ CREATE TABLE IF NOT EXISTS kv (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema + matrixRefsSchema + mxSchema + reactionSchema); err != nil {
+	if _, err := s.db.Exec(schema + matrixRefsSchema + mxSchema + reactionSchema + mxPromptsSchema); err != nil {
 		return err
 	}
 	if err := s.addTaskColumns(); err != nil {
@@ -733,14 +733,22 @@ func (s *Store) EnqueueSupplement(ctx context.Context, taskID, kind, content str
 }
 
 // EnqueueMatrixSupplement saves the message and its queued reaction together.
-// A zero ID indicates a replay of an already recorded Matrix event.
+// A zero ID indicates a replay. An unfinished poll delivery can reuse its
+// pending supplement ID to resume a task after an interrupted handoff.
 func (s *Store) EnqueueMatrixSupplement(ctx context.Context, taskID, kind, content, roomID, eventID string) (int64, error) {
 	var id int64
 	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `INSERT INTO supplements (task_id,kind,content,source_event_id,created_at)
 VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`, taskID, kind, content, eventID, reactionTime()).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			err = tx.QueryRowContext(ctx, `SELECT id FROM supplements WHERE task_id=? AND source_event_id=? AND consumed=0
+				AND EXISTS (SELECT 1 FROM mx_prompts WHERE room_id=? AND answer_event_id=?
+					AND scope_kind='task' AND scope_id=? AND status='answered' AND delivery_status='')`,
+				taskID, eventID, roomID, eventID, taskID).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
 		}
 		if err != nil {
 			return err
@@ -750,6 +758,14 @@ VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`, taskID, kind, content, 
 		})
 	})
 	return id, err
+}
+
+// HasMatrixSupplement detects a committed enqueue before retrying a poll answer.
+func (s *Store) HasMatrixSupplement(ctx context.Context, taskID, eventID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM supplements WHERE task_id=? AND source_event_id=?)`,
+		taskID, eventID).Scan(&exists)
+	return exists, err
 }
 
 // PopPendingSupplements atomically consumes and returns all pending supplements for taskID ordered by id ASC.

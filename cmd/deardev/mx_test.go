@@ -61,7 +61,7 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 	if !strings.Contains(stderr, "mode: inbox") {
 		t.Fatalf("connect stderr %q, expected inbox mode hint", stderr)
 	}
-	if want := (ipc.MXRequest{Action: "connect", Agent: "standalone"}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "connect", Agent: "standalone"}); !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("default connect req %+v, want %+v", got[0], want)
 	}
 
@@ -101,7 +101,7 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 		Directory:  cwd,
 		Message:    "Investigating auth",
 	}
-	if got[2] != wantCodex {
+	if !reflect.DeepEqual(got[2], wantCodex) {
 		t.Fatalf("codex connect req %+v, want %+v", got[2], wantCodex)
 	}
 }
@@ -133,7 +133,7 @@ func TestMXInboxAndDisconnectConnectionResolution(t *testing.T) {
 	if out != "first\nsecond\n" {
 		t.Fatalf("inbox stdout %q", out)
 	}
-	if want := (ipc.MXRequest{Action: "inbox", ConnectionID: "env-conn"}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "inbox", ConnectionID: "env-conn"}); !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("inbox req %+v, want %+v", got[0], want)
 	}
 
@@ -145,7 +145,7 @@ func TestMXInboxAndDisconnectConnectionResolution(t *testing.T) {
 	if out != "" {
 		t.Fatalf("empty inbox stdout %q, want empty", out)
 	}
-	if want := (ipc.MXRequest{Action: "inbox", ConnectionID: "flag-conn"}); got[1] != want {
+	if want := (ipc.MXRequest{Action: "inbox", ConnectionID: "flag-conn"}); !reflect.DeepEqual(got[1], want) {
 		t.Fatalf("override inbox req %+v, want %+v", got[1], want)
 	}
 
@@ -167,7 +167,7 @@ func TestMXInboxAndDisconnectConnectionResolution(t *testing.T) {
 	if err != nil || out != "" {
 		t.Fatalf("disconnect stdout %q err %v", out, err)
 	}
-	if want := (ipc.MXRequest{Action: "disconnect", ConnectionID: "env-conn"}); got[3] != want {
+	if want := (ipc.MXRequest{Action: "disconnect", ConnectionID: "env-conn"}); !reflect.DeepEqual(got[3], want) {
 		t.Fatalf("disconnect req %+v, want %+v", got[3], want)
 	}
 
@@ -200,7 +200,7 @@ func TestMXStandaloneSendAskDone(t *testing.T) {
 	if err != nil || out != "" {
 		t.Fatalf("send stdout %q err %v", out, err)
 	}
-	if want := (ipc.MXRequest{Action: "send", Message: "line 1\n"}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "send", Message: "line 1\n"}); !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("send req %+v, want %+v", got[0], want)
 	}
 
@@ -213,7 +213,7 @@ func TestMXStandaloneSendAskDone(t *testing.T) {
 	if out != "ship it\n" || stderr != "" {
 		t.Fatalf("ask stdout %q stderr %q", out, stderr)
 	}
-	if want := (ipc.MXRequest{Action: "ask", Message: "Ready?", Timeout: 30 * time.Minute}); got[1] != want {
+	if want := (ipc.MXRequest{Action: "ask", Message: "Ready?", Timeout: 30 * time.Minute}); !reflect.DeepEqual(got[1], want) {
 		t.Fatalf("ask req %+v, want %+v", got[1], want)
 	}
 
@@ -256,7 +256,7 @@ func TestMXStandaloneSendAskDone(t *testing.T) {
 	if err != nil || out != "" {
 		t.Fatalf("done stdout %q err %v", out, err)
 	}
-	if want := (ipc.MXRequest{Action: "done", ConnectionID: "conn-9", Message: "all done"}); got[len(got)-1] != want {
+	if want := (ipc.MXRequest{Action: "done", ConnectionID: "conn-9", Message: "all done"}); !reflect.DeepEqual(got[len(got)-1], want) {
 		t.Fatalf("done req %+v, want %+v", got[len(got)-1], want)
 	}
 }
@@ -359,7 +359,7 @@ func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
 	if out != "line1\nline2\n---\nsecond\n" {
 		t.Fatalf("multiline inbox stdout = %q", out)
 	}
-	if want := (ipc.MXRequest{Action: "inbox", SessionKey: "agy:conv-99", AutoSessionKey: true, Peek: true, AfterSeq: 1}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "inbox", SessionKey: "agy:conv-99", AutoSessionKey: true, Peek: true, AfterSeq: 1}); !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("peek req = %+v, want %+v", got[0], want)
 	}
 
@@ -416,7 +416,7 @@ func TestMXInboxPeekAckWaitAndWatchCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &m2); err != nil || m2.Seq != 6 || m2.Body != "pong" {
 		t.Fatalf("line 2 = %q err=%v", lines[1], err)
 	}
-	if want := (ipc.MXRequest{Action: "watch", SessionKey: "agy:conv-99", AutoSessionKey: true, AfterSeq: 4, AutoAck: true, Timeout: 5 * time.Second}); watchReq != want {
+	if want := (ipc.MXRequest{Action: "watch", SessionKey: "agy:conv-99", AutoSessionKey: true, AfterSeq: 4, AutoAck: true, Timeout: 5 * time.Second}); !reflect.DeepEqual(watchReq, want) {
 		t.Fatalf("watch req = %+v, want %+v", watchReq, want)
 	}
 }
@@ -479,7 +479,7 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		!strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @bob:test]\nSecond") || hookOut.TerminationBehavior != "" {
 		t.Fatalf("unexpected PreInvocation output: %+v", hookOut)
 	}
-	if got[1] != (ipc.MXRequest{Action: "status", SessionKey: "agy:conv-1", State: "running", Agent: "agy", PID: os.Getppid()}) ||
+	if !reflect.DeepEqual(got[1], ipc.MXRequest{Action: "status", SessionKey: "agy:conv-1", State: "running", Agent: "agy", PID: os.Getppid()}) ||
 		got[2].SessionKey != "agy:conv-1" || !got[2].Peek || !got[3].Ack || got[3].AckSeq != 11 || got[3].ConnectionID != "c-agy" {
 		t.Fatalf("hook IPC calls = %+v", got[1:])
 	}
@@ -580,13 +580,13 @@ func TestMXStatusCLI(t *testing.T) {
 	if err != nil || !strings.Contains(out, "c1 pi [idle]") || strings.Contains(out, "private-token") {
 		t.Fatalf("status output %q, err %v", out, err)
 	}
-	if want := (ipc.MXRequest{Action: "status", ConnectionID: "private-token"}); got[0] != want {
+	if want := (ipc.MXRequest{Action: "status", ConnectionID: "private-token"}); !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("query = %+v, want %+v", got[0], want)
 	}
 	out, _, err = runCLI("", "mx", "status", "--session-key", "pi:private", "--agent", "pi",
 		"--state", "idle", "--detail", "", "--pid", "42", "--up-to-seq", "10", "--json")
 	if want := (ipc.MXRequest{Action: "status", SessionKey: "pi:private", Agent: "pi", State: "idle",
-		DetailSet: true, PID: 42, UpToSeq: 10}); err != nil || len(got) != 2 || got[1] != want {
+		DetailSet: true, PID: 42, UpToSeq: 10}); err != nil || len(got) != 2 || !reflect.DeepEqual(got[1], want) {
 		t.Fatalf("report = %+v, err %v", got, err)
 	}
 	var resp ipc.MXResponse
@@ -620,7 +620,54 @@ func TestAgyIdleOnlyAfterEmptyInbox(t *testing.T) {
 	})
 	out, _, err := runCLI(`{"conversationId":"one","hookEventName":"PostInvocation"}`, "mx", "hook", "agy")
 	want := ipc.MXRequest{Action: "status", Agent: "agy", SessionKey: "agy:one", PID: os.Getppid(), State: "idle"}
-	if err != nil || out != "{}\n" || len(calls) != 2 || !calls[0].Peek || calls[1] != want {
+	if err != nil || out != "{}\n" || len(calls) != 2 || !calls[0].Peek || !reflect.DeepEqual(calls[1], want) {
 		t.Fatalf("empty PostInvocation output %q err %v, calls %+v", out, err, calls)
+	}
+}
+
+func TestMXAskPollOptions(t *testing.T) {
+	clearMXTaskEnv(t)
+	var called bool
+	stubMX(t, func(_ context.Context, _ *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
+		called = true
+		if req.Action != "ask" || req.Message != "Which release?" || !reflect.DeepEqual(req.Options, []string{"Alpha, beta", "Stable"}) {
+			t.Fatalf("unexpected poll request %+v", req)
+		}
+		return &ipc.MXResponse{Answer: "Stable"}, nil
+	})
+	out, _, err := runCLI("", "mx", "ask", "-o", " Alpha, beta ", "Which release?", "--option", "Stable")
+	if err != nil || !called || out != "Stable\n" {
+		t.Fatalf("poll ask stdout = %q, called = %t, err = %v", out, called, err)
+	}
+	for _, args := range [][]string{
+		{"mx", "ask", "Only one", "-o", "one"},
+		{"mx", "ask", "Blank", "-o", "one", "-o", "  "},
+		{"mx", "ask", "Multiple", "--multi", "-o", "one", "-o", "two"},
+		{"mx", "send", "Options unavailable", "-o", "one"},
+	} {
+		called = false
+		if _, _, err := runCLI("", args...); err == nil || called {
+			t.Errorf("invalid invocation %v, called = %t, err = %v", args, called, err)
+		}
+	}
+}
+
+func TestMXAskPollOptionsManaged(t *testing.T) {
+	clearMXTaskEnv(t)
+	socket, calls := agentSocket(t)
+	t.Setenv("DEARDEV_SOCKET", socket)
+	t.Setenv("DEARDEV_TASK_ID", "task-id")
+	t.Setenv("DEARDEV_TASK_TOKEN", "task-token")
+	stubMX(t, func(context.Context, *ipc.Client, ipc.MXRequest) (*ipc.MXResponse, error) {
+		t.Fatal("managed ask used standalone IPC")
+		return nil, nil
+	})
+	if _, _, err := runCLI("Pick **one**.", "mx", "ask", "--option", " one ", "-o", "two", "-"); err != nil {
+		t.Fatal(err)
+	}
+	req, call := getCLIRequest[ipc.ToolMXMessageRequest](t, calls, "/tool/mx/ask")
+	if req.Message != "Pick **one**." || !reflect.DeepEqual(req.Options, []string{"one", "two"}) ||
+		call.task != "task-id" || call.token != "task-token" {
+		t.Fatalf("unexpected managed poll request %+v via %s", req, call.path)
 	}
 }

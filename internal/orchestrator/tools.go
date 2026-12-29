@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"craft.lomia.uk/CarbonC/deardev/internal/childenv"
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
@@ -44,15 +45,15 @@ func (o *Orchestrator) authorizeTool(ctx context.Context, auth ipc.ToolAuth) (co
 }
 
 func (o *Orchestrator) ToolMXSend(ctx context.Context, auth ipc.ToolAuth, req ipc.ToolMXMessageRequest) (*ipc.ActionResponse, error) {
-	return o.toolMatrix(ctx, auth, "send", req.Message)
+	return o.toolMatrix(ctx, auth, "send", req.Message, req.Options)
 }
 
 func (o *Orchestrator) ToolMXAsk(ctx context.Context, auth ipc.ToolAuth, req ipc.ToolMXMessageRequest) (*ipc.ActionResponse, error) {
-	return o.toolMatrix(ctx, auth, "ask", messageField(req.Question, req.Message))
+	return o.toolMatrix(ctx, auth, "ask", messageField(req.Question, req.Message), req.Options)
 }
 
 func (o *Orchestrator) ToolMXDone(ctx context.Context, auth ipc.ToolAuth, req ipc.ToolMXMessageRequest) (*ipc.ActionResponse, error) {
-	return o.toolMatrix(ctx, auth, "done", messageField(req.Summary, req.Message))
+	return o.toolMatrix(ctx, auth, "done", messageField(req.Summary, req.Message), req.Options)
 }
 
 func messageField(preferred, fallback string) string {
@@ -62,12 +63,15 @@ func messageField(preferred, fallback string) string {
 	return fallback
 }
 
-func (o *Orchestrator) toolMatrix(ctx context.Context, auth ipc.ToolAuth, kind, message string) (*ipc.ActionResponse, error) {
+func (o *Orchestrator) toolMatrix(ctx context.Context, auth ipc.ToolAuth, kind, message string, options []string) (*ipc.ActionResponse, error) {
 	ctx, t, ex, finish, err := o.authorizeTool(ctx, auth)
 	if err != nil {
 		return nil, err
 	}
 	defer finish()
+	if kind != "ask" && len(options) != 0 {
+		return nil, fmt.Errorf("%w: poll options require mx ask", ipc.ErrBadRequest)
+	}
 	if strings.TrimSpace(message) == "" {
 		return nil, fmt.Errorf("%w: message cannot be empty", ipc.ErrBadRequest)
 	}
@@ -92,6 +96,30 @@ func (o *Orchestrator) toolMatrix(ctx context.Context, auth ipc.ToolAuth, kind, 
 		}
 		mentions = o.primaryMentionUsers()
 	}
+	if kind == "ask" {
+		options, err = ipc.NormalizeMXAskOptions(options)
+		if err != nil {
+			return nil, err
+		}
+		if err := o.lockMX(ctx); err != nil {
+			return nil, err
+		}
+		defer o.unlockMX()
+		if len(options) != 0 {
+			if err := o.ensureTaskThread(ctx, t); err != nil {
+				return nil, err
+			}
+			if _, err := o.postPoll(ctx, store.MXPrompt{
+				ThreadID: t.MatrixThreadID, ScopeKind: "task", ScopeID: t.ID,
+				Question: message, Options: options,
+			}, "task", mentions); err != nil {
+				return nil, err
+			}
+			o.tracker.markAsked(ex, message)
+			return &ipc.ActionResponse{OK: true, TaskID: t.ID}, nil
+		}
+	}
+
 	var plain, html string
 	switch kind {
 	case "ask":
@@ -108,6 +136,11 @@ func (o *Orchestrator) toolMatrix(ctx context.Context, auth ipc.ToolAuth, kind, 
 	}
 	switch kind {
 	case "ask":
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := o.closeScopePoll(saveCtx, "task", t.ID, "a new question was asked"); err != nil {
+			return nil, err
+		}
 		o.tracker.markAsked(ex, message)
 	case "done":
 		o.tracker.markDoneSent(ex)

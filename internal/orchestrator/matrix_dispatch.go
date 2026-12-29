@@ -3,11 +3,13 @@ package orchestrator
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/forgejo"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
@@ -56,6 +58,11 @@ func (o *Orchestrator) runMatrixLoop(ctx context.Context) {
 			o.logger.Printf("matrix whoami failed (retry %d): %v", attempt+1, err)
 		} else {
 			o.logger.Printf("matrix connected as %s", userID)
+			if config.BoolVal(o.cfg.Matrix.RegisterCommands, true) {
+				if err := o.registerMatrixCommands(ctx, userID); err != nil {
+					o.logger.Printf("Matrix command registration failed: %v", err)
+				}
+			}
 		}
 
 		since, _, err := o.store.GetKV(ctx, kvMatrixNextBatch)
@@ -106,6 +113,9 @@ func (o *Orchestrator) HandleMatrixMessage(ctx context.Context, msg matrix.Incom
 }
 
 func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.IncomingMessage) error {
+	if msg.PollVote != nil {
+		return o.handlePollVote(ctx, msg)
+	}
 	if handled, err := o.routeMX(ctx, msg); handled || err != nil {
 		return err
 	}
@@ -161,6 +171,9 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 			reply("Message arrived while deardev was offline and was not delivered; please resend if still needed.", "")
 			return nil
 		}
+		if handled, err := o.handleTaskPollText(ctx, task, msg); handled || err != nil {
+			return err
+		}
 		if _, err := o.AppendTask(withMatrixSource(ctx, msg.EventID), task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
 			reportError(err)
 		}
@@ -170,12 +183,15 @@ func (o *Orchestrator) handleMatrixMessage(ctx context.Context, msg matrix.Incom
 		if task == nil {
 			return nil
 		}
+		if handled, err := o.handleTaskPollText(ctx, task, msg); handled || err != nil {
+			return err
+		}
 		if _, err := o.AppendTask(withMatrixSource(ctx, msg.EventID), task.ID, ipc.SupplementRequest{Content: msg.Body}); err != nil {
 			reportError(err)
 		}
 		return nil
 	}
-	cmd, ok := matrix.ParseCommandInContext(msg.Body, task != nil, issue != "")
+	cmd, ok := msg.CommandInContext(task != nil, issue != "")
 	if !ok {
 		return nil
 	}
@@ -324,4 +340,35 @@ func (o *Orchestrator) react(ctx context.Context, eventID, reaction string) {
 	if _, err := o.matrix.SendReaction(ctx, eventID, reaction); err != nil {
 		o.logger.Printf("react to Matrix event %s: %v", eventID, err)
 	}
+}
+
+func (o *Orchestrator) registerMatrixCommands(ctx context.Context, userID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	key := "matrix:command_state_keys:" + o.matrix.RoomID() + ":" + userID
+	var previous []string
+	raw, found, err := o.store.GetKV(ctx, key)
+	if err != nil {
+		return err
+	}
+	if found {
+		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
+			return fmt.Errorf("decode registered Matrix command keys: %w", err)
+		}
+	}
+	var repos []string
+	for _, repo := range o.cfg.Repos {
+		repos = append(repos, repo.Name, repo.Alias)
+	}
+	registered, syncErr := o.matrix.SyncBotCommands(ctx, matrix.BotCommands(repos), previous)
+	value, err := json.Marshal(registered)
+	if err != nil {
+		return errors.Join(syncErr, err)
+	}
+	if raw != string(value) {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		err = o.store.SetKV(saveCtx, key, string(value))
+	}
+	return errors.Join(syncErr, err)
 }

@@ -482,12 +482,17 @@ func newMXCmd() *cobra.Command {
 	} {
 		var connFlag, sessionKeyFlag string
 		var timeout time.Duration
+		var options []string
 		sub := &cobra.Command{
 			Use:   tool.name + " <message... | ->",
 			Short: tool.short,
 			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				message, err := readMXMessage(cmd, args)
+				if err != nil {
+					return err
+				}
+				pollOptions, err := ipc.NormalizeMXAskOptions(options)
 				if err != nil {
 					return err
 				}
@@ -505,7 +510,7 @@ func newMXCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					resp, err := tool.send(client, cmd.Context(), agentAuth(), ipc.ToolMXMessageRequest{Message: message})
+					resp, err := tool.send(client, cmd.Context(), agentAuth(), ipc.ToolMXMessageRequest{Message: message, Options: pollOptions})
 					if err != nil {
 						return err
 					}
@@ -529,6 +534,7 @@ func newMXCmd() *cobra.Command {
 					SessionKey:     sessionKey,
 					AutoSessionKey: autoKey,
 					Message:        message,
+					Options:        pollOptions,
 				}
 				ctx := cmd.Context()
 				if tool.name == "ask" {
@@ -561,6 +567,7 @@ func newMXCmd() *cobra.Command {
 		sub.Flags().StringVar(&sessionKeyFlag, "session-key", "", "session key to resolve an active standalone connection")
 		if tool.name == "ask" {
 			sub.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "how long to wait for a reply in standalone mode")
+			sub.Flags().StringArrayVarP(&options, "option", "o", nil, "single-select poll option (repeat 2 to 20 times)")
 		}
 		mx.AddCommand(sub)
 	}

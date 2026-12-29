@@ -97,13 +97,14 @@ type DocsConfig struct {
 
 // MatrixConfig configures the Matrix bot integration.
 type MatrixConfig struct {
-	Enabled         bool     `toml:"enabled"`
-	HomeserverURL   string   `toml:"homeserver_url"`
-	AccessToken     string   `toml:"access_token"`
-	AccessTokenEnv  string   `toml:"access_token_env"`
-	AccessTokenFile string   `toml:"access_token_file"`
-	RoomID          string   `toml:"room_id"`
-	AllowedUsers    []string `toml:"allowed_users"`
+	Enabled          bool     `toml:"enabled"`
+	HomeserverURL    string   `toml:"homeserver_url"`
+	AccessToken      string   `toml:"access_token"`
+	AccessTokenEnv   string   `toml:"access_token_env"`
+	AccessTokenFile  string   `toml:"access_token_file"`
+	RoomID           string   `toml:"room_id"`
+	AllowedUsers     []string `toml:"allowed_users"`
+	RegisterCommands *bool    `toml:"register_commands"`
 }
 
 // RunnersConfig groups per-agent runner settings.
@@ -241,6 +242,7 @@ func (c *Config) applyDefaults(md toml.MetaData) {
 	}
 
 	// Matrix normalization.
+	c.Matrix.RegisterCommands = new(BoolVal(c.Matrix.RegisterCommands, true))
 	c.Matrix.HomeserverURL = strings.TrimRight(strings.TrimSpace(c.Matrix.HomeserverURL), "/")
 
 	// Power defaults.

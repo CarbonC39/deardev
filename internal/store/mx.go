@@ -318,6 +318,10 @@ state_updated_at=CASE WHEN ? THEN ? ELSE state_updated_at END WHERE id=?`,
 			emoji == "✅", emoji == "✅", emoji == "✅", reactionTime(), c.ID); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mx_prompts SET status='closed',close_reason='the connection closed',updated_at=?
+			WHERE scope_kind='mx' AND scope_id=? AND scope_id!='' AND status='open'`, reactionTime(), c.ID); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, c.ID)
 		return err
 	})

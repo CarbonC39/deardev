@@ -412,13 +412,13 @@ func TestSyncHandoffFailureKeepsPreviousCursor(t *testing.T) {
 func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 	// Plain quote without m.relates_to is ignored (not a command, reply, or thread).
 	plainQuote := event.MessageEventContent{Body: "> <@bot:example.com> previous\n\n!steer fix"}
-	if _, ok := parseIncomingEvent(&plainQuote); ok {
+	if _, ok := parseIncomingEvent(&plainQuote, ""); ok {
 		t.Fatal("plain quote without relation must be ignored")
 	}
 
 	// Unthreaded media is ignored, while threaded media reports UnsupportedReason.
 	unthreadedImg := event.MessageEventContent{MsgType: event.MsgImage, Body: "screenshot.png"}
-	if _, ok := parseIncomingEvent(&unthreadedImg); ok {
+	if _, ok := parseIncomingEvent(&unthreadedImg, ""); ok {
 		t.Fatal("unthreaded image must be ignored")
 	}
 	threadedImg := event.MessageEventContent{
@@ -426,7 +426,7 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		Body:      "screenshot.png",
 		RelatesTo: &event.RelatesTo{Type: event.RelThread, EventID: "$root"},
 	}
-	if got, ok := parseIncomingEvent(&threadedImg); !ok || got.UnsupportedReason == "" || got.ThreadRootID != "$root" {
+	if got, ok := parseIncomingEvent(&threadedImg, ""); !ok || got.UnsupportedReason == "" || got.ThreadRootID != "$root" {
 		t.Fatalf("unexpected threaded image parse: %+v ok=%v", got, ok)
 	}
 
@@ -435,7 +435,7 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		Body:      "> <@bot:example.com> prev\n> line2\n\n  !steer\n    indented\n",
 		RelatesTo: &event.RelatesTo{InReplyTo: &event.InReplyTo{EventID: "$ref"}},
 	}
-	got, ok := parseIncomingEvent(&replyCmd)
+	got, ok := parseIncomingEvent(&replyCmd, "")
 	if !ok || !got.IsCommand || got.ReplyToEventID != "$ref" || got.ThreadRootID != "" || got.Body != "  !steer\n    indented\n" {
 		t.Fatalf("unexpected replyCmd: %+v ok=%v", got, ok)
 	}
@@ -445,7 +445,7 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		Body:      "> my own quote\nfollow up",
 		RelatesTo: &event.RelatesTo{Type: event.RelThread, EventID: "$root"},
 	}
-	got, ok = parseIncomingEvent(&threadQuote)
+	got, ok = parseIncomingEvent(&threadQuote, "")
 	if !ok || got.IsCommand || got.ThreadRootID != "$root" || got.ReplyToEventID != "" || got.Body != "> my own quote\nfollow up" {
 		t.Fatalf("unexpected threadQuote: %+v ok=%v", got, ok)
 	}
@@ -455,7 +455,7 @@ func TestParseIncomingEventFallbackAndEdits(t *testing.T) {
 		Body:      "!run demo#42",
 		RelatesTo: &event.RelatesTo{Type: event.RelReplace, EventID: "$orig"},
 	}
-	if got, ok := parseIncomingEvent(&edit); !ok || got.IsCommand || got.ReplyToEventID != "$orig" || got.UnsupportedReason == "" {
+	if got, ok := parseIncomingEvent(&edit, ""); !ok || got.IsCommand || got.ReplyToEventID != "$orig" || got.UnsupportedReason == "" {
 		t.Fatalf("unexpected edit routing: %+v, %t", got, ok)
 	}
 }

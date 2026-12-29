@@ -479,7 +479,22 @@ func (o *Orchestrator) StopTask(ctx context.Context, taskID string) (*ipc.Action
 	if err != nil {
 		return nil, err
 	}
+	if o.matrix != nil {
+		if err := o.lockMX(ctx); err != nil {
+			return nil, err
+		}
+	}
 	signal, active, orphan := o.tracker.requestStop(t.ID)
+	if o.matrix != nil {
+		if active || orphan {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if err := o.closeScopePoll(saveCtx, "task", t.ID, "the task was stopped"); err != nil {
+				o.logger.Printf("close poll for stopped task %s: %v", t.ID, err)
+			}
+			cancel()
+		}
+		o.unlockMX()
+	}
 	if orphan {
 		defer o.tracker.release(t.ID)
 		t, err = o.store.GetTask(ctx, t.ID)
@@ -567,6 +582,12 @@ func (o *Orchestrator) CleanupTask(ctx context.Context, taskID string) (*ipc.Act
 	err = o.persistTerminalTaskLocked(ctx, t, false, 0, "", "🧹")
 	o.taskMu.Unlock()
 	if err != nil {
+		return nil, err
+	}
+
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := o.closeScopePoll(saveCtx, "task", t.ID, "the task was cleaned"); err != nil {
 		return nil, err
 	}
 

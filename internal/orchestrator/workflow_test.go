@@ -67,10 +67,11 @@ func workflowOrchestrator(t *testing.T, cfg *config.Config, fj *forgejo.Client, 
 }
 
 type matrixEvent struct {
-	ID       string
-	Body     string `json:"body"`
-	HTML     string `json:"formatted_body"`
-	Mentions struct {
+	ID           string
+	PollFallback string `json:"org.matrix.msc1767.text"`
+	Body         string `json:"body"`
+	HTML         string `json:"formatted_body"`
+	Mentions     struct {
 		UserIDs []string `json:"user_ids"`
 	} `json:"m.mentions"`
 	Rel struct {

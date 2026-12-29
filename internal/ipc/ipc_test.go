@@ -389,7 +389,7 @@ func TestToolGatewayRoundTrip(t *testing.T) {
 	assertToolRoundTrip(t, ctx, h, "mx/send", auth, c.ToolMXSend,
 		ToolMXMessageRequest{Message: "**sent**"}, &ActionResponse{OK: true, Message: "sent"})
 	assertToolRoundTrip(t, ctx, h, "mx/ask", auth, c.ToolMXAsk,
-		ToolMXMessageRequest{Question: "Which branch?"}, &ActionResponse{OK: true, Message: "asked"})
+		ToolMXMessageRequest{Question: "Which branch?", Options: []string{"main", "release"}}, &ActionResponse{OK: true, Message: "asked"})
 	assertToolRoundTrip(t, ctx, h, "mx/done", auth, c.ToolMXDone,
 		ToolMXMessageRequest{Summary: "Fixed tests"}, &ActionResponse{OK: true, Message: "done"})
 	assertToolRoundTrip(t, ctx, h, "fj/exec", auth, c.ToolFJExec,
@@ -431,7 +431,7 @@ func assertToolRoundTrip[Request, Response any](t *testing.T, ctx context.Contex
 func TestToolGatewayHTTPContract(t *testing.T) {
 	h := &mockHandler{toolCalls: make(chan toolCall, 1)}
 	routes := NewServer("", h).routes()
-	req := httptest.NewRequest(http.MethodPost, "/tool/mx/ask", strings.NewReader(`{"question":"Which branch?"}`))
+	req := httptest.NewRequest(http.MethodPost, "/tool/mx/ask", strings.NewReader(`{"question":"Which branch?","options":["main","release"]}`))
 	req.Header.Set("X-Deardev-Task-Id", "task-42")
 	req.Header.Set("X-Deardev-Task-Token", "task-token")
 	w := httptest.NewRecorder()
@@ -440,7 +440,7 @@ func TestToolGatewayHTTPContract(t *testing.T) {
 		t.Fatalf("ask status = %d, body = %s", w.Code, w.Body)
 	}
 	got := <-h.toolCalls
-	if got.request != (ToolMXMessageRequest{Question: "Which branch?"}) {
+	if !reflect.DeepEqual(got.request, ToolMXMessageRequest{Question: "Which branch?", Options: []string{"main", "release"}}) {
 		t.Fatalf("ask request = %+v", got.request)
 	}
 

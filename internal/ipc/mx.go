@@ -40,6 +40,7 @@ type MXRequest struct {
 	Directory      string        `json:"directory,omitempty"`
 	Resume         bool          `json:"resume,omitempty"`
 	Message        string        `json:"message,omitempty"`
+	Options        []string      `json:"options,omitempty"`
 	Timeout        time.Duration `json:"timeout,omitempty"`
 	Peek           bool          `json:"peek,omitempty"`
 	Wait           bool          `json:"wait,omitempty"`
@@ -48,6 +49,24 @@ type MXRequest struct {
 	Exact          bool          `json:"exact,omitempty"`
 	AfterSeq       int64         `json:"after_seq,omitempty"`
 	AutoAck        bool          `json:"auto_ack,omitempty"`
+}
+
+// NormalizeMXAskOptions validates a single-select poll's labels.
+func NormalizeMXAskOptions(options []string) ([]string, error) {
+	if len(options) == 0 {
+		return nil, nil
+	}
+	if len(options) < 2 || len(options) > 20 {
+		return nil, fmt.Errorf("%w: a Matrix poll requires 2 to 20 options", ErrBadRequest)
+	}
+	normalized := make([]string, len(options))
+	for i, label := range options {
+		normalized[i] = strings.TrimSpace(label)
+		if normalized[i] == "" {
+			return nil, fmt.Errorf("%w: poll option %d cannot be blank", ErrBadRequest, i+1)
+		}
+	}
+	return normalized, nil
 }
 
 // MXAgentForSessionKey identifies the driver for a conventional session key.

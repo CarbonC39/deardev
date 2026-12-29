@@ -55,6 +55,8 @@ access_token_env = "MATRIX_ACCESS_TOKEN"
 # Use a dedicated unencrypted private room for Matrix threads and ops commands.
 room_id = "!yourRoomId:matrix.example.com"
 allowed_users = ["@you:matrix.example.com"]
+# Publish Matrix command descriptions for clients that support in-room commands.
+register_commands = true
 
 # Runner driver configurations (`[runners.<driver>]`, backed by the driver registry).
 # Every registered driver supports `bin` (validated by `deardev doctor`) and `extra_args = []`.

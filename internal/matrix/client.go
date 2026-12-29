@@ -39,7 +39,9 @@ type IncomingMessage struct {
 	ReplyIsFallback   bool
 	ReplyToEventID    string
 	ThreadRootID      string // m.thread root event ID if inside a thread
-	IsCommand         bool   // first non-empty line starts with '!'
+	IsCommand         bool
+	StructuredCommand *Command
+	PollVote          *PollVote
 	Stale             bool   // eligible only for conversation routing
 	UnsupportedReason string // non-empty for unsupported threaded media/attachments
 	Timestamp         time.Time
@@ -58,6 +60,8 @@ type Client struct {
 	mu         sync.RWMutex
 	cli        *mautrix.Client
 	selfUserID id.UserID
+
+	commandsForbidden sync.Once
 
 	seenMu    sync.Mutex
 	seenSet   map[id.EventID]struct{}
@@ -314,7 +318,7 @@ func (c *Client) roomSyncFilter() *mautrix.Filter {
 		Room: &mautrix.RoomFilter{
 			Rooms: []id.RoomID{c.roomID},
 			Timeline: &mautrix.FilterPart{
-				Types: []event.Type{event.EventMessage, event.EventEncrypted},
+				Types: []event.Type{event.EventMessage, event.EventEncrypted, event.EventUnstablePollResponse},
 			},
 			State: &mautrix.FilterPart{
 				NotTypes: []event.Type{event.NewEventType("*")},
@@ -412,34 +416,24 @@ func (c *Client) runSyncLoop(
 		filterID = resp.FilterID
 	}
 
-	// Cold start: advance past existing room history without dispatching old messages.
-	if sinceToken == "" {
-		resp, err := cli.SyncRequest(ctx, 0, "", filterID, false, event.PresenceOffline)
-		if err != nil {
-			return fmt.Errorf("matrix initial sync: %w", err)
-		}
-		sinceToken = resp.NextBatch
-		if sinceToken != "" && onToken != nil {
-			if err := onToken(sinceToken); err != nil {
-				return err
-			}
-		}
-	}
-
-	syncStore := mautrix.NewMemorySyncStore()
-	syncStore.Filters[cli.UserID] = filterID
-	syncStore.NextBatch[cli.UserID] = sinceToken
-	cli.Store = syncStore
-
 	syncer := mautrix.NewDefaultSyncer()
 	syncer.FilterJSON = roomFilter
-	syncer.OnEventType(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
-		if evt != nil && evt.RoomID == c.roomID {
-			c.logf("warning: received encrypted Matrix event %s in %s; deardev requires an unencrypted ops room", evt.ID, evt.RoomID)
+	const structuredKey = "org.matrix.msc4391.command"
+	defaultParseErrorHandler := syncer.ParseErrorHandler
+	syncer.ParseErrorHandler = func(evt *event.Event, err error) bool {
+		if evt.Type == event.EventMessage {
+			if _, structured := evt.Content.Raw[structuredKey]; structured {
+				// Keep any parsed relation and mentions for routing a malformed
+				// invocation, but prevent partial input from executing a command.
+				evt.Content.AsMessage().MSC4391BotCommand = &event.MSC4391BotCommandInput{}
+				return true
+			}
 		}
-	})
+		return defaultParseErrorHandler(evt, err)
+	}
+
 	var handoffErr error
-	syncer.OnEventType(event.EventMessage, func(evCtx context.Context, evt *event.Event) {
+	dispatch := func(evCtx context.Context, evt *event.Event) {
 		if handoffErr != nil || onMessage == nil || evt == nil {
 			return
 		}
@@ -455,20 +449,30 @@ func (c *Client) runSyncLoop(
 		if evt.ID != "" && c.eventSeen(evt.ID) {
 			return
 		}
-		msg := evt.Content.AsMessage()
-		if msg == nil {
-			return
-		}
-		parsed, ok := parseIncomingEvent(msg)
-		if !ok {
-			return
+		var parsed IncomingMessage
+		if evt.Type == event.EventUnstablePollResponse {
+			response, ok := evt.Content.Parsed.(*event.PollResponseEventContent)
+			if !ok || response.RelatesTo.Type != event.RelReference || response.RelatesTo.EventID == "" || evt.ID == "" {
+				return
+			}
+			parsed.PollVote = &PollVote{PollEventID: string(response.RelatesTo.EventID), Answers: response.Response.Answers}
+		} else {
+			var ok bool
+			content := evt.Content.AsMessage()
+			if _, structured := evt.Content.Raw[structuredKey]; structured && content.MSC4391BotCommand == nil {
+				content.MSC4391BotCommand = &event.MSC4391BotCommandInput{}
+			}
+			parsed, ok = parseIncomingEvent(content, c.getSelfUserID())
+			if !ok {
+				return
+			}
 		}
 
 		var ts time.Time
 		if evt.Timestamp > 0 {
 			ts = time.UnixMilli(evt.Timestamp).UTC()
 			if c.staleAge > 0 && c.now().Sub(ts) > c.staleAge {
-				if !allowStaleReplies || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
+				if parsed.PollVote != nil || !allowStaleReplies || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
 					c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
 					return
 				}
@@ -483,7 +487,8 @@ func (c *Client) runSyncLoop(
 		if handoffErr == nil && evt.ID != "" {
 			c.markEventSeen(evt.ID)
 		}
-	})
+	}
+	syncer.OnEventType(event.EventUnstablePollResponse, dispatch)
 	cli.Syncer = &cursorSyncer{
 		DefaultSyncer: syncer,
 		commit: func(nextBatch, since string) error {
@@ -496,6 +501,30 @@ func (c *Client) runSyncLoop(
 			return nil
 		},
 	}
+
+	// Cold start skips historical room messages. Poll votes use a durable
+	// prompt ID, so hand them off even in the initial batch for newly posted polls.
+	if sinceToken == "" {
+		resp, err := cli.SyncRequest(ctx, 0, "", filterID, false, event.PresenceOffline)
+		if err != nil {
+			return fmt.Errorf("matrix initial sync: %w", err)
+		}
+		if err := cli.Syncer.ProcessResponse(ctx, resp, ""); err != nil {
+			return err
+		}
+		sinceToken = resp.NextBatch
+	}
+
+	syncer.OnEventType(event.EventMessage, dispatch)
+	syncer.OnEventType(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
+		if evt != nil && evt.RoomID == c.roomID {
+			c.logf("warning: received encrypted Matrix event %s in %s; deardev requires an unencrypted ops room", evt.ID, evt.RoomID)
+		}
+	})
+	syncStore := mautrix.NewMemorySyncStore()
+	syncStore.Filters[cli.UserID] = filterID
+	syncStore.NextBatch[cli.UserID] = sinceToken
+	cli.Store = syncStore
 
 	err = cli.SyncWithContext(ctx)
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
@@ -628,7 +657,22 @@ func FormatLink(href, label string) string {
 	return `<a href="` + html.EscapeString(trimmed) + `">` + html.EscapeString(label) + `</a>`
 }
 
-func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) {
+func parseIncomingEvent(msg *event.MessageEventContent, self id.UserID) (IncomingMessage, bool) {
+	if msg == nil {
+		return IncomingMessage{}, false
+	}
+	var structured *Command
+	if input := msg.MSC4391BotCommand; input != nil {
+		if self == "" || (msg.Mentions != nil && len(msg.Mentions.UserIDs) > 0 && !msg.Mentions.Has(self)) {
+			return IncomingMessage{}, false
+		}
+		cmd := parseStructuredCommand(input)
+		if commandRequiresMention(cmd.Kind) && (msg.Mentions == nil || !msg.Mentions.Has(self)) {
+			cmd = unknownCmd(cmd.Raw, "Mention this bot to use "+cmd.Raw+".")
+		}
+		structured = &cmd
+	}
+
 	body := msg.Body
 	var replyTo, threadRoot string
 
@@ -646,7 +690,7 @@ func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) 
 		}
 	}
 
-	if msg.MsgType != "" && msg.MsgType != event.MsgText {
+	if structured == nil && msg.MsgType != "" && msg.MsgType != event.MsgText {
 		if threadRoot == "" && replyTo == "" {
 			return IncomingMessage{}, false
 		}
@@ -658,17 +702,18 @@ func parseIncomingEvent(msg *event.MessageEventContent) (IncomingMessage, bool) 
 		}, true
 	}
 
-	isCmd := startsWithCommand(body)
+	isCmd := structured != nil || startsWithCommand(body)
 	if !isCmd && threadRoot == "" && replyTo == "" {
 		return IncomingMessage{}, false
 	}
 
 	return IncomingMessage{
-		Body:            body,
-		ReplyToEventID:  replyTo,
-		ReplyIsFallback: replyTo != "" && threadRoot != "" && msg.RelatesTo.IsFallingBack,
-		ThreadRootID:    threadRoot,
-		IsCommand:       isCmd,
+		Body:              body,
+		ReplyToEventID:    replyTo,
+		ReplyIsFallback:   replyTo != "" && threadRoot != "" && msg.RelatesTo.IsFallingBack,
+		ThreadRootID:      threadRoot,
+		IsCommand:         isCmd,
+		StructuredCommand: structured,
 	}, true
 }
 

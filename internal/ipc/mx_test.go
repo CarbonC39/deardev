@@ -63,3 +63,19 @@ func TestMXWatchPropagatesPostStartError(t *testing.T) {
 		t.Fatalf("seen = %+v", seen)
 	}
 }
+
+func TestNormalizeMXAskOptions(t *testing.T) {
+	options := make([]string, 21)
+	for i := range options {
+		options[i] = " Selected label "
+	}
+	got, err := NormalizeMXAskOptions(options[:20])
+	if err != nil || len(got) != 20 || got[19] != "Selected label" || options[19] != " Selected label " {
+		t.Fatalf("20 options = %v, %v", got, err)
+	}
+	for _, invalid := range [][]string{options[:1], options, {"valid", "\t"}} {
+		if _, err := NormalizeMXAskOptions(invalid); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("validation of %v = %v", invalid, err)
+		}
+	}
+}

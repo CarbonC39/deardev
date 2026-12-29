@@ -36,6 +36,15 @@ after calling this; the user's reply in the Matrix thread resumes your session.
 deardev mx ask "Should the API return 404 or 204 when the item is already deleted?"
 ```
 
+Pass 2 to 20 repeatable `-o` or `--option` flags to ask a single-select poll.
+The first vote submits the selected option immediately. A text reply can also
+answer the question. This works in managed tasks and standalone conversations,
+including one-off asks, for Codex, Pi, Agy, and OpenCode.
+
+```bash
+deardev mx ask -o "404 Not Found" -o "204 No Content" "What should the API return?"
+```
+
 Multi-line example via stdin:
 
 ```bash
@@ -97,7 +106,7 @@ auto-binds and resolves the session key automatically).
 - **`deardev mx ask <question | -> [--connection <id> | --session-key <key>] [--timeout 30m] [--json]`** —
   Works one-off without a connection ID. Waits for a reply (direct or in-thread)
   for up to `--timeout` (default `30m`); in plain mode, stdout contains **only**
-  the answer.
+  the answer. Repeat `-o` or `--option` 2 to 20 times for a single-select poll.
 - **`deardev mx done <summary | -> [--connection <id> | --session-key <key>] [--json]`** —
   Works one-off without a connection ID. Sends the completion notification and
   closes the binding when one is active.

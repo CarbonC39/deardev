@@ -22,7 +22,7 @@ func (o *Orchestrator) mxRelationRef(ctx context.Context, roomID, eventID string
 }
 
 func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConnection, msg matrix.IncomingMessage) (reaction, notice string, err error) {
-	cmd, _ := matrix.ParseCommandInContext(msg.Body, true, false)
+	cmd, _ := msg.CommandInContext(true, false)
 	switch cmd.Kind {
 	case matrix.CmdTask, matrix.CmdDisconnect, matrix.CmdShutdown:
 		if cmd.Target != "" {
