@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -297,6 +298,13 @@ func (c *Client) RedactEvent(ctx context.Context, eventID, reason string) error 
 	return nil
 }
 
+type sendTransactionKey struct{}
+
+// WithSendTransaction allows a reply to be retried after an uncertain send.
+func WithSendTransaction(ctx context.Context, transactionID string) context.Context {
+	return context.WithValue(ctx, sendTransactionKey{}, transactionID)
+}
+
 func (c *Client) send(ctx context.Context, content *event.MessageEventContent) (string, error) {
 	if c.roomID == "" {
 		return "", errors.New("matrix send: room ID is empty")
@@ -305,7 +313,8 @@ func (c *Client) send(ctx context.Context, content *event.MessageEventContent) (
 	if err != nil {
 		return "", err
 	}
-	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventMessage, content)
+	txn, _ := ctx.Value(sendTransactionKey{}).(string)
+	resp, err := cli.SendMessageEvent(ctx, c.roomID, event.EventMessage, content, mautrix.ReqSendEvent{TransactionID: txn})
 	if err != nil {
 		return "", fmt.Errorf("matrix send message: %w", err)
 	}
@@ -472,7 +481,7 @@ func (c *Client) runSyncLoop(
 		if evt.Timestamp > 0 {
 			ts = time.UnixMilli(evt.Timestamp).UTC()
 			if c.staleAge > 0 && c.now().Sub(ts) > c.staleAge {
-				if parsed.PollVote != nil || !allowStaleReplies || (parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
+				if !allowStaleReplies || (!parsed.IsCommand && parsed.PollVote == nil && parsed.ThreadRootID == "" && parsed.ReplyToEventID == "") {
 					c.logf("ignoring stale Matrix message %s from %s (%s old)", evt.ID, evt.Sender, c.now().Sub(ts).Round(time.Second))
 					return
 				}
@@ -491,6 +500,9 @@ func (c *Client) runSyncLoop(
 	syncer.OnEventType(event.EventUnstablePollResponse, dispatch)
 	cli.Syncer = &cursorSyncer{
 		DefaultSyncer: syncer,
+		backfill: func(ctx context.Context, resp *mautrix.RespSync, since string) error {
+			return c.backfillTimeline(ctx, cli, resp, since, roomFilter.Room.Timeline)
+		},
 		commit: func(nextBatch, since string) error {
 			if handoffErr != nil {
 				return handoffErr
@@ -593,14 +605,67 @@ func truncateUTF8(s string, maxBytes int, suffix string) string {
 // after the default syncer has finished calling the event handlers.
 type cursorSyncer struct {
 	*mautrix.DefaultSyncer
-	commit func(nextBatch, since string) error
+	commit   func(nextBatch, since string) error
+	backfill func(context.Context, *mautrix.RespSync, string) error
 }
 
 func (s *cursorSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, since string) error {
+	if s.backfill != nil {
+		if err := s.backfill(ctx, resp, since); err != nil {
+			return err
+		}
+	}
 	if err := s.DefaultSyncer.ProcessResponse(ctx, resp, since); err != nil {
 		return err
 	}
 	return s.commit(resp.NextBatch, since)
+}
+
+// Backward pagination starts just before the limited timeline and stops at the
+// previous sync token. Empty pages can still have a continuation token.
+func (c *Client) backfillTimeline(ctx context.Context, cli *mautrix.Client, resp *mautrix.RespSync, since string, filter *mautrix.FilterPart) error {
+	room := resp.Rooms.Join[c.roomID]
+	if since == "" || room == nil || !room.Timeline.Limited {
+		return nil
+	}
+	from := room.Timeline.PrevBatch
+	if from == "" {
+		return errors.New("limited Matrix timeline has no pagination token")
+	}
+	var history []*event.Event
+	visited := make(map[string]bool)
+	for from != since {
+		if visited[from] {
+			return errors.New("Matrix timeline pagination repeated a token")
+		}
+		visited[from] = true
+		page, err := cli.Messages(ctx, c.roomID, from, since, mautrix.DirectionBackward, filter, 100)
+		if err != nil {
+			return fmt.Errorf("backfill limited Matrix timeline: %w", err)
+		}
+		history = append(history, page.Chunk...)
+		if page.End == "" {
+			break
+		}
+		from = page.End
+	}
+	// Pagination is newest first. Prefer the /sync copy for overlapping events.
+	seen := make(map[id.EventID]bool)
+	for _, ev := range room.Timeline.Events {
+		if ev != nil && ev.ID != "" {
+			seen[ev.ID] = true
+		}
+	}
+	events := make([]*event.Event, 0, len(history)+len(room.Timeline.Events))
+	slices.Reverse(history)
+	for _, ev := range history {
+		if ev != nil && ev.ID != "" && !seen[ev.ID] {
+			events = append(events, ev)
+			seen[ev.ID] = true
+		}
+	}
+	room.Timeline.Events = append(events, room.Timeline.Events...)
+	return nil
 }
 
 // FormatMention returns plain-text and Matrix pill HTML representations of a user mention.

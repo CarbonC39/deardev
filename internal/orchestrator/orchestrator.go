@@ -42,6 +42,8 @@ type Orchestrator struct {
 	tracker           taskTracker
 	reactions         reactionCoordinator
 	runCtx            atomic.Pointer[context.Context]
+	matrixStarting    atomic.Bool
+	matrixCommandMu   sync.Mutex
 	taskMu            sync.Mutex // Serializes full task writes with PR discovery.
 	shutdownMu        sync.Mutex // Protects shutdown intents and serializes them with cancellation.
 	mxShutdownIntents map[string]mxShutdownIntent
@@ -186,6 +188,9 @@ func (o *Orchestrator) run(ctx context.Context) error {
 		return fmt.Errorf("recover Matrix polls: %w", err)
 	}
 
+	if o.matrix != nil && o.cfg.Matrix.Enabled {
+		o.matrixStarting.Store(true)
+	}
 	ipcSrv := ipc.NewServer(o.cfg.SocketPath, o)
 	if err := ipcSrv.Start(ctx); err != nil {
 		o.wg.Wait()
@@ -220,6 +225,11 @@ func (o *Orchestrator) run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if o.matrix != nil {
+					if err := o.pruneMX(ctx, time.Time{}); err != nil && ctx.Err() == nil {
+						o.logger.Printf("expire standalone Matrix connections: %v", err)
+					}
+				}
 				o.expireMXShutdownIntents(time.Now())
 				o.power.TickWhenIdle(ctx)
 				if err := o.recoverPendingReactions(ctx); err != nil {
@@ -333,6 +343,9 @@ func (o *Orchestrator) activeTaskDescriptions(ctx context.Context, excludeTaskID
 			continue
 		}
 		out = append(out, fmt.Sprintf("%s (%s)", t.ID, t.Status))
+	}
+	if o.hasActiveMXAsk("") {
+		out = append(out, "standalone Matrix question")
 	}
 	connections, err := o.activeMXWork(ctx)
 	if err != nil {

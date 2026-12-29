@@ -22,6 +22,11 @@ func Filter(ctx context.Context, env []string) []string {
 	names, _ := ctx.Value(secretsKey{}).([]string)
 	return slices.DeleteFunc(env, func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
-		return key == "FORGEJO_TOKEN" || key == "MATRIX_ACCESS_TOKEN" || slices.Contains(names, key)
+		switch key {
+		case "FORGEJO_TOKEN", "MATRIX_ACCESS_TOKEN", "DEARDEV_CONNECTION", "DEARDEV_CONNECTION_TOKEN":
+			return true
+		default:
+			return slices.Contains(names, key)
+		}
 	})
 }

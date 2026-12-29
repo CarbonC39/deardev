@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"fmt"
 	"time"
@@ -37,10 +38,12 @@ const (
 	MXQueued     = "queued"
 	MXProcessing = "processing"
 	MXDone       = "done"
+	MXFailed     = "failed"
 )
 
 type MXConnection struct {
 	ID, RoomID, ThreadID, Mode, SessionID, Directory, SessionKey string
+	ShutdownToken                                                string `json:"-"`
 	ExpiresAt                                                    time.Time
 	ShortID, UnreadCount                                         int64
 	HasProcessing                                                bool
@@ -85,6 +88,7 @@ func (s *Store) migrateMXTables() error {
 			name: "mx_connections",
 			cols: []struct{ name, def string }{
 				{"session_key", "TEXT NOT NULL DEFAULT ''"},
+				{"shutdown_token", "TEXT NOT NULL DEFAULT ''"},
 				{"short_id", "INTEGER NOT NULL DEFAULT 0"},
 				{"agent", "TEXT NOT NULL DEFAULT ''"},
 				{"title", "TEXT NOT NULL DEFAULT ''"},
@@ -132,6 +136,12 @@ func (s *Store) migrateMXTables() error {
 				if _, err := tx.Exec("ALTER TABLE " + table.name + " ADD COLUMN " + col.name + " " + col.def); err != nil {
 					return fmt.Errorf("add %s.%s column: %w", table.name, col.name, err)
 				}
+			}
+		}
+		if table.name == "mx_connections" && !existing["shutdown_token"] {
+			if _, err := tx.Exec(`UPDATE mx_connections SET agent_pid=0, agent_proc_starttime=0,
+agent_proc_uid=-1, agent_proc_comm=''`); err != nil {
+				return fmt.Errorf("reset legacy Matrix process claims: %w", err)
 			}
 		}
 	}
@@ -199,9 +209,10 @@ func (s *Store) CreateMXConnection(ctx context.Context, c MXConnection) error {
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO mx_connections
 (id,room_id,thread_id,mode,session_id,directory,session_key,expires_at,short_id,agent,title,
-agent_pid,agent_proc_starttime,agent_proc_uid,agent_proc_comm) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+agent_pid,agent_proc_starttime,agent_proc_uid,agent_proc_comm,shutdown_token,agent_state,state_updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(NULLIF(?,''),'unknown'),?)`,
 			c.ID, c.RoomID, c.ThreadID, c.Mode, c.SessionID, c.Directory, c.SessionKey, c.ExpiresAt.UnixMilli(),
-			shortID, c.Agent, c.Title, c.AgentPID, c.AgentProcStartTime, c.AgentProcUID, c.AgentProcComm); err != nil {
+			shortID, c.Agent, c.Title, c.AgentPID, c.AgentProcStartTime, c.AgentProcUID, c.AgentProcComm, c.ShutdownToken, c.AgentState, c.StateUpdatedAt); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO matrix_refs(room_id,event_id,kind,target,created_at)
@@ -228,6 +239,13 @@ func scanMXConnection(row interface{ Scan(...any) error }) (MXConnection, error)
 
 func (s *Store) GetMXConnection(ctx context.Context, roomID, id string) (MXConnection, error) {
 	return scanMXConnection(s.db.QueryRowContext(ctx, activeMXConnections+` AND id=?`, roomID, time.Now().UnixMilli(), id))
+}
+
+// VerifyMXShutdownToken checks the credential separately from routing lookups.
+func (s *Store) VerifyMXShutdownToken(ctx context.Context, id, token string) (bool, error) {
+	var stored string
+	err := s.db.QueryRowContext(ctx, `SELECT shutdown_token FROM mx_connections WHERE id=? AND closed=0`, id).Scan(&stored)
+	return stored != "" && subtle.ConstantTimeCompare([]byte(stored), []byte(token)) == 1, err
 }
 
 func (s *Store) GetMXConnectionBySessionKey(ctx context.Context, roomID, sessionKey string) (MXConnection, error) {
@@ -297,43 +315,54 @@ func (s *Store) CloseMXConnection(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection, emoji string) (targets []string, unread int64, err error) {
-	done := emoji == "✅"
+func (s *Store) CloseMXConnectionWithStatus(ctx context.Context, c MXConnection, emoji string) ([]string, int64, error) {
+	return s.CloseMXConnectionForCommand(ctx, c, emoji, "")
+}
+
+func (s *Store) CloseMXConnectionForCommand(ctx context.Context, c MXConnection, emoji, key string) (targets []string, unread int64, err error) {
 	err = s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
-		if done {
-			// Count before deletion, in the same transaction as the close.
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mx_received
-WHERE connection_id=? AND (state='queued' OR pending<>'')`, c.ID).Scan(&unread); err != nil {
-				return err
-			}
+		targets, unread, err = closeMXConnection(ctx, tx, c, emoji)
+		if err == nil && key != "" {
+			return setKV(ctx, tx, key, "closed")
 		}
-		var err error
-		targets, err = finishMXProcessing(ctx, tx, c.ID)
-		if err != nil {
-			return err
+		return err
+	})
+	return targets, unread, err
+}
+
+func closeMXConnection(ctx context.Context, tx *sql.Tx, c MXConnection, emoji string) ([]string, int64, error) {
+	targets, err := transitionMXMessages(ctx, tx, c.ID, MXFailed, "❌", `UPDATE mx_received SET state=?,pending=''
+WHERE connection_id=? AND (state='queued' OR pending<>'') RETURNING room_id,event_id`)
+	if err != nil {
+		return nil, 0, err
+	}
+	unread := int64(len(targets))
+	processing, err := finishMXProcessing(ctx, tx, c.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	targets = append(targets, processing...)
+	if c.ThreadID != "" && emoji != "" {
+		if err := setMatrixReactionDesired(ctx, tx, MatrixReaction{
+			RoomID: c.RoomID, TargetEventID: c.ThreadID, ScopeKind: "mx_root", ScopeID: c.ID, DesiredEmoji: emoji,
+		}); err != nil {
+			return nil, 0, err
 		}
-		if c.ThreadID != "" {
-			if err := setMatrixReactionDesired(ctx, tx, MatrixReaction{
-				RoomID: c.RoomID, TargetEventID: c.ThreadID, ScopeKind: "mx_root", ScopeID: c.ID, DesiredEmoji: emoji,
-			}); err != nil {
-				return err
-			}
-			targets = append(targets, c.ThreadID)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='',
+		targets = append(targets, c.ThreadID)
+	}
+	done := emoji == "✅"
+	if _, err := tx.ExecContext(ctx, `UPDATE mx_connections SET closed=1,session_id='',directory='',session_key='',shutdown_token='',
 agent_state=CASE WHEN ? THEN 'idle' ELSE agent_state END,
 state_detail=CASE WHEN ? THEN '' ELSE state_detail END,
 state_updated_at=CASE WHEN ? THEN ? ELSE state_updated_at END WHERE id=?`,
-			done, done, done, reactionTime(), c.ID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mx_prompts SET status='closed',close_reason='the connection closed',updated_at=?
-			WHERE scope_kind='mx' AND scope_id=? AND scope_id!='' AND status='open'`, reactionTime(), c.ID); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=?`, c.ID)
-		return err
-	})
+		done, done, done, reactionTime(), c.ID); err != nil {
+		return nil, 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE mx_prompts SET status='closed',close_reason='the connection closed',updated_at=?
+WHERE scope_kind='mx' AND scope_id=? AND scope_id!='' AND status='open'`, reactionTime(), c.ID); err != nil {
+		return nil, 0, err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM mx_received WHERE connection_id=? AND state<>'failed'`, c.ID)
 	return targets, unread, err
 }
 
@@ -525,46 +554,82 @@ func (s *Store) PopMXInbox(ctx context.Context, id string) ([]string, error) {
 // PruneMX deletes expired standalone connections, their inbox records, and
 // old one-off references. Connection references still identify closed threads.
 func (s *Store) PruneMX(ctx context.Context, cutoff time.Time) (int64, error) {
-	var total int64
-	cutoffMs := cutoff.UnixMilli()
-	cutoffTS := formatTime(cutoff.UTC())
-	err := s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM mx_received
-WHERE connection_id='' AND received_at<>'' AND received_at<?`, cutoffTS)
+	count, _, err := s.PruneMXWithStatus(ctx, cutoff)
+	return count, err
+}
+
+type MXClosure struct {
+	Connection MXConnection
+	Targets    []string
+	Unread     int64
+}
+
+// PruneMXWithStatus expires connections and records delivery failures before
+// deleting their inboxes. A zero cutoff closes expired connections without
+// deleting historical records.
+func (s *Store) PruneMXWithStatus(ctx context.Context, cutoff time.Time) (total int64, closures []MXClosure, err error) {
+	expires := time.Now()
+	if cutoff.After(expires) {
+		expires = cutoff
+	}
+	err = s.UpdateKVTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id,room_id,thread_id,
+(SELECT COUNT(*) FROM mx_received WHERE connection_id=c.id)
+FROM mx_connections c WHERE closed=0 AND expires_at<=?`, expires.UnixMilli())
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err == nil {
-			total += n
+		for rows.Next() {
+			var closed MXClosure
+			var received int64
+			c := &closed.Connection
+			if err := rows.Scan(&c.ID, &c.RoomID, &c.ThreadID, &received); err != nil {
+				rows.Close()
+				return err
+			}
+			closures = append(closures, closed)
+			total += received
 		}
-		res, err = tx.ExecContext(ctx, `DELETE FROM mx_received
-WHERE connection_id<>'' AND connection_id IN (
-	SELECT id FROM mx_connections WHERE closed=1 OR expires_at<=?
-)`, time.Now().UnixMilli())
-		if err != nil {
+		if err := rows.Err(); err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err == nil {
-			total += n
+		rows.Close()
+		for i := range closures {
+			closed := &closures[i]
+			closed.Targets, closed.Unread, err = closeMXConnection(ctx, tx, closed.Connection, "🔒")
+			if err != nil {
+				return err
+			}
 		}
-		res, err = tx.ExecContext(ctx, `DELETE FROM mx_connections WHERE expires_at<=?`, cutoffMs)
-		if err != nil {
-			return err
+		if cutoff.IsZero() {
+			return nil
 		}
-		if n, err := res.RowsAffected(); err == nil {
-			total += n
-		}
-		res, err = tx.ExecContext(ctx, `DELETE FROM matrix_refs
-WHERE kind='independent' AND created_at<? AND target=''`, cutoffTS)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err == nil {
+
+		cutoffTS := formatTime(cutoff.UTC())
+		for _, cleanup := range []struct {
+			query string
+			arg   any
+		}{
+			{`DELETE FROM mx_received WHERE connection_id='' AND received_at<>'' AND received_at<?`, cutoffTS},
+			{`DELETE FROM mx_received WHERE pending='' AND state='' AND received_at<? AND
+connection_id IN (SELECT id FROM mx_connections WHERE closed=1)`, cutoffTS},
+			{`DELETE FROM mx_received WHERE state='failed' AND received_at<?`, cutoffTS},
+			{`DELETE FROM mx_connections WHERE expires_at<=?`, cutoff.UnixMilli()},
+			{`DELETE FROM matrix_refs WHERE kind='independent' AND created_at<? AND target=''`, cutoffTS},
+		} {
+			res, err := tx.ExecContext(ctx, cleanup.query, cleanup.arg)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
 			total += n
 		}
 		return nil
 	})
-	return total, err
+	return total, closures, err
 }
 
 func scanMXMessages(rows *sql.Rows) ([]MXMessage, error) {
@@ -583,4 +648,23 @@ func scanMXMessages(rows *sql.Rows) ([]MXMessage, error) {
 		messages = append(messages, item)
 	}
 	return messages, rows.Err()
+}
+
+func (s *Store) RestoreMXWaitingState(ctx context.Context, id, state string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE mx_connections SET agent_state=?,state_updated_at=?
+		WHERE id=? AND closed=0 AND agent_state='waiting'`, state, formatTime(time.Now().UTC()), id)
+	return err
+}
+
+func (s *Store) ResetMXWaitingStates(ctx context.Context, roomID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE mx_connections SET agent_state='unknown',state_updated_at=?
+		WHERE room_id=? AND closed=0 AND agent_state='waiting'`, formatTime(time.Now().UTC()), roomID)
+	return err
+}
+
+func (s *Store) MXProcessingThrough(ctx context.Context, id string) (int64, error) {
+	var seq int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM mx_received
+		WHERE connection_id=? AND state='processing'`, id).Scan(&seq)
+	return seq, err
 }

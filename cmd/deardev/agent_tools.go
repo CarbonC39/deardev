@@ -159,9 +159,6 @@ func newMXCmd() *cobra.Command {
 				if cmd.Flags().Changed("agent") && req.Agent != "codex" {
 					return errors.New("--codex requires agent codex")
 				}
-				if !cmd.Flags().Changed("pid") {
-					req.PID = os.Getppid()
-				}
 				sid := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
 				if sid == "" {
 					return errors.New("CODEX_THREAD_ID is required when using --codex")
@@ -203,7 +200,7 @@ func newMXCmd() *cobra.Command {
 	connectCmd.Flags().BoolVar(&autoShutdown, "auto-shutdown", false, "arm safe shutdown after this connection closes via mx done")
 	connectCmd.Flags().StringVar(&connectSessionKey, "session-key", "", "logical session key for automatic connection lookup (auto-detected when available)")
 	connectCmd.Flags().StringVar(&connectAgent, "agent", "", "agent driver (codex, pi, opencode, agy, or standalone)")
-	connectCmd.Flags().IntVar(&connectPID, "pid", 0, "agent process ID to verify on the host")
+	connectCmd.Flags().IntVar(&connectPID, "pid", 0, "agent process ID to verify (defaults to finding the agent in the caller’s ancestry)")
 	mx.AddCommand(connectCmd, newMXStatusCmd(&asJSON))
 
 	var inboxConn, inboxSessionKey string
@@ -397,6 +394,7 @@ func newMXCmd() *cobra.Command {
 			if asJSON {
 				return writeMXJSON(cmd.OutOrStdout(), resp)
 			}
+			printMXClosureWarning(cmd, resp)
 			return nil
 		},
 	}
@@ -557,9 +555,7 @@ func newMXCmd() *cobra.Command {
 				if asJSON {
 					return writeMXJSON(cmd.OutOrStdout(), resp)
 				}
-				if resp != nil && resp.Warning != "" {
-					fmt.Fprintln(cmd.ErrOrStderr(), resp.Warning)
-				}
+				printMXClosureWarning(cmd, resp)
 				if tool.name == "ask" && resp != nil && resp.Answer != "" {
 					if strings.HasSuffix(resp.Answer, "\n") {
 						fmt.Fprint(cmd.OutOrStdout(), resp.Answer)
@@ -579,6 +575,21 @@ func newMXCmd() *cobra.Command {
 		mx.AddCommand(sub)
 	}
 	return mx
+}
+
+func printMXClosureWarning(cmd *cobra.Command, resp *ipc.MXResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.Warning != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), resp.Warning)
+		return
+	}
+	if resp.UndeliveredCount == 1 {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Connection closed with 1 unread message. Delivery failed.")
+	} else if resp.UndeliveredCount > 1 {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Connection closed with %d unread messages. Delivery failed.\n", resp.UndeliveredCount)
+	}
 }
 
 func newMXStatusCmd(asJSON *bool) *cobra.Command {
@@ -643,7 +654,7 @@ func newMXStatusCmd(asJSON *bool) *cobra.Command {
 	cmd.Flags().StringVar(&sessionKey, "session-key", "", "logical session key")
 	cmd.Flags().StringVar(&req.State, "state", "", "agent state (running, idle, waiting, or unknown)")
 	cmd.Flags().StringVar(&req.Detail, "detail", "", "short description of the agent state")
-	cmd.Flags().IntVar(&req.PID, "pid", 0, "agent process ID to verify on the host")
+	cmd.Flags().IntVar(&req.PID, "pid", 0, "agent process ID to verify (defaults to finding the agent in the caller’s ancestry)")
 	cmd.Flags().Int64Var(&req.UpToSeq, "up-to-seq", 0, "clear processing receipts through this sequence when idle")
 	cmd.Flags().StringVar(&req.Agent, "agent", "", "agent driver (codex, pi, opencode, agy, or standalone)")
 	return cmd
@@ -693,15 +704,15 @@ func runAgyMXHook(cmd *cobra.Command) error {
 		return empty()
 	}
 	sessionKey := "agy:" + convID
-	reportState := func(state string) {
+	reportState := func(state string, seq int64) {
 		reportCtx, reportCancel := context.WithTimeout(cmd.Context(), time.Second)
 		defer reportCancel()
 		_, _ = callMX(reportCtx, client, ipc.MXRequest{
-			Action: "status", SessionKey: sessionKey, State: state, Agent: "agy", PID: os.Getppid(),
+			Action: "status", SessionKey: sessionKey, State: state, Agent: "agy", UpToSeq: seq,
 		})
 	}
 	if in.HookEventName == "PreInvocation" {
-		reportState("running")
+		reportState("running", 0)
 	}
 	hookCtx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
 	defer cancel()
@@ -715,7 +726,7 @@ func runAgyMXHook(cmd *cobra.Command) error {
 	}
 	if len(resp.Items) == 0 {
 		if in.HookEventName == "PostInvocation" {
-			reportState("idle")
+			reportState("idle", resp.ProcessingThrough)
 		}
 		return empty()
 	}

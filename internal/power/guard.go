@@ -122,6 +122,8 @@ type Guard struct {
 	countdownActive   bool
 	countdownDeadline time.Time
 	cancelGen         uint64
+	activityVersion   uint64
+	pendingActivity   int
 	countdownSource   string
 	countdownCancel   context.CancelFunc
 	countdownGen      uint64
@@ -207,9 +209,59 @@ func (g *Guard) SetSingleExcludedProcs(fn SingleExcludedProcsFunc) {
 // CheckActivity inspects tasks, watched processes, loginctl sessions, and any
 // configured pre-shutdown hook to determine whether the host is idle.
 func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerPID int) ActivityReport {
+	report, _ := g.checkActivity(ctx, excludeTaskID, callerPID)
+	return report
+}
+
+// NotifyActivity records work admitted while an activity check may be in progress.
+func (g *Guard) NotifyActivity() {
 	g.mu.Lock()
-	opts, singleExcluded := g.opts, g.singleExcluded
+	g.activityVersion++
 	g.mu.Unlock()
+}
+
+// BeginActivity guards work that is being admitted but is not visible to
+// the activity checker yet. Call the returned function after publishing it.
+func (g *Guard) BeginActivity() func() {
+	g.mu.Lock()
+	g.pendingActivity++
+	g.activityVersion++
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		g.pendingActivity--
+		g.activityVersion++
+		g.mu.Unlock()
+	}
+}
+
+func (g *Guard) checkActivity(ctx context.Context, excludeTaskID string, callerPID int) (ActivityReport, uint64) {
+	g.mu.Lock()
+	opts, singleExcluded, version := g.opts, g.singleExcluded, g.activityVersion
+	g.mu.Unlock()
+
+	reasons := g.checkFastActivity(ctx, excludeTaskID, callerPID, opts, singleExcluded)
+	hook := strings.TrimSpace(opts.PreShutdownCheckCmd)
+	if opts.CheckSSH || opts.CheckDesktopIdle {
+		reasons = append(reasons, g.checkLoginctlSessions(ctx, opts)...)
+	}
+	if hook != "" {
+		if reason, busy := g.runPreShutdownHook(ctx, hook); busy {
+			reasons = append(reasons, reason)
+		}
+	}
+	if len(reasons) == 0 && (opts.CheckSSH || opts.CheckDesktopIdle || hook != "") {
+		reasons = g.checkFastActivity(ctx, excludeTaskID, callerPID, opts, singleExcluded)
+	}
+	g.mu.Lock()
+	if len(reasons) == 0 && (version != g.activityVersion || g.pendingActivity != 0) {
+		reasons = append(reasons, "new activity arrived during the shutdown check")
+	}
+	g.mu.Unlock()
+	return ActivityReport{Idle: len(reasons) == 0, Reasons: reasons}, version
+}
+
+func (g *Guard) checkFastActivity(ctx context.Context, excludeTaskID string, callerPID int, opts Options, singleExcluded SingleExcludedProcsFunc) []string {
 	var reasons []string
 
 	// 1. Active/queued tasks managed by daemon.
@@ -237,23 +289,7 @@ func (g *Guard) CheckActivity(ctx context.Context, excludeTaskID string, callerP
 		reasons = append(reasons, procReasons...)
 	}
 
-	// 3. loginctl SSH & desktop idle sessions.
-	if opts.CheckSSH || opts.CheckDesktopIdle {
-		sessionReasons := g.checkLoginctlSessions(ctx, opts)
-		reasons = append(reasons, sessionReasons...)
-	}
-
-	// 4. Optional pre-shutdown check command.
-	if cmd := strings.TrimSpace(opts.PreShutdownCheckCmd); cmd != "" {
-		if reason, busy := g.runPreShutdownHook(ctx, cmd); busy {
-			reasons = append(reasons, reason)
-		}
-	}
-
-	return ActivityReport{
-		Idle:    len(reasons) == 0,
-		Reasons: reasons,
-	}
+	return reasons
 }
 
 // Handle processes a shutdown, when-idle, dry-run, or cancel request.
@@ -558,29 +594,31 @@ func (g *Guard) runCountdown(cdCtx context.Context, timer *time.Timer, gen uint6
 	case <-timer.C:
 	}
 
+	var report ActivityReport
+	var activityVersion uint64
 	if !force {
-		// Re-check with empty excludeTaskID and callerPID=0 so a restarted task
-		// or new activity during the grace window is never excluded.
-		report := g.CheckActivity(cdCtx, "", 0)
-		if cdCtx.Err() != nil {
-			return
-		}
-		if !report.Idle {
-			g.clearCountdown(gen, false)
-			reasonText := strings.Join(report.Reasons, "; ")
-			abortPlain := fmt.Sprintf("System poweroff aborted: activity detected (%s).", reasonText)
-			abortHTML := fmt.Sprintf(
-				"<p><strong>System poweroff aborted:</strong> activity detected (%s).</p>",
-				html.EscapeString(reasonText),
-			)
-			g.notify(context.Background(), abortPlain, abortHTML)
-			return
-		}
+		// The final check includes every task and caller process.
+		report, activityVersion = g.checkActivity(cdCtx, "", 0)
 	}
 
 	g.mu.Lock()
 	if cdCtx.Err() != nil || !g.opts.Enabled || g.countdownGen != gen {
 		g.mu.Unlock()
+		return
+	}
+	if !force && (!report.Idle || g.activityVersion != activityVersion || g.pendingActivity != 0) {
+		g.clearCountdownLocked(gen, false)
+		g.mu.Unlock()
+		reasonText := strings.Join(report.Reasons, "; ")
+		if reasonText == "" {
+			reasonText = "new activity arrived during the shutdown check"
+		}
+		abortPlain := fmt.Sprintf("System poweroff aborted: activity detected (%s).", reasonText)
+		abortHTML := fmt.Sprintf(
+			"<p><strong>System poweroff aborted:</strong> activity detected (%s).</p>",
+			html.EscapeString(reasonText),
+		)
+		g.notify(context.Background(), abortPlain, abortHTML)
 		return
 	}
 	poweroffCmd := g.opts.PoweroffCmd

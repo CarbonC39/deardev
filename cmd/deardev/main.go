@@ -686,19 +686,29 @@ func editIssueInEditor(ctx context.Context, initialTitle string) (string, string
 
 func newShutdownCmd() *cobra.Command {
 	var whenIdle, cancelFlag, dryRun, force bool
-	var fromTask, fromConnection, afterTask string
+	var fromTask, fromConnection, connectionToken, afterTask string
 	cmd := &cobra.Command{
 		Use:   "shutdown",
 		Args:  cobra.NoArgs,
 		Short: "Check machine activity and safely power off, or arm shutdown after active work",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("connection-token") && !cmd.Flags().Changed("from-connection") {
+				return errors.New("--connection-token requires --from-connection")
+			}
 			if cmd.Flags().Changed("from-connection") {
 				if hasManagedTaskEnv() {
 					return errors.New("--from-connection is only available in standalone mode")
 				}
 				fromConnection = strings.TrimSpace(fromConnection)
 				if !ipc.ValidMXConnectionID(fromConnection) {
-					return errors.New("--from-connection requires the private ID printed by mx connect")
+					return errors.New("--from-connection requires the connection ID printed by mx connect")
+				}
+				if !cmd.Flags().Changed("connection-token") {
+					connectionToken = os.Getenv("DEARDEV_CONNECTION_TOKEN")
+				}
+				connectionToken = strings.TrimSpace(connectionToken)
+				if !ipc.ValidMXConnectionID(connectionToken) {
+					return errors.New("--from-connection requires a shutdown token from mx connect --json (pass --connection-token or set DEARDEV_CONNECTION_TOKEN)")
 				}
 			}
 			client, err := daemonClient()
@@ -714,16 +724,17 @@ func newShutdownCmd() *cobra.Command {
 				}
 			}
 			req := ipc.ShutdownRequest{
-				WhenIdle:       whenIdle,
-				Cancel:         cancelFlag,
-				DryRun:         dryRun,
-				Force:          force,
-				FromTask:       taskID,
-				FromConnection: fromConnection,
-				TaskToken:      auth.TaskToken,
-				AfterTask:      afterTask,
-				CallerPID:      os.Getpid(),
-				Source:         "cli",
+				WhenIdle:        whenIdle,
+				Cancel:          cancelFlag,
+				DryRun:          dryRun,
+				Force:           force,
+				FromTask:        taskID,
+				FromConnection:  fromConnection,
+				ConnectionToken: connectionToken,
+				TaskToken:       auth.TaskToken,
+				AfterTask:       afterTask,
+				CallerPID:       os.Getpid(),
+				Source:          "cli",
 			}
 			if taskID != "" {
 				req.Source = "agent:" + taskID
@@ -822,6 +833,7 @@ func newShutdownCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&force, "force", false, "bypass activity checks")
 	cmd.Flags().StringVar(&fromTask, "from-task", "", "task ID when invoked by an AI agent")
 	cmd.Flags().StringVar(&fromConnection, "from-connection", "", "standalone connection ID to arm shutdown after mx done")
+	cmd.Flags().StringVar(&connectionToken, "connection-token", "", "shutdown token from mx connect --json (defaults to DEARDEV_CONNECTION_TOKEN)")
 	cmd.Flags().StringVar(&afterTask, "after", "", "arm safe shutdown after a task or standalone connection finishes")
 	for _, flag := range []string{"from-task", "force", "cancel", "dry-run", "after", "when-idle"} {
 		cmd.MarkFlagsMutuallyExclusive("from-connection", flag)

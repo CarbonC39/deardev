@@ -47,8 +47,9 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 	const generations = new Map<string, number>();
 	const chains = new Map<string, Promise<void>>();
 	const lastAckedSeq = new Map<string, number>();
-	const wakeDeliveries = new Map<string, { seq: number; acked: boolean }>();
-	const turns = new Map<string, { seq: number; wake?: { seq: number; acked: boolean } }>();
+	const completedSeq = new Map<string, number>();
+	const wakeDeliveries = new Map<string, { seq: number; acknowledged: Promise<boolean> }>();
+	const turns = new Map<string, { seq: number; wake?: { seq: number; acknowledged: Promise<boolean> } }>();
 	const stateReports = new Map<string, Promise<void>>();
 
 	const reportState = async (sessionID: string, state: "running" | "idle", seq = 0) => {
@@ -99,6 +100,7 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 		if (restart) {
 			stopWatcher(sessionID);
 			lastAckedSeq.delete(sessionID);
+			completedSeq.delete(sessionID);
 			wakeDeliveries.delete(sessionID);
 			turns.delete(sessionID);
 		} else {
@@ -138,7 +140,9 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 				if (disposed || generations.get(sessionID) !== myGen || isManagedTask()) {
 					return;
 				}
-				const delivery = { seq, acked: false };
+				let settle!: (acked: boolean) => void;
+				const delivery = { seq, acknowledged: new Promise<boolean>((resolve) => { settle = resolve; }) };
+				let accepted = false;
 				if (!turns.has(sessionID)) {
 					wakeDeliveries.set(sessionID, delivery);
 				}
@@ -155,12 +159,13 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 						: ["mx", "inbox", "--session-key", sessionKey, "--ack", String(seq), "--exact"];
 					const acked = await runDeardev(ackArgs);
 					if (acked && generations.get(sessionID) === myGen) {
-						delivery.acked = true;
+						accepted = true;
 						lastAckedSeq.set(sessionID, Math.max(lastAckedSeq.get(sessionID) ?? 0, seq));
 					}
 				} catch {
 					// Leave this message unacked so a subsequent reconnect can redeliver it.
 				} finally {
+					settle(accepted);
 					if (wakeDeliveries.get(sessionID) === delivery) {
 						wakeDeliveries.delete(sessionID);
 					}
@@ -196,6 +201,7 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 			const cmd = (input.args as { command?: unknown } | undefined)?.command;
 			if (typeof cmd === "string" && CONNECT_RE.test(cmd)) {
 				// Always restart on reconnect so the watcher binds to the newest connection.
+				await reportState(input.sessionID, turns.has(input.sessionID) ? "running" : "idle");
 				ensureWatcher(input.sessionID, true);
 			}
 		},
@@ -211,6 +217,7 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 			if (type === "session.deleted") {
 				stopWatcher(sessionID);
 				lastAckedSeq.delete(sessionID);
+				completedSeq.delete(sessionID);
 				wakeDeliveries.delete(sessionID);
 				turns.delete(sessionID);
 				await stateReports.get(sessionID);
@@ -226,8 +233,17 @@ export const DeardevMXPlugin: Plugin = async ({ client }) => {
 				const turn = turns.get(sessionID);
 				turns.delete(sessionID);
 				// Both idle events can fire. A duplicate must not acknowledge a newer follow-up.
-				const seq = Math.max(turn?.seq ?? 0, turn?.wake?.acked ? turn.wake.seq : 0);
-				await reportState(sessionID, "idle", seq);
+				if (!turn) {
+					return;
+				}
+				const myGen = generations.get(sessionID);
+				const wake = turn.wake;
+				const through = Math.max(turn.seq, wake && await wake.acknowledged ? wake.seq : 0);
+				if (myGen === generations.get(sessionID) && !disposed) {
+					const completed = Math.max(completedSeq.get(sessionID) ?? 0, through);
+					completedSeq.set(sessionID, completed);
+					if (!turns.has(sessionID)) await reportState(sessionID, "idle", completed);
+				}
 			}
 		},
 		dispose: async () => {

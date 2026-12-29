@@ -152,7 +152,7 @@ func TestMXAskOverIPC(t *testing.T) {
 			t.Fatalf("ask response = %+v", res.resp)
 		}
 	}
-	rec.requireActiveReactions(t, "$answer")
+	rec.requireActiveReactions(t, "$answer", "✅")
 
 	// A follow-up reply after the one-off ask has already been answered gets explicit feedback.
 	late := matrix.IncomingMessage{Sender: mxTestUser, EventID: "$late-answer", ThreadRootID: question.ID,
@@ -249,6 +249,7 @@ test "$#" = 8 && test "$1" = queue && test "$2" = --thread &&
 test "$3" = resume-session && test "$4" = --message && test "$5" = "Wake up" &&
 test "$6" = --resume && test "$7" = -C && test "$8" = "$PWD"
 `), 0o700))
+	o.wg.Wait()
 	oResume := workflowOrchestrator(t, cfg, nil, mx, runner.NewCodexRunner(runner.CodexOptions{Bin: resumeBin}))
 	connRes, err := oResume.MX(ctx, ipc.MXRequest{Action: "connect", Agent: "codex", SessionID: "resume-session", Directory: dir, Resume: true})
 	must(t, err)
@@ -348,7 +349,7 @@ func TestMXConnectedThreadAskAndUnsupportedMedia(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("ask did not complete")
 	}
-	rec.requireActiveReactions(t, "$plain-thread-answer")
+	rec.requireActiveReactions(t, "$plain-thread-answer", "✅")
 }
 
 type fakeInjectRunner struct {
@@ -394,11 +395,27 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	requireEditNotice := func(original string) {
+		t.Helper()
+		eventID := original + "-edit"
+		must(t, o.handleMatrixMessage(ctx, matrix.IncomingMessage{
+			EventID: eventID, ReplyToEventID: original,
+			UnsupportedReason: "Message edits are unsupported here. Please send a new message.",
+		}))
+		rec.requireActiveReactions(t, eventID, "⚠️")
+		if !slices.ContainsFunc(rec.snapshot(), func(ev matrixEvent) bool {
+			return ev.Rel.Event == task.MatrixThreadID && strings.Contains(ev.Body, "Message edits are unsupported")
+		}) {
+			t.Fatal("edit feedback was not sent to the task thread")
+		}
+	}
+
 	// Agent asks a question, then user answers quickly while agent is still running.
 	_, err := client.ToolMXAsk(ctx, auth, ipc.ToolMXMessageRequest{Question: "Need approval"})
 	must(t, err)
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$live", ThreadRootID: task.MatrixThreadID, Body: "Approved"})
 	rec.requireActiveReactions(t, "$live", "👀")
+	requireEditNotice("$live")
 
 	// Because live injection succeeded, ex.asked was cleared so ToolMXDone succeeds in the same turn.
 	_, err = client.ToolMXDone(ctx, auth, ipc.ToolMXMessageRequest{Summary: "Completed after approval"})
@@ -420,6 +437,7 @@ func TestManagedLiveInjectFallbackAndAskReset(t *testing.T) {
 	turn2 := r.next(t)
 	o.HandleMatrixMessage(ctx, matrix.IncomingMessage{EventID: "$fallback-msg", ThreadRootID: task.MatrixThreadID, Body: "Queued fallback note"})
 	rec.reaction(t, "$fallback-msg", "📥")
+	requireEditNotice("$fallback-msg")
 	turn2.finish(t, "")
 	turn3 := r.next(t)
 	if !strings.Contains(turn3.request.Prompt, "Queued fallback note") {
@@ -709,7 +727,7 @@ func TestMXWatchReceiptStaysQueuedUntilAckAndAskClearsIt(t *testing.T) {
 	requireState(store.MXProcessing)
 	requireState(store.MXDone, "$watched")
 	rec.requireActiveReactions(t, "$watched")
-	rec.requireActiveReactions(t, "$yes")
+	rec.requireActiveReactions(t, "$yes", "✅")
 
 	_, err = o.MX(ctx, ipc.MXRequest{Action: "disconnect", ConnectionID: conn.ConnectionID})
 	must(t, err)

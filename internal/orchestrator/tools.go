@@ -97,6 +97,10 @@ func (o *Orchestrator) toolMatrix(ctx context.Context, auth ipc.ToolAuth, kind, 
 		mentions = o.primaryMentionUsers()
 	}
 	if kind == "ask" {
+		if o.matrixStarting.Load() {
+			return nil, errors.New("Matrix is completing its initial sync. Please retry the question shortly.")
+		}
+		defer o.power.BeginActivity()()
 		options, err = ipc.NormalizeMXAskOptions(options)
 		if err != nil {
 			return nil, err

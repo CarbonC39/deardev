@@ -57,7 +57,9 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 		}
 		source := "matrix:" + msg.Sender
 		if cmd.ShutdownCancel {
-			res, err := o.Shutdown(ctx, ipc.ShutdownRequest{Cancel: true, Source: source})
+			res, err := o.executeMatrixShutdown(ctx, func() (*ipc.ShutdownResponse, error) {
+				return o.Shutdown(ctx, ipc.ShutdownRequest{Cancel: true, Source: source})
+			})
 			if err != nil {
 				return "", "", err
 			}
@@ -66,7 +68,12 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 		if cmd.ShutdownNow || cmd.ShutdownWhenIdle {
 			return "❌", "Immediate and global idle shutdown are unavailable in connection threads. Use !shutdown to arm this connection.", nil
 		}
-		res := o.armMXShutdown(c, mxShutdownIntent{cancelGen: o.power.CancelGen(), source: source})
+		res, err := o.executeMatrixShutdown(ctx, func() (*ipc.ShutdownResponse, error) {
+			return o.armMXShutdown(c, mxShutdownIntent{cancelGen: o.power.CancelGen(), source: source}), nil
+		})
+		if err != nil {
+			return "", "", err
+		}
 		if !res.Accepted {
 			return "❌", res.Message, nil
 		}
@@ -82,7 +89,7 @@ func (o *Orchestrator) handleMXThreadCommand(ctx context.Context, c store.MXConn
 
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	eventID, err := o.matrix.SendInThread(sendCtx, c.ThreadID, msg.EventID, plain, html)
+	eventID, err := o.matrix.SendInThread(matrixCommandReply(sendCtx), c.ThreadID, msg.EventID, plain, html)
 	if err == nil && eventID != "" {
 		err = o.store.SaveMatrixRef(ctx, c.RoomID, eventID, mxRef, c.ID)
 	}

@@ -273,7 +273,7 @@ or timeout), report the error with `deardev mx ask` and finish your turn.
 ## Safe Host Shutdown (`deardev shutdown`)
 
 ```bash
-deardev shutdown [--from-task <id> | --from-connection <connection-id>]
+deardev shutdown [--from-task <id> | --from-connection <id> --connection-token <token>]
 ```
 
 Requests a host poweroff through the daemon's power guard. Inside a `deardev`
@@ -281,8 +281,8 @@ session, `DEARDEV_TASK_ID` and `DEARDEV_TASK_TOKEN` are read automatically so
 the current task is excluded from active-task blocking checks.
 
 Only request shutdown when explicitly authorized. For standalone Codex, Pi,
-OpenCode, and Agy, use `mx connect --auto-shutdown` or pass the private ID
-printed by `mx connect` to `shutdown --from-connection`. Both require
+OpenCode, and Agy, use `mx connect --auto-shutdown` or get the connection ID and shutdown
+token from `mx connect --json` and pass them to `shutdown`. Both require
 `power.allow_agent_shutdown = true` and a running daemon. Matrix users can
 arm a connection with `!shutdown` in its thread or `!shutdown after c1` in the
 main room, using the connection's public label.

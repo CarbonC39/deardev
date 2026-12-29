@@ -141,8 +141,9 @@ deardev shutdown
 It automatically reads `DEARDEV_TASK_ID` and `DEARDEV_TASK_TOKEN` (or pass
 `--from-task <id>` explicitly) and requests a power-guard-checked shutdown.
 In standalone mode, use `deardev mx connect --auto-shutdown` or
-`deardev shutdown --from-connection <private-connection-id>` (both require
-`power.allow_agent_shutdown = true` and close via `mx done` with an empty inbox).
+`deardev shutdown --from-connection <connection-id> --connection-token <token>`.
+Get the token from `mx connect --json`. Both commands require
+`power.allow_agent_shutdown = true` and close via `mx done` with an empty inbox.
 Only call it when requested by the task or user. The daemon enforces its
 configured idle checks and grace-period countdown, and the user can cancel with
 `!shutdown cancel` in Matrix.

@@ -196,7 +196,14 @@ func (o *Orchestrator) RunTask(ctx context.Context, req ipc.RunTaskRequest) (*ip
 	t.Agent, t.Model, t.SessionID = agent, req.Model, ""
 	t.DispatchNote = req.Note
 	t.AutoShutdown = req.AutoShutdown || repoCfg.AutoShutdown
+	if err := o.lockMX(ctx); err != nil {
+		return nil, err
+	}
+	defer o.unlockMX()
 	resp, err := o.queueTask(ctx, repoCfg, t, "initial", o.triggerPrompt(t), false)
+	if err == nil {
+		o.schedulePollEnds()
+	}
 	launched = err == nil
 	return resp, err
 }
@@ -266,7 +273,16 @@ func (o *Orchestrator) queueTask(ctx context.Context, repo *config.RepoConfig, t
 	t.Status, t.LastError, t.FinishedAt = store.StatusQueued, "", nil
 	o.shutdownMu.Lock()
 	o.taskMu.Lock()
-	err := o.persistTaskLocked(ctx, t, true)
+	finishAdmission := o.power.BeginActivity()
+	err := o.mergeTaskLocked(ctx, t, true)
+	if err == nil {
+		var generation string
+		if kind == "fresh" || kind == "initial" {
+			generation = rand.Text()
+		}
+		err = o.store.QueueTask(ctx, t, matrixCommandKey(ctx), generation)
+	}
+	finishAdmission()
 	if err == nil && t.AutoShutdown {
 		o.tracker.setAutoShutdown(t.ID, o.power.CancelGen())
 	}
@@ -325,7 +341,14 @@ func (o *Orchestrator) FreshTask(ctx context.Context, taskID string, req ipc.Fre
 	if strings.TrimSpace(req.Note) != "" {
 		prompt += "\n\nAdditional guidance:\n" + req.Note
 	}
+	if err := o.lockMX(ctx); err != nil {
+		return nil, err
+	}
+	defer o.unlockMX()
 	resp, err := o.queueTask(ctx, repo, t, "fresh", prompt, false)
+	if err == nil {
+		o.schedulePollEnds()
+	}
 	launched = err == nil
 	return resp, err
 }
@@ -358,6 +381,7 @@ func (o *Orchestrator) AppendTask(ctx context.Context, taskID string, req ipc.Su
 				}) {
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
 				}
+				o.power.NotifyActivity()
 				if err := injector.Inject(injectCtx, sid, t.WorktreePath, req.Content); err != nil {
 					o.logger.Printf("live inject for %s failed, falling back to queued supplement: %v", t.ID, err)
 					return o.queueSupplement(ctx, t.ID, "append", req.Content, false)
@@ -412,6 +436,7 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	if err != nil {
 		return nil, err
 	}
+	finishAdmission := o.power.BeginActivity()
 	var supID int64
 	if source := matrixSource(ctx); source != "" && o.matrix != nil {
 		o.tracker.claimMu.Lock()
@@ -423,6 +448,7 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 	} else {
 		supID, err = o.store.EnqueueSupplement(ctx, id, kind, content)
 	}
+	finishAdmission()
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +456,7 @@ func (o *Orchestrator) queueSupplement(ctx context.Context, id, kind, content st
 		return nil, nil
 	}
 
+	o.power.NotifyActivity()
 	// Finish handing off an already committed supplement even if the caller leaves.
 	ctx = context.WithoutCancel(ctx)
 	for {
@@ -618,7 +645,10 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 		if req.FromTask != "" || req.TaskToken != "" || req.Force || req.Cancel || req.DryRun || after || req.WhenIdle {
 			return nil, fmt.Errorf("%w: connection-originated shutdown can only arm shutdown after its own connection", ipc.ErrBadRequest)
 		}
-		return o.shutdownAfterMX(ctx, req.FromConnection, true, "")
+		return o.shutdownAfterMX(ctx, req.FromConnection, req.ConnectionToken, true, "")
+	}
+	if req.ConnectionToken != "" {
+		return nil, ipc.ErrUnauthorized
 	}
 	if req.Cancel && (req.WhenIdle || after || req.Force || req.DryRun) ||
 		req.DryRun && (req.WhenIdle || after || req.Force) ||
@@ -660,10 +690,10 @@ func (o *Orchestrator) Shutdown(ctx context.Context, req ipc.ShutdownRequest) (*
 		return nil, ipc.ErrUnauthorized
 	}
 	if req.AfterConnection != "" {
-		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterConnection), false, req.Source)
+		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterConnection), "", false, req.Source)
 	}
 	if _, ok := parseMXShortID(strings.TrimSpace(req.AfterTask)); ok {
-		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterTask), false, req.Source)
+		return o.shutdownAfterMX(ctx, strings.TrimSpace(req.AfterTask), "", false, req.Source)
 	}
 	if req.Cancel {
 		o.shutdownMu.Lock()

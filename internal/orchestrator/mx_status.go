@@ -45,7 +45,7 @@ func (o *Orchestrator) mxSummary(c store.MXConnection) *ipc.MXConnectionSummary 
 }
 
 func mxStatusText(c store.MXConnection, text string, limit int) string {
-	for _, secret := range []string{c.ID, c.SessionKey, c.Directory} {
+	for _, secret := range []string{c.ID, c.ShutdownToken, c.SessionKey, c.Directory} {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
@@ -58,13 +58,51 @@ func mxStatusText(c store.MXConnection, text string, limit int) string {
 }
 
 func (o *Orchestrator) mxStatus(ctx context.Context, c store.MXConnection, req ipc.MXRequest) (*ipc.MXResponse, error) {
+	agent := c.Agent
+	if !ipc.ValidMXAgent(agent) {
+		agent = ipc.MXAgentForSessionKey(c.SessionKey)
+	}
+	if agent == "standalone" && req.Agent != "" {
+		agent = req.Agent
+	}
+	var process *store.MXProcessIdentity
+	if req.PID != 0 || req.State != "" || req.Agent != "" {
+		process = ownedMXProcess(ctx, req.PID, agent)
+	}
+	// A session key can locate a connection, but cannot change which live
+	// process owns it or report that process idle.
+	recorded := mxRecordedProcess(c)
+	if recorded.PID != 0 && !isMXProcessStale(c) &&
+		(req.State != "" || req.PID != 0 || req.Agent != "") &&
+		(process == nil || *process != recorded) {
+		return nil, ipc.ErrUnauthorized
+	}
 	update := store.MXStatusUpdate{
 		State: req.State, Detail: mxStatusText(c, req.Detail, 160),
-		DetailSet: req.DetailSet || req.Detail != "", Agent: req.Agent, Process: verifyMXProcess(req.PID),
+		DetailSet: req.DetailSet || req.Detail != "", Process: process,
+	}
+	if req.Agent != "" && agent == req.Agent {
+		update.Agent = agent
+	}
+	activity := update.State == "running" || update.State == "waiting" || update.State == "unknown" ||
+		(process != nil && *process != mxRecordedProcess(c))
+	if activity {
+		defer o.power.BeginActivity()()
 	}
 	if update.State != "" || update.DetailSet || update.Agent != "" || update.Process != nil {
 		if err := o.store.UpdateMXConnectionStatus(ctx, c.ID, update); err != nil {
 			return nil, err
+		}
+		if activity {
+			o.power.NotifyActivity()
+		}
+		if process != nil && *process != mxRecordedProcess(c) {
+			o.shutdownMu.Lock()
+			if intent, armed := o.mxShutdownIntents[c.ID]; armed {
+				intent.process = store.MXProcessIdentity{}
+				o.mxShutdownIntents[c.ID] = intent
+			}
+			o.shutdownMu.Unlock()
 		}
 		var err error
 		c, err = o.resolveMXConnection(ctx, c.RoomID, c.ID, "", false)

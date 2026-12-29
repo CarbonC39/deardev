@@ -129,15 +129,18 @@ type MXConnectionSummary struct {
 }
 
 type MXResponse struct {
-	Connection   *MXConnectionSummary `json:"connection,omitempty"`
-	ConnectionID string               `json:"connection_id,omitempty"`
-	SessionKey   string               `json:"session_key,omitempty"`
-	Mode         string               `json:"mode,omitempty"`
-	Messages     []string             `json:"messages,omitempty"`
-	Items        []MXMessage          `json:"items,omitempty"`
-	Acked        int64                `json:"acked,omitempty"`
-	Answer       string               `json:"answer,omitempty"`
-	Warning      string               `json:"warning,omitempty"`
+	Connection        *MXConnectionSummary `json:"connection,omitempty"`
+	ConnectionID      string               `json:"connection_id,omitempty"`
+	ShutdownToken     string               `json:"shutdown_token,omitempty"`
+	UndeliveredCount  int64                `json:"undelivered_count,omitempty"`
+	SessionKey        string               `json:"session_key,omitempty"`
+	Mode              string               `json:"mode,omitempty"`
+	Messages          []string             `json:"messages,omitempty"`
+	Items             []MXMessage          `json:"items,omitempty"`
+	ProcessingThrough int64                `json:"processing_through,omitempty"`
+	Acked             int64                `json:"acked,omitempty"`
+	Answer            string               `json:"answer,omitempty"`
+	Warning           string               `json:"warning,omitempty"`
 }
 
 type mxHandler interface {

@@ -141,8 +141,12 @@ func TestPollResponseSyncHandoff(t *testing.T) {
 	defer srv.Close()
 	c := NewClient(srv.URL, "token", "!room:test", []string{"@alice:test"})
 	handoffError := errors.New("simulated durable write failure")
-	attempts := 0
+	attempts, stale := 0, 0
 	handoff := func(_ context.Context, msg IncomingMessage) error {
+		if msg.EventID == "$stale" && msg.Stale {
+			stale++
+			return nil
+		}
 		attempts++
 		if msg.EventID != "$vote" || msg.Sender != "@alice:test" || msg.PollVote == nil ||
 			msg.PollVote.PollEventID != "$poll" || !slices.Equal(msg.PollVote.Answers, []string{"opt-2"}) {
@@ -161,7 +165,7 @@ func TestPollResponseSyncHandoff(t *testing.T) {
 		t.Fatalf("first sync: err = %v, attempts = %d", err, attempts)
 	}
 	err = c.RunSyncLoopWithHandoff(ctx, "before", func(token string) error {
-		if token != "after" || attempts != 2 {
+		if token != "after" || attempts != 2 || stale != 1 {
 			t.Fatalf("cursor %s saved with %d handoffs", token, attempts)
 		}
 		cancel()

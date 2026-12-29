@@ -105,7 +105,7 @@ func TestOneOffPollVoteAndTextRace(t *testing.T) {
 	}
 
 	// A competing reply and vote may both arrive before the ask returns.
-	vote := pollVote("$vote", poll.ID, "unknown", "opt-2", "opt-2", "opt-1")
+	vote := pollVote("$vote", poll.ID, "opt-2", "unknown", "opt-1")
 	reply := matrix.IncomingMessage{EventID: "$reply", Sender: mxTestUser,
 		ThreadRootID: poll.ID, ReplyToEventID: poll.ID, Body: "A custom answer"}
 	start := make(chan struct{})

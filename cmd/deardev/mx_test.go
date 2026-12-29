@@ -96,7 +96,6 @@ func TestMXConnectDefaultAndCodex(t *testing.T) {
 		Action:     "connect",
 		SessionKey: "codex:thread-42",
 		Agent:      "codex",
-		PID:        os.Getppid(),
 		SessionID:  "thread-42",
 		Directory:  cwd,
 		Message:    "Investigating auth",
@@ -479,7 +478,7 @@ func TestMXConnectResumeHookAgyAndInstallCheck(t *testing.T) {
 		!strings.Contains(hookOut.InjectSteps[0].UserMessage, "[Matrix from @bob:test]\nSecond") || hookOut.TerminationBehavior != "" {
 		t.Fatalf("unexpected PreInvocation output: %+v", hookOut)
 	}
-	if !reflect.DeepEqual(got[1], ipc.MXRequest{Action: "status", SessionKey: "agy:conv-1", State: "running", Agent: "agy", PID: os.Getppid()}) ||
+	if !reflect.DeepEqual(got[1], ipc.MXRequest{Action: "status", SessionKey: "agy:conv-1", State: "running", Agent: "agy"}) ||
 		got[2].SessionKey != "agy:conv-1" || !got[2].Peek || !got[3].Ack || got[3].AckSeq != 11 || got[3].ConnectionID != "c-agy" {
 		t.Fatalf("hook IPC calls = %+v", got[1:])
 	}
@@ -616,10 +615,10 @@ func TestAgyIdleOnlyAfterEmptyInbox(t *testing.T) {
 	var calls []ipc.MXRequest
 	stubMX(t, func(_ context.Context, _ *ipc.Client, req ipc.MXRequest) (*ipc.MXResponse, error) {
 		calls = append(calls, req)
-		return &ipc.MXResponse{}, nil
+		return &ipc.MXResponse{ProcessingThrough: 17}, nil
 	})
 	out, _, err := runCLI(`{"conversationId":"one","hookEventName":"PostInvocation"}`, "mx", "hook", "agy")
-	want := ipc.MXRequest{Action: "status", Agent: "agy", SessionKey: "agy:one", PID: os.Getppid(), State: "idle"}
+	want := ipc.MXRequest{Action: "status", Agent: "agy", SessionKey: "agy:one", State: "idle", UpToSeq: 17}
 	if err != nil || out != "{}\n" || len(calls) != 2 || !calls[0].Peek || !reflect.DeepEqual(calls[1], want) {
 		t.Fatalf("empty PostInvocation output %q err %v, calls %+v", out, err, calls)
 	}

@@ -20,6 +20,7 @@ type mxShutdownIntent struct {
 	authorizedAgent bool
 	source          string
 	expiresAt       time.Time
+	process         store.MXProcessIdentity
 }
 
 type verifiedProcKey struct {
@@ -59,12 +60,15 @@ func (o *Orchestrator) activeMXWork(ctx context.Context) ([]store.MXConnection, 
 	}
 	active := connections[:0]
 	for _, c := range connections {
-		if (c.AgentState == "running" || c.AgentState == "waiting" || c.UnreadCount > 0 ||
-			c.HasProcessing || o.hasActiveMXAsk(c.ID)) && !isMXProcessStale(c) {
+		if o.mxHasPendingWork(c) || ((c.AgentState == "running" || c.AgentState == "waiting") && !isMXProcessStale(c)) {
 			active = append(active, c)
 		}
 	}
 	return active, nil
+}
+
+func (o *Orchestrator) mxHasPendingWork(c store.MXConnection) bool {
+	return c.UnreadCount > 0 || c.HasProcessing || o.hasActiveMXAsk(c.ID)
 }
 
 func (o *Orchestrator) singleExcludedProcs(ctx context.Context) ([]power.VerifiedProcess, error) {
@@ -74,13 +78,15 @@ func (o *Orchestrator) singleExcludedProcs(ctx context.Context) ([]power.Verifie
 	if len(o.doneExcludedProcs) == 0 || (!state.WhenIdleArmed && !state.CountdownActive) {
 		return nil, nil
 	}
-	active, err := o.activeMXWork(ctx)
+	active, err := o.store.ListActiveMXConnections(ctx, o.matrix.RoomID())
 	if err != nil {
 		return nil, err
 	}
 	busy := make(map[verifiedProcKey]bool, len(active))
 	for _, c := range active {
-		busy[mxProcKey(c)] = true
+		if c.AgentState != "idle" || o.mxHasPendingWork(c) {
+			busy[mxProcKey(c)] = true
+		}
 	}
 	gen := o.power.CancelGen()
 	knownAgents := runner.DriverNames()
@@ -110,12 +116,16 @@ func (o *Orchestrator) armMXShutdown(c store.MXConnection, intent mxShutdownInte
 		return &ipc.ShutdownResponse{Message: "Shutdown request was cancelled."}
 	}
 	intent.expiresAt = c.ExpiresAt
+	p := mxRecordedProcess(c)
+	if p.UID == os.Getuid() && power.MatchesVerifiedProcess(verifiedMXProcess(p), []string{c.Agent}) {
+		intent.process = p
+	}
 	o.mxShutdownIntents[c.ID] = intent
 	return &ipc.ShutdownResponse{Accepted: true, ArmedWhenIdle: true,
 		Message: fmt.Sprintf("Armed shutdown after connection c%d completes via mx done.", c.ShortID)}
 }
 
-func (o *Orchestrator) shutdownAfterMX(ctx context.Context, target string, fromAgent bool, source string) (*ipc.ShutdownResponse, error) {
+func (o *Orchestrator) shutdownAfterMX(ctx context.Context, target, token string, fromAgent bool, source string) (*ipc.ShutdownResponse, error) {
 	if fromAgent && !o.cfg.Power.AllowAgentShutdown {
 		return &ipc.ShutdownResponse{Busy: true, Message: "Shutdown denied. Agent-initiated shutdown is disabled."}, nil
 	}
@@ -130,14 +140,19 @@ func (o *Orchestrator) shutdownAfterMX(ctx context.Context, target string, fromA
 	var c store.MXConnection
 	var err error
 	if fromAgent {
-		// Connection IDs contain 24 random bytes. Short IDs and session keys are
-		// for lookup and display, never for agent authorization.
-		if !ipc.ValidMXConnectionID(target) {
+		if !ipc.ValidMXConnectionID(target) || !ipc.ValidMXConnectionID(token) {
 			return nil, ipc.ErrUnauthorized
 		}
 		c, err = o.store.GetMXConnection(ctx, o.matrix.RoomID(), target)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ipc.ErrUnauthorized
+		}
+		if err == nil {
+			var valid bool
+			valid, err = o.store.VerifyMXShutdownToken(ctx, c.ID, token)
+			if err == nil && !valid {
+				return nil, ipc.ErrUnauthorized
+			}
 		}
 		source = fmt.Sprintf("agent:connection c%d", c.ShortID)
 	} else {
@@ -177,6 +192,7 @@ func (o *Orchestrator) mxDone(ctx context.Context, c store.MXConnection, resp *i
 	if err != nil {
 		return nil, err
 	}
+	resp.UndeliveredCount = unread
 	if !armed {
 		return nil, nil
 	}
@@ -194,11 +210,9 @@ func (o *Orchestrator) mxDone(ctx context.Context, c store.MXConnection, resp *i
 	if intent.cancelGen != o.power.CancelGen() {
 		return nil, nil
 	}
-	if c.AgentPID > 0 && c.AgentProcStartTime > 0 && c.AgentProcUID == os.Getuid() && c.AgentProcComm != "" {
-		p := power.VerifiedProcess{PID: c.AgentPID, StartTime: uint64(c.AgentProcStartTime), UID: c.AgentProcUID, Comm: c.AgentProcComm}
-		if power.MatchesVerifiedProcess(p, runner.DriverNames()) {
-			o.doneExcludedProcs[mxProcKey(c)] = doneExcludedProc{process: p, cancelGen: intent.cancelGen}
-		}
+	if p := verifiedMXProcess(intent.process); intent.process == mxRecordedProcess(c) &&
+		p.UID == os.Getuid() && power.MatchesVerifiedProcess(p, []string{c.Agent}) {
+		o.doneExcludedProcs[mxProcKey(c)] = doneExcludedProc{process: p, cancelGen: intent.cancelGen}
 	}
 	return &power.Request{WhenIdle: true, AuthorizedAgent: intent.authorizedAgent,
 		ExpectedCancelGen: &intent.cancelGen, Source: intent.source}, nil
@@ -209,26 +223,14 @@ func (o *Orchestrator) pruneMX(ctx context.Context, cutoff time.Time) error {
 		return err
 	}
 	defer o.unlockMX()
-	if _, err := o.store.PruneMX(ctx, cutoff); err != nil {
-		return err
-	}
-	if o.matrix == nil {
-		return nil
-	}
-	connections, err := o.store.ListActiveMXConnections(ctx, o.matrix.RoomID())
+	_, closures, err := o.store.PruneMXWithStatus(ctx, cutoff)
 	if err != nil {
 		return err
 	}
-	active := make(map[string]bool, len(connections))
-	for _, c := range connections {
-		active[c.ID] = true
-	}
-	o.shutdownMu.Lock()
-	defer o.shutdownMu.Unlock()
-	for id := range o.mxShutdownIntents {
-		if !active[id] {
-			delete(o.mxShutdownIntents, id)
-		}
+	for _, closed := range closures {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)
+		o.finishMXClose(saveCtx, closed.Connection, closed.Targets, closed.Unread)
+		cancel()
 	}
 	return nil
 }

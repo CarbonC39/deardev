@@ -16,6 +16,7 @@ import (
 	"craft.lomia.uk/CarbonC/deardev/internal/config"
 	"craft.lomia.uk/CarbonC/deardev/internal/ipc"
 	"craft.lomia.uk/CarbonC/deardev/internal/matrix"
+	"craft.lomia.uk/CarbonC/deardev/internal/power"
 	"craft.lomia.uk/CarbonC/deardev/internal/store"
 )
 
@@ -38,6 +39,17 @@ func connectForShutdown(t *testing.T, o *Orchestrator, pid int, auto bool) store
 	}
 	c, err := o.store.GetMXConnection(ctx, o.matrix.RoomID(), resp.ConnectionID)
 	must(t, err)
+	// Guard tests seed a verified identity independently of IPC. Separate
+	// tests cover whether IPC is allowed to establish that identity.
+	if p, _ := readMXProcess(pid); power.MatchesVerifiedProcess(verifiedMXProcess(p), []string{"opencode"}) {
+		must(t, o.store.UpdateMXConnectionStatus(ctx, c.ID, store.MXStatusUpdate{Process: &p}))
+		c, err = o.store.GetMXConnection(ctx, o.matrix.RoomID(), c.ID)
+		must(t, err)
+		if auto && !o.armMXShutdown(c, mxShutdownIntent{cancelGen: o.power.CancelGen(), authorizedAgent: true}).Accepted {
+			t.Fatal("failed to arm verified connection")
+		}
+	}
+	c.ShutdownToken = resp.ShutdownToken
 	return c
 }
 
@@ -50,6 +62,10 @@ func runMXShutdownCommand(t *testing.T, o *Orchestrator, event, thread, body str
 
 func reportMXState(t *testing.T, o *Orchestrator, c store.MXConnection, state string) *ipc.MXConnectionSummary {
 	t.Helper()
+	if c.AgentPID != 0 && state != "" {
+		must(t, o.store.UpdateMXConnectionStatus(t.Context(), c.ID, store.MXStatusUpdate{State: state}))
+		state = ""
+	}
 	res, err := o.MX(context.Background(), ipc.MXRequest{Action: "status", ConnectionID: c.ID, State: state})
 	must(t, err)
 	return res.Connection
@@ -125,7 +141,7 @@ func TestStandaloneShutdownAuthorization(t *testing.T) {
 				t.Fatalf("shutdown did not reject conflicting options: %v", err)
 			}
 		}
-		res, err := o.Shutdown(ctx, ipc.ShutdownRequest{FromConnection: c.ID, Source: "untrusted-source"})
+		res, err := o.Shutdown(ctx, ipc.ShutdownRequest{FromConnection: c.ID, ConnectionToken: c.ShutdownToken, Source: "untrusted-source"})
 		must(t, err)
 		if !res.Accepted || !reportMXState(t, o, c, "").AutoShutdown || o.power.State().WhenIdleArmed {
 			t.Fatalf("valid credentials failed to arm the connection: %+v", res)
@@ -227,8 +243,9 @@ func TestStandaloneShutdownWithSharedAgentProcess(t *testing.T) {
 		t.Fatalf("expected to claim one inbox message: %+v", inbox)
 	}
 	requireBlocked("processing")
-	_, err = o.MX(ctx, ipc.MXRequest{Action: "status", ConnectionID: second.ID, State: "idle", UpToSeq: inbox.Items[0].Seq})
+	_, err = o.store.MarkMXProcessingDoneUpTo(ctx, second.ID, inbox.Items[0].Seq)
 	must(t, err)
+	reportMXState(t, o, second, "idle")
 	procs, err := o.singleExcludedProcs(ctx)
 	must(t, err)
 	if len(procs) != 1 || procs[0].PID != pid {
@@ -240,8 +257,8 @@ func TestStandaloneShutdownOmitsUnrecognizedProcess(t *testing.T) {
 	mx, _ := recordMatrix(t)
 	o := workflowOrchestrator(t, standalonePowerConfig(true, time.Hour), nil, mx)
 	c := connectForShutdown(t, o, os.Getpid(), true)
-	if c.AgentProcStartTime == 0 {
-		t.Fatal("expected a verified identity for the test process")
+	if c.AgentProcStartTime != 0 {
+		t.Fatal("unrecognized process was accepted as an agent")
 	}
 	runMXDone(t, o, c)
 	procs, err := o.singleExcludedProcs(context.Background())

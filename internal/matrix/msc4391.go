@@ -42,6 +42,9 @@ func BotCommands(repos []string) []cmdschema.EventContent {
 		return &cmdschema.Parameter{Key: key, Schema: schema, Optional: optional, Description: desc(description)}
 	}
 	target := param("target", str, true, "Task (#3) or connection (c3) ID; optional inside a thread")
+	// Mautrix skips optional positional parameters unless they are the tail.
+	// Commands with another positional argument advertise the target as required.
+	positionalTarget := param("target", str, false, "Task (#3), connection (c3), or issue (repo#3) ID")
 	agent := param("agent", cmdschema.Enum(drivers...), true, "Agent driver to use")
 	model := param("model", str, true, "Model override for the agent")
 	auto := param("auto_shutdown", boolean, true, "Arm safe shutdown after completion")
@@ -63,7 +66,7 @@ func BotCommands(repos []string) []cmdschema.EventContent {
 			Command:     "run",
 			Description: desc("Dispatch a Forgejo issue or comment"),
 			TailParam:   "note",
-			Parameters:  []*cmdschema.Parameter{target, agent, model, auto, note},
+			Parameters:  []*cmdschema.Parameter{positionalTarget, agent, model, auto, note},
 		},
 		{
 			Command:     "issue",
@@ -85,12 +88,14 @@ func BotCommands(repos []string) []cmdschema.EventContent {
 			Command:     "task",
 			Aliases:     []string{"info"},
 			Description: desc("Show task or connection details"),
+			TailParam:   "target",
 			Parameters:  []*cmdschema.Parameter{target},
 		},
 		{
 			Command:     "logs",
 			Description: desc("Show trailing log lines for a task"),
-			Parameters:  []*cmdschema.Parameter{target, lines},
+			TailParam:   "lines",
+			Parameters:  []*cmdschema.Parameter{positionalTarget, lines},
 		},
 		{
 			Command:     "steer",
@@ -105,30 +110,34 @@ func BotCommands(repos []string) []cmdschema.EventContent {
 			Command:     "fresh",
 			Description: desc("Start a fresh agent session in the existing worktree"),
 			TailParam:   "note",
-			Parameters:  []*cmdschema.Parameter{target, agent, model, note},
+			Parameters:  []*cmdschema.Parameter{positionalTarget, agent, model, note},
 		},
 		{
 			Command:     "stop",
 			Description: desc("Stop a task while keeping its worktree and session"),
+			TailParam:   "target",
 			Parameters:  []*cmdschema.Parameter{target},
 		},
 		{
 			Command:     "clean",
 			Aliases:     []string{"cleanup"},
 			Description: desc("Remove the local worktree and task artifacts"),
+			TailParam:   "target",
 			Parameters:  []*cmdschema.Parameter{target},
 		},
 		{
 			Command:     "disconnect",
 			Aliases:     []string{"close"},
 			Description: desc("Close a standalone connection"),
+			TailParam:   "target",
 			Parameters:  []*cmdschema.Parameter{target},
 		},
 		{
 			Command:     "shutdown",
 			Description: desc("Shut down safely or arm shutdown after work completes"),
+			TailParam:   "target",
 			Parameters: []*cmdschema.Parameter{
-				param("mode", cmdschema.Enum("when-idle", "now", "after", "cancel"), true, "Shutdown mode (when-idle, now, after, or cancel)"),
+				param("mode", cmdschema.Enum("when-idle", "now", "after", "cancel"), false, "Shutdown mode (when-idle, now, after, or cancel)"),
 				target,
 				param("force", boolean, true, "Skip activity checks when shutting down now"),
 			},
@@ -268,7 +277,7 @@ func parseStructuredCommand(input *event.MSC4391BotCommandInput) Command {
 	for _, param := range schema.Parameters {
 		arg, ok := args[param.Key]
 		if !ok {
-			if param.Optional {
+			if param.Optional || param.Key == "target" {
 				continue
 			}
 			return unknownCmd(raw, fmt.Sprintf("Matrix command %s requires %q.", raw, param.Key))

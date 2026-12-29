@@ -97,6 +97,7 @@ type ShutdownRequest struct {
 	FromTask        string `json:"from_task,omitempty"`
 	FromConnection  string `json:"from_connection,omitempty"`
 	TaskToken       string `json:"task_token,omitempty"`
+	ConnectionToken string `json:"connection_token,omitempty"`
 	AfterTask       string `json:"after_task,omitempty"`
 	AfterConnection string `json:"after_connection,omitempty"`
 	CallerPID       int    `json:"caller_pid,omitempty"`
@@ -214,6 +215,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.httpServer = &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext:       withPeerCredentials,
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},

@@ -855,3 +855,63 @@ func TestCountdownDoesNotWaitForNotifier(t *testing.T) {
 		t.Fatal("slow notifier delayed poweroff")
 	}
 }
+
+func TestCountdownAbortsForWorkDuringPreShutdownHook(t *testing.T) {
+	rec := newTestRecorder()
+	checking := make(chan struct{})
+	release := make(chan struct{})
+	g := newTestGuard(Options{Enabled: true, GracePeriod: time.Millisecond, PreShutdownCheckCmd: "check"}, nil, rec)
+	defer g.Close()
+	var mu sync.Mutex
+	var busy bool
+	g.activeTasks = func(context.Context, string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if busy {
+			return []string{"hook-task"}, nil
+		}
+		return nil, nil
+	}
+	calls := 0
+	g.cmdRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[1] == "check" {
+			calls++
+			if calls == 2 {
+				close(checking)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		} else {
+			rec.recordCmd(name, args...)
+		}
+		return nil, nil
+	}
+	if res := g.Handle(t.Context(), Request{Source: "test"}); !res.Accepted {
+		t.Fatalf("countdown failed: %+v", res)
+	}
+	select {
+	case <-checking:
+	case <-time.After(2 * time.Second):
+		t.Fatal("final hook did not start")
+	}
+	mu.Lock()
+	busy = true
+	mu.Unlock()
+	close(release)
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case <-rec.poweroffCh:
+			t.Fatal("poweroff ran after work arrived during the final hook")
+		case msg := <-rec.notifyCh:
+			if strings.Contains(msg.plain, "aborted") && strings.Contains(msg.plain, "hook-task") {
+				return
+			}
+		case <-deadline:
+			t.Fatal("countdown did not report the activity")
+		}
+	}
+}

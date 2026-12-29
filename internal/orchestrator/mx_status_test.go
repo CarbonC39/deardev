@@ -64,8 +64,8 @@ func TestMXStatusReportClearsOnlyDeliveredBoundary(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		stored, err := o.store.GetMXConnection(ctx, mx.RoomID(), id)
 		must(t, err)
-		if stored.AgentPID != os.Getpid() || stored.AgentProcStartTime == 0 {
-			t.Fatalf("invalid PID replaced verified identity: %+v", stored)
+		if stored.AgentPID != 0 || stored.AgentProcStartTime != 0 {
+			t.Fatalf("unowned PID was accepted: %+v", stored)
 		}
 	}
 	rec.requireActiveReactions(t, "$first")

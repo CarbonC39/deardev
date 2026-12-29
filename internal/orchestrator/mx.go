@@ -26,6 +26,7 @@ const mxRef = "independent"
 type mxWaiter struct {
 	eventID      string
 	connectionID string
+	priorState   string
 	expiresAt    time.Time
 	ctx          context.Context
 	poll         bool
@@ -201,7 +202,6 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	if waiter == nil {
 		return resp, err
 	}
-	defer o.mxWaiters.Delete(waiter.eventID)
 	if !waiter.expiresAt.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, waiter.expiresAt)
@@ -209,10 +209,7 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	}
 	select {
 	case <-ctx.Done():
-		if waiter.poll {
-			return o.finishTimedOutMXPoll(ctx, waiter)
-		}
-		return nil, ctx.Err()
+		return o.finishTimedOutMXAsk(ctx, waiter)
 	case answer, ok := <-waiter.answer:
 		if !ok {
 			return nil, fmt.Errorf("%w: Matrix question closed", ipc.ErrNotFound)
@@ -221,13 +218,13 @@ func (o *Orchestrator) MX(ctx context.Context, req ipc.MXRequest) (*ipc.MXRespon
 	}
 }
 
-func (o *Orchestrator) finishTimedOutMXPoll(ctx context.Context, waiter *mxWaiter) (*ipc.MXResponse, error) {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	if err := o.lockMX(saveCtx); err != nil {
+func (o *Orchestrator) finishTimedOutMXAsk(ctx context.Context, waiter *mxWaiter) (*ipc.MXResponse, error) {
+	if err := o.lockMX(context.WithoutCancel(ctx)); err != nil {
 		return nil, err
 	}
 	defer o.unlockMX()
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	// An answer may have been committed while the IPC deadline was firing.
 	select {
 	case answer, ok := <-waiter.answer:
@@ -242,10 +239,15 @@ func (o *Orchestrator) finishTimedOutMXPoll(ctx context.Context, waiter *mxWaite
 	} else if errors.Is(ctx.Err(), context.Canceled) {
 		reason = "the question was cancelled"
 	}
-	if err := o.closePoll(saveCtx, waiter.eventID, reason); err != nil {
-		return nil, err
+	o.mxWaiters.Delete(waiter.eventID)
+	var closeErr error
+	if waiter.poll {
+		closeErr = o.closePoll(saveCtx, waiter.eventID, reason)
 	}
-	return nil, ctx.Err()
+	if waiter.connectionID != "" && !o.hasActiveMXAsk(waiter.connectionID) {
+		closeErr = errors.Join(closeErr, o.store.RestoreMXWaitingState(saveCtx, waiter.connectionID, waiter.priorState))
+	}
+	return nil, errors.Join(ctx.Err(), closeErr)
 }
 
 // MXWatch streams unread standalone Matrix messages as they arrive.
@@ -477,16 +479,25 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 		var items []store.MXMessage
 		if req.Peek {
 			items, err = o.store.PeekMXInbox(ctx, c.ID, req.AfterSeq)
+			if err == nil && c.Agent == "agy" {
+				resp.ProcessingThrough, err = o.store.MXProcessingThrough(ctx, c.ID)
+			}
 		} else {
 			items, err = o.mxPop(ctx, c.ID)
 		}
 		resp.Items, resp.Messages = toIPCMXMessages(c.ID, items)
 		return resp, nil, nil, err
 	case "disconnect":
-		_, err := o.mxClose(ctx, c, "🔒")
+		resp.UndeliveredCount, err = o.mxClose(ctx, c, "🔒")
 		return resp, nil, nil, err
 	}
 
+	if req.Action == "ask" {
+		if o.matrixStarting.Load() {
+			return nil, nil, nil, errors.New("Matrix is completing its initial sync. Please retry the question shortly.")
+		}
+		defer o.power.BeginActivity()()
+	}
 	poll := req.Action == "ask" && len(req.Options) > 0
 	var eventID string
 	if poll {
@@ -516,7 +527,19 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 	if req.Action != "ask" {
 		return resp, nil, nil, nil
 	}
+	priorState := c.AgentState
 	if c.ID != "" {
+		if priorState == "waiting" {
+			priorState = "unknown"
+			o.mxWaiters.Range(func(_, value any) bool {
+				w := value.(*mxWaiter)
+				if w.connectionID == c.ID {
+					priorState = w.priorState
+					return false
+				}
+				return true
+			})
+		}
 		if !poll {
 			err = o.closeScopePoll(saveCtx, "mx", c.ID, "a new question was asked")
 		}
@@ -533,14 +556,18 @@ func (o *Orchestrator) mxAction(ctx context.Context, req ipc.MXRequest) (*ipc.MX
 			}
 		}
 		if err != nil {
+			if !o.hasActiveMXAsk(c.ID) {
+				err = errors.Join(err, o.store.RestoreMXWaitingState(saveCtx, c.ID, priorState))
+			}
 			if poll {
 				err = errors.Join(err, o.closePoll(saveCtx, eventID, "the question could not be set up"))
 			}
 			return nil, nil, nil, err
 		}
 	}
-	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, expiresAt: c.ExpiresAt, ctx: ctx, poll: poll, answer: make(chan string, 1)}
+	waiter := &mxWaiter{eventID: eventID, connectionID: c.ID, priorState: priorState, expiresAt: c.ExpiresAt, ctx: ctx, poll: poll, answer: make(chan string, 1)}
 	o.mxWaiters.Store(eventID, waiter)
+	o.power.NotifyActivity()
 	return nil, waiter, nil, nil
 }
 
@@ -582,14 +609,18 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 			return nil, fmt.Errorf("%w: power guard is disabled", ipc.ErrBadRequest)
 		}
 	}
+	defer o.power.BeginActivity()()
 	c := store.MXConnection{
 		RoomID: o.matrix.RoomID(), Mode: "inbox", SessionKey: req.SessionKey, Agent: req.Agent, AgentProcUID: -1,
 	}
 	if !ipc.ValidMXAgent(c.Agent) {
 		c.Agent = ipc.MXAgentForSessionKey(c.SessionKey)
 	}
-	if p := verifyMXProcess(req.PID); p != nil {
+	if p := ownedMXProcess(ctx, req.PID, c.Agent); p != nil {
 		c.AgentPID, c.AgentProcStartTime, c.AgentProcUID, c.AgentProcComm = p.PID, p.StartTime, p.UID, p.Comm
+		if c.Agent == "codex" || c.Agent == "agy" {
+			c.AgentState, c.StateUpdatedAt = "running", time.Now().UTC().Format(time.RFC3339Nano)
+		}
 	}
 	useCodexQueue := req.Agent == "codex" && (req.SessionID != "" || req.Directory != "")
 	if req.Resume && !useCodexQueue {
@@ -623,6 +654,10 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 		return nil, err
 	}
 	c.ID = hex.EncodeToString(token[:])
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, err
+	}
+	c.ShutdownToken = hex.EncodeToString(token[:])
 	c.Title = mxStatusText(c, req.Message, 80)
 	plain := "🔗 Inbox connected (24h)\nReply in this thread. Messages are saved to the inbox."
 	htmlBody := "🔗 " + matrix.FormatBold("Inbox connected (24h)") + "<br><em>Reply in this thread. Messages are saved to the inbox.</em>"
@@ -649,7 +684,8 @@ func (o *Orchestrator) mxConnect(ctx context.Context, req ipc.MXRequest) (*ipc.M
 	if err := o.store.CreateMXConnection(saveCtx, c); err != nil {
 		return nil, err
 	}
-	resp := &ipc.MXResponse{ConnectionID: c.ID, SessionKey: c.SessionKey, Mode: c.Mode}
+	o.power.NotifyActivity()
+	resp := &ipc.MXResponse{ConnectionID: c.ID, ShutdownToken: c.ShutdownToken, SessionKey: c.SessionKey, Mode: c.Mode}
 	if req.AutoShutdown {
 		if res := o.armMXShutdown(c, intent); !res.Accepted {
 			resp.Warning = res.Message
@@ -674,7 +710,7 @@ func (o *Orchestrator) mxAck(ctx context.Context, id string, seq int64, exact bo
 	defer cancel()
 	targets, err := o.store.MXReceivedByState(saveCtx, id, store.MXProcessing, after, seq)
 	if err != nil {
-		o.logger.Printf("read consumed Matrix messages for %s: %v", id, err)
+		o.logger.Printf("read consumed Matrix messages: %v", err)
 	}
 	for _, target := range targets {
 		o.reconcileReaction(ctx, target)
@@ -695,20 +731,41 @@ func (o *Orchestrator) mxPop(ctx context.Context, id string) ([]store.MXMessage,
 func (o *Orchestrator) mxClose(ctx context.Context, c store.MXConnection, emoji string) (int64, error) {
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)
 	defer cancel()
-	targets, unread, err := o.store.CloseMXConnectionWithStatus(saveCtx, c, emoji)
+	targets, unread, err := o.store.CloseMXConnectionForCommand(saveCtx, c, emoji, matrixCommandKey(ctx))
 	if err != nil {
 		return 0, err
 	}
+	o.finishMXClose(saveCtx, c, targets, unread)
+	return unread, nil
+}
+
+func (o *Orchestrator) finishMXClose(ctx context.Context, c store.MXConnection, targets []string, unread int64) {
 	o.shutdownMu.Lock()
 	delete(o.mxShutdownIntents, c.ID)
 	o.shutdownMu.Unlock()
-	for _, target := range targets {
-		o.reconcileReaction(ctx, target)
+	if o.matrix != nil {
+		for _, target := range targets {
+			o.reconcileReaction(ctx, target)
+		}
 	}
 	o.closeMXWaiters(c.ID, false)
 	o.notifyMXSubscribers(c.ID)
 	o.schedulePollEnds()
-	return unread, nil
+	if unread == 0 || o.matrix == nil {
+		return
+	}
+	noun := "messages"
+	if unread == 1 {
+		noun = "message"
+	}
+	notice := fmt.Sprintf("⚠️ Connection closed with %d unread %s. Delivery failed.", unread, noun)
+	eventID, err := o.matrix.SendInThread(ctx, c.ThreadID, "", notice, "")
+	if err == nil && eventID != "" {
+		err = o.store.SaveMatrixRef(ctx, c.RoomID, eventID, mxRef, c.ID)
+	}
+	if err != nil {
+		o.logger.Printf("send unread-message notice for Matrix thread %s: %v", c.ThreadID, err)
+	}
 }
 
 func (o *Orchestrator) closeMXWaiters(id string, pollsOnly bool) {
@@ -737,18 +794,31 @@ func (o *Orchestrator) routeMX(ctx context.Context, msg matrix.IncomingMessage) 
 	}
 	if reaction != "" && msg.EventID != "" {
 		reactCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		o.react(reactCtx, msg.EventID, reaction)
+		if matrixCommandKey(ctx) != "" {
+			err = o.sendCommandReaction(reactCtx, msg.EventID, reaction)
+		} else {
+			o.react(reactCtx, msg.EventID, reaction)
+		}
 		cancel()
+		if err != nil {
+			return handled, err
+		}
 	}
 	if notice != "" {
 		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		eventID, err := o.matrix.SendInThread(sendCtx, root, msg.EventID, notice, "")
+		eventID, err := o.matrix.SendInThread(matrixCommandReply(sendCtx), root, msg.EventID, notice, "")
 		if err != nil {
+			if matrixCommandKey(ctx) != "" {
+				return handled, err
+			}
 			o.logger.Printf("send independent Matrix notice for %s: %v", msg.EventID, err)
 		} else if eventID != "" {
 			roomID := o.matrix.RoomID()
 			ref, err := o.mxRelationRef(sendCtx, roomID, msg.EventID)
+			if err == nil && ref == nil {
+				ref, err = o.mxRelationRef(sendCtx, roomID, root)
+			}
 			if err == nil && ref != nil && ref.Kind == mxRef {
 				err = o.store.SaveMatrixRef(sendCtx, roomID, eventID, mxRef, ref.Target)
 			}
@@ -786,11 +856,28 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 		root = msg.ThreadRootID
 	}
 	reject := func(emoji, text string) (bool, string, string, string, error) {
+		if msg.IsCommand {
+			return true, root, emoji, text, nil
+		}
 		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
 		if err != nil || !claimed {
 			return true, "", "", "", err
 		}
 		return true, root, emoji, text, nil
+	}
+	// A one-off poll and its separate question card share a conversation.
+	if thread != nil && reply != nil && thread.Kind == mxRef && reply.Kind == mxRef &&
+		thread.Target == "" && reply.Target == "" && thread.EventID != reply.EventID {
+		threadPoll, threadErr := o.store.GetMXPrompt(ctx, thread.EventID)
+		replyPoll, replyErr := o.store.GetMXPrompt(ctx, reply.EventID)
+		for _, err := range []error{threadErr, replyErr} {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return true, "", "", "", err
+			}
+		}
+		if threadPoll != nil && replyPoll != nil && threadPoll.EventID == replyPoll.EventID {
+			thread, reply = nil, nil
+		}
 	}
 	if thread != nil && reply != nil && (thread.Kind != reply.Kind || thread.Target != reply.Target ||
 		(thread.Target == "" && thread.EventID != reply.EventID)) {
@@ -831,10 +918,7 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 		return reject("❌", "This message arrived while deardev was offline. Please resend it if still needed.")
 	}
 	if msg.IsCommand || strings.HasPrefix(strings.TrimSpace(msg.Body), "!") {
-		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, ref.Target, msg.Sender, "")
-		if err != nil || !claimed {
-			return true, "", "", "", err
-		}
+
 		if c.ID == "" {
 			return true, root, "❌", "Commands require a standalone connection. Send !help in the main room.", nil
 		}
@@ -849,7 +933,20 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return true, root, "", "", err
 	}
-	if w := o.matchMXWaiter(c.ID, root, msg); w != nil {
+	match := msg
+	for _, target := range []*string{&match.ReplyToEventID, &match.ThreadRootID} {
+		if *target == "" || (*target == c.ThreadID && c.ID != "") {
+			continue
+		}
+		p, err := o.store.GetMXPrompt(ctx, *target)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return true, root, "", "", err
+		}
+		if p != nil && p.RoomID == roomID && p.ScopeKind == "mx" && p.ScopeID == c.ID {
+			*target = p.EventID
+		}
+	}
+	if w := o.matchMXWaiter(c.ID, root, match); w != nil {
 		if w.poll {
 			p, err := o.store.GetMXPrompt(ctx, w.eventID)
 			if err != nil {
@@ -862,7 +959,8 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 			return reject("❌", "This question has already been answered or timed out.")
 		}
 		_, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Sender, "")
-		if claimed {
+		if err == nil && claimed {
+			o.power.NotifyActivity()
 			if c.ID != "" {
 				if err := o.store.UpdateMXConnectionStatus(ctx, c.ID, store.MXStatusUpdate{State: "running"}); err != nil {
 					o.logger.Printf("update Matrix connection after answer: %v", err)
@@ -870,7 +968,7 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 			}
 			w.answer <- msg.Body
 			o.mxWaiters.Delete(w.eventID)
-			return true, "", "", "", err
+			return true, "", "✅", "", nil
 		}
 		return true, "", "", "", err
 	}
@@ -890,10 +988,12 @@ func (o *Orchestrator) receiveMX(ctx context.Context, msg matrix.IncomingMessage
 		}
 		return true, root, "❌", "This question has already been answered or timed out.", nil
 	}
+	defer o.power.BeginActivity()()
 	seq, claimed, err := o.store.RecordMXEvent(ctx, roomID, msg.EventID, c.ID, msg.Sender, msg.Body)
 	if !claimed {
 		return true, "", "", "", err
 	}
+	o.power.NotifyActivity()
 	o.reconcileReaction(ctx, msg.EventID)
 	if (c.Mode == "codex" || c.Mode == "codex-resume") && o.mxInject(ctx, c, msg.Body) {
 		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reactionTimeout)

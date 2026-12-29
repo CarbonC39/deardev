@@ -180,6 +180,8 @@ func TestStructuredMatrixCommands(t *testing.T) {
 		{"stop", `{"target":"#3"}`, "#3", CmdStop, false, false},
 		{"cleanup", `{}`, "", CmdClean, true, false},
 		{"close", `{"target":"c3"}`, "c3", CmdDisconnect, false, false},
+		{"shutdown", `{}`, "", CmdUnknown, true, false},
+		{"shutdown", `{"mode":""}`, "", CmdUnknown, false, false},
 		{"shutdown", `{"mode":"after","target":"#3"}`, "#3", CmdShutdown, true, false},
 		{"shutdown", `{"mode":"now","force":true}`, "", CmdShutdown, false, false},
 		{"help", "", "", CmdHelp, false, false},
@@ -221,7 +223,7 @@ func TestStructuredMatrixCommands(t *testing.T) {
 
 func TestStructuredMatrixCommandMentions(t *testing.T) {
 	for _, ec := range BotCommands(nil) {
-		args := map[string]string{"new": `{"repo":"repo","goal":"Do a thing"}`, "issue": `{"repo":"repo","title":"Bug"}`,
+		args := map[string]string{"shutdown": `{"mode":"now"}`, "new": `{"repo":"repo","goal":"Do a thing"}`, "issue": `{"repo":"repo","title":"Bug"}`,
 			"steer": `{"note":"Continue"}`}
 		msg := &event.MessageEventContent{Body: "!stop #3",
 			MSC4391BotCommand: &event.MSC4391BotCommandInput{Command: ec.Command, Arguments: json.RawMessage(args[ec.Command])}}
@@ -291,5 +293,41 @@ func TestStructuredCommandSyncNeverUsesBodyFallback(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || len(want) != 0 {
 		t.Fatalf("sync = %v, unhandled events = %v", err, want)
+	}
+}
+
+func TestBotCommandPositionalInput(t *testing.T) {
+	for _, tc := range []struct {
+		input, name, target, note, mode string
+		lines                           int
+	}{
+		{input: "/disconnect c2", name: "disconnect", target: "c2"},
+		{input: "/task c1", name: "task", target: "c1"},
+		{input: "/logs 3 50", name: "logs", target: "3", lines: 50},
+		{input: "/stop 3", name: "stop", target: "3"},
+		{input: "/clean 3", name: "clean", target: "3"},
+		{input: "/fresh 3 try again", name: "fresh", target: "3", note: "try again"},
+		{input: "/run myrepo#3 fix bug", name: "run", target: "myrepo#3", note: "fix bug"},
+		{input: "/shutdown cancel", name: "shutdown", mode: "cancel"},
+		{input: "/shutdown after c1", name: "shutdown", mode: "after", target: "c1"},
+		{input: "/shutdown now", name: "shutdown", mode: "now"},
+		{input: "/shutdown when-idle", name: "shutdown", mode: "when-idle"},
+		{input: "/new myrepo fix bug", name: "new", target: "myrepo", note: "fix bug"},
+		{input: "/steer keep schema", name: "steer", note: "keep schema"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			content, err := structuredCommandKind(tc.name).ParseInput(commandBot, []string{"/", "!"}, tc.input)
+			if err != nil || content == nil {
+				t.Fatalf("ParseInput: %v", err)
+			}
+			parsed, ok := parseIncomingEvent(content, commandBot)
+			cmd, command := parsed.CommandInContext(true, false)
+			if !ok || !command || cmd.Kind != CommandKind(tc.name) || cmd.Target != tc.target ||
+				cmd.Note != tc.note || cmd.Lines != tc.lines ||
+				cmd.ShutdownCancel != (tc.mode == "cancel") || cmd.ShutdownAfter != (tc.mode == "after") ||
+				cmd.ShutdownNow != (tc.mode == "now") || cmd.ShutdownWhenIdle != (tc.mode == "when-idle") {
+				t.Fatalf("arguments %s produced %+v", content.MSC4391BotCommand.Arguments, cmd)
+			}
+		})
 	}
 }

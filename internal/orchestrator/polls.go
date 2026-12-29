@@ -19,6 +19,7 @@ const maxPollQuestionRunes = 160
 // postPoll runs under mxGate so sync cannot route an answer before the prompt
 // and its reply reference are saved and the agent is ready for the answer.
 func (o *Orchestrator) postPoll(ctx context.Context, p store.MXPrompt, refKind string, mentions []string) (string, error) {
+	o.power.NotifyActivity()
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	question := strings.TrimSpace(p.Question)
@@ -27,7 +28,9 @@ func (o *Orchestrator) postPoll(ctx context.Context, p store.MXPrompt, refKind s
 		strings.ContainsAny(question, "\n\r") || html != "<p>"+matrix.EscapeHTML(question)+"</p>" {
 		plain := question + "\n\n" + matrix.PollReplyHint
 		html += "<p><em>" + matrix.EscapeHTML(matrix.PollReplyHint) + "</em></p>"
-		if _, err := o.matrix.SendInThread(ctx, p.ThreadID, "", plain, html); err != nil {
+		var err error
+		p.CardID, err = o.matrix.SendInThread(ctx, p.ThreadID, "", plain, html)
+		if err != nil {
 			return "", err
 		}
 		question = "Which option do you choose?"
@@ -53,6 +56,7 @@ func (o *Orchestrator) postPoll(ctx context.Context, p store.MXPrompt, refKind s
 		})
 		return "", err
 	}
+	o.power.NotifyActivity()
 	if p.ScopeID != "" {
 		o.schedulePollEnds()
 	}
@@ -60,9 +64,9 @@ func (o *Orchestrator) postPoll(ctx context.Context, p store.MXPrompt, refKind s
 }
 
 func pollSelection(options, answers []string) string {
-	for _, answer := range answers {
+	if len(answers) > 0 {
 		for i, option := range options {
-			if answer == matrix.PollOptionID(i) {
+			if answers[0] == matrix.PollOptionID(i) {
 				return option
 			}
 		}
@@ -71,7 +75,7 @@ func pollSelection(options, answers []string) string {
 }
 
 func (o *Orchestrator) handlePollVote(ctx context.Context, msg matrix.IncomingMessage) error {
-	if o.matrix == nil || msg.Stale || msg.EventID == "" || len(msg.PollVote.Answers) == 0 {
+	if o.matrix == nil || msg.EventID == "" || len(msg.PollVote.Answers) == 0 {
 		return nil
 	}
 	if err := o.lockMX(ctx); err != nil {
@@ -89,8 +93,11 @@ func (o *Orchestrator) handlePollVote(ctx context.Context, msg matrix.IncomingMe
 	if p.RoomID != o.matrix.RoomID() {
 		return nil
 	}
-	if p.Status != "open" {
+	if p.AnswerEventID == msg.EventID {
 		return o.replayPollAnswer(ctx, p, msg.EventID)
+	}
+	if msg.Stale || p.Status != "open" {
+		return o.sendCommandReaction(ctx, msg.EventID, "❌")
 	}
 	answer := pollSelection(p.Options, msg.PollVote.Answers)
 	if answer == "" {
@@ -105,8 +112,7 @@ func (o *Orchestrator) handlePollVote(ctx context.Context, msg matrix.IncomingMe
 		if err := o.closePoll(ctx, p.EventID, "the question expired"); err != nil {
 			return err
 		}
-		o.react(ctx, msg.EventID, "❌")
-		return nil
+		return o.sendCommandReaction(ctx, msg.EventID, "❌")
 	}
 
 	_, err = o.acceptPollAnswer(ctx, p, answer, msg.EventID, waiter)
@@ -185,7 +191,13 @@ func (o *Orchestrator) deliverPollAnswer(ctx context.Context, p *store.MXPrompt,
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if reaction.ScopeID != p.ScopeID || (reaction.DesiredEmoji != "👀" && reaction.Emoji != "👀") {
+		generation, err := o.store.TaskPromptGeneration(ctx, p.ScopeID)
+		if err != nil {
+			return err
+		}
+		if generation != p.Generation {
+			deliveryErr = errors.New("the task has started a fresh session")
+		} else if reaction.ScopeID != p.ScopeID || (reaction.DesiredEmoji != "👀" && reaction.Emoji != "👀") {
 			queued, err := o.store.HasMatrixSupplement(ctx, p.ScopeID, p.AnswerEventID)
 			if err != nil {
 				return err
@@ -194,13 +206,14 @@ func (o *Orchestrator) deliverPollAnswer(ctx context.Context, p *store.MXPrompt,
 				ipc.SupplementRequest{Content: p.Answer, AfterTurn: queued})
 		}
 	} else if waiter != nil {
-		waiter.answer <- p.Answer
-		o.mxWaiters.Delete(p.EventID)
+		o.power.NotifyActivity()
 		if p.ScopeID != "" {
 			if err := o.store.UpdateMXConnectionStatus(ctx, p.ScopeID, store.MXStatusUpdate{State: "running"}); err != nil {
 				o.logger.Printf("update Matrix connection after poll answer: %v", err)
 			}
 		}
+		waiter.answer <- p.Answer
+		o.mxWaiters.Delete(p.EventID)
 	} else {
 		deliveryErr = errors.New("the Matrix question no longer has an active waiter")
 	}
@@ -290,6 +303,9 @@ func (o *Orchestrator) recoverPendingPolls(ctx context.Context) error {
 		return nil
 	}
 	roomID := o.matrix.RoomID()
+	if err := o.store.ResetMXWaitingStates(ctx, roomID); err != nil {
+		return err
+	}
 	orphaned, err := o.store.ListOpenStandalonePrompts(ctx, roomID)
 	if err != nil {
 		return err

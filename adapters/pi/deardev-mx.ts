@@ -50,7 +50,8 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 	let deliveryChain = Promise.resolve();
 	const pendingConnectCalls = new Set<string>();
 	const lastAckedSeq = new Map<string, number>();
-	let wakeDelivery: { seq: number; acked: boolean } | undefined;
+	const completedSeq = new Map<string, number>();
+	let wakeDelivery: { seq: number; acknowledged: Promise<boolean> } | undefined;
 	let turn: { seq: number; wake?: typeof wakeDelivery } | undefined;
 	let stateReports = Promise.resolve();
 
@@ -87,6 +88,7 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		if (restart) {
 			stopWatcher();
 			lastAckedSeq.delete(key);
+			completedSeq.delete(key);
 			turn = undefined;
 			wakeDelivery = undefined;
 		} else if (watcher && !watcher.killed && watcher.exitCode === null) {
@@ -123,7 +125,9 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 					return;
 				}
 				// An idle session can start a turn before the inbox ack finishes.
-				const delivery = { seq, acked: false };
+				let settle!: (acked: boolean) => void;
+				const delivery = { seq, acknowledged: new Promise<boolean>((resolve) => { settle = resolve; }) };
+				let accepted = false;
 				if (!turn) {
 					wakeDelivery = delivery;
 				}
@@ -134,12 +138,13 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 						: ["mx", "inbox", "--session-key", key, "--ack", String(seq), "--exact"];
 					const ack = await runDeardev(ackArgs);
 					if (ack.ok && myGen === generation) {
-						delivery.acked = true;
+						accepted = true;
 						lastAckedSeq.set(key, Math.max(lastAckedSeq.get(key) ?? 0, seq));
 					}
 				} catch {
 					// Leave this message unacked so a subsequent reconnect can redeliver it.
 				} finally {
+					settle(accepted);
 					if (wakeDelivery === delivery) {
 						wakeDelivery = undefined;
 					}
@@ -195,6 +200,10 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 			return;
 		}
 		const id = ctx.sessionManager?.getSessionId?.();
+		const key = id ? `pi:${id}` : sessionKey;
+		if (key) {
+			await reportState(key, turn ? "running" : "idle");
+		}
 		if (id) {
 			// Always restart on reconnect so the watcher binds to the newest connection.
 			bindSession(id, true);
@@ -218,8 +227,15 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		// Follow-ups acknowledged during this turn belong to the next one.
 		const finished = turn;
 		turn = undefined;
-		const seq = Math.max(finished?.seq ?? 0, finished?.wake?.acked ? finished.wake.seq : 0);
-		await reportState(sessionKey, "idle", seq);
+		const key = sessionKey;
+		const myGen = generation;
+		const wake = finished?.wake;
+		const through = Math.max(finished?.seq ?? 0, wake && await wake.acknowledged ? wake.seq : 0);
+		if (myGen === generation) {
+			const completed = Math.max(completedSeq.get(key) ?? 0, through);
+			completedSeq.set(key, completed);
+			if (!turn) await reportState(key, "idle", completed);
+		}
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -227,6 +243,7 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 		stopWatcher();
 		const key = sessionKey;
 		lastAckedSeq.delete(key);
+		completedSeq.delete(key);
 		turn = undefined;
 		wakeDelivery = undefined;
 		await stateReports;
@@ -260,6 +277,7 @@ export default function deardevMXExtension(pi: ExtensionAPI) {
 					return;
 				}
 				stopping = false;
+				await reportState(sessionKey, turn ? "running" : "idle");
 				startWatcher(sessionKey, true);
 				ctx.ui?.notify?.(`Matrix connected (${sessionKey})`, "info");
 				return;

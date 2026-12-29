@@ -18,6 +18,7 @@ import (
 )
 
 func (o *Orchestrator) launchExecution(repoCfg *config.RepoConfig, task *store.Task, kind, prompt string, resume bool, sourceEventID string) {
+	o.power.NotifyActivity()
 	taskCopy := *task
 	baseCtx := o.daemonContext()
 	execCtx, cancel := context.WithCancel(childenv.WithSecrets(baseCtx, o.cfg.Forgejo.TokenEnv, o.cfg.Matrix.AccessTokenEnv))
@@ -77,6 +78,7 @@ func (o *Orchestrator) executeTask(
 	}
 	o.setReaction(ctx, t.MatrixThreadID, "task_root", t.ID, "", 0)
 	startTime := time.Now().UTC()
+	o.power.NotifyActivity()
 	t.Status = store.StatusRunning
 	t.StartedAt = &startTime
 	t.FinishedAt = nil

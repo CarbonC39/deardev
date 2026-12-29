@@ -15,15 +15,17 @@ func TestShutdownFromConnectionCLI(t *testing.T) {
 	socket, calls := agentSocket(t)
 	t.Setenv("DEARDEV_SOCKET", socket)
 	id := strings.Repeat("ab", 24)
+	token := strings.Repeat("cd", 24)
+	t.Setenv("DEARDEV_CONNECTION_TOKEN", token)
 	if _, _, err := runCLI("", "shutdown", "--from-connection", id); err != nil {
 		t.Fatal(err)
 	}
 	req, call := getCLIRequest[ipc.ShutdownRequest](t, calls, "/shutdown")
-	if req.FromConnection != id || req.FromTask != "" || req.TaskToken != "" || call.task != "" || call.token != "" {
+	if req.FromConnection != id || req.ConnectionToken != token || req.FromTask != "" || req.TaskToken != "" || call.task != "" || call.token != "" {
 		t.Fatalf("wrong shutdown authorization: %+v", req)
 	}
 	if _, _, err := runCLI("", "shutdown", "--from-connection", "c1"); err == nil ||
-		!strings.Contains(err.Error(), "private ID") {
+		!strings.Contains(err.Error(), "connection ID") {
 		t.Fatalf("a connection short ID must be rejected: %v", err)
 	}
 	for _, flags := range [][]string{
@@ -55,6 +57,8 @@ func TestShutdownFromConnectionCLI(t *testing.T) {
 func TestShutdownFromConnectionRequiresDaemon(t *testing.T) {
 	clearMXTaskEnv(t)
 	id := strings.Repeat("ab", 24)
+	token := strings.Repeat("cd", 24)
+	t.Setenv("DEARDEV_CONNECTION_TOKEN", token)
 	configPath := filepath.Join(t.TempDir(), "missing.toml")
 	_, _, err := runCLI("", "--config", configPath, "shutdown", "--from-connection", id)
 	// A local fallback would try to load the deliberately missing config.

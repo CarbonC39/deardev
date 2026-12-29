@@ -8,9 +8,15 @@ import { pathToFileURL } from "node:url";
 const childProcess = createRequire(import.meta.url)("node:child_process");
 const calls = [];
 const streams = new Map();
+let delayedAck;
+let delayAck = false;
 childProcess.execFile = (_bin, args, _options, callback) => {
 	calls.push(args);
-	queueMicrotask(() => callback(null, "", ""));
+	if (delayAck && args[1] === "inbox") {
+		delayedAck = () => callback(null, "", "");
+	} else {
+		queueMicrotask(() => callback(null, "", ""));
+	}
 };
 childProcess.spawn = (_bin, args) => {
 	const child = new EventEmitter();
@@ -50,7 +56,8 @@ piExtension({
 const piContext = { sessionManager: { getSessionId: () => "one" } };
 await piHooks.get("session_start")({}, piContext);
 await piCommands.get("mx").handler("connect Build notes", piContext);
-assert.deepEqual(calls.at(-1), ["mx", "connect", "--session-key", "pi:one", "--agent", "pi", "--pid", String(process.pid), "Build notes"]);
+assert.deepEqual(calls.at(-2), ["mx", "connect", "--session-key", "pi:one", "--agent", "pi", "--pid", String(process.pid), "Build notes"]);
+assert.deepEqual(calls.at(-1), status("pi:one", "pi", "idle", 0));
 await emitMessage("pi:one", 10);
 await piHooks.get("agent_start")();
 assert.deepEqual(calls.at(-1), status("pi:one", "pi", "running"));
@@ -60,6 +67,18 @@ assert.deepEqual(calls.at(-1), status("pi:one", "pi", "idle", 10));
 await piHooks.get("agent_start")();
 await piHooks.get("agent_end")();
 assert.deepEqual(calls.at(-1), status("pi:one", "pi", "idle", 11));
+// A message can start and finish a turn before its subprocess ACK returns.
+delayAck = true;
+await emitMessage("pi:one", 12);
+await piHooks.get("agent_start")();
+const piEnded = piHooks.get("agent_end")();
+await setImmediate();
+assert.deepEqual(calls.at(-1), status("pi:one", "pi", "running"));
+delayedAck();
+delayAck = false;
+await piEnded;
+assert.deepEqual(calls.at(-1), status("pi:one", "pi", "idle", 12));
+
 await piHooks.get("session_shutdown")();
 assert(streams.get("pi:one").killed);
 assert.deepEqual(calls.at(-1), ["mx", "disconnect", "--session-key", "pi:one"]);
@@ -77,10 +96,20 @@ await emitMessage("opencode:two", 22);
 await openEvent("session.status", { sessionID: "two", status: { type: "idle" } });
 assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "idle", 21));
 await openEvent("session.idle", { sessionID: "two" });
-assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "idle", 0));
+assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "idle", 21));
 await openEvent("session.status", { sessionID: "two", status: { type: "busy" } });
 await openEvent("session.idle", { sessionID: "two" });
 assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "idle", 22));
+delayAck = true;
+await emitMessage("opencode:two", 23);
+await openEvent("session.status", { sessionID: "two", status: { type: "busy" } });
+const openEnded = openEvent("session.idle", { sessionID: "two" });
+await setImmediate();
+assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "running"));
+delayedAck();
+delayAck = false;
+await openEnded;
+assert.deepEqual(calls.at(-1), status("opencode:two", "opencode", "idle", 23));
 await openEvent("session.deleted", { info: { id: "two" } });
 assert(streams.get("opencode:two").killed);
 assert.deepEqual(calls.at(-1), ["mx", "disconnect", "--session-key", "opencode:two"]);

@@ -386,6 +386,28 @@ func (s *Store) UpsertTaskAndSetKV(ctx context.Context, t *Task, key, value stri
 	return s.upsertTask(ctx, t, func(tx *sql.Tx) error { return setKV(ctx, tx, key, value) })
 }
 
+// QueueTask records a Matrix command result and invalidates prompts from the
+// previous session in the same transaction as the queued task.
+func (s *Store) QueueTask(ctx context.Context, t *Task, commandKey, generation string) error {
+	return s.upsertTask(ctx, t, func(tx *sql.Tx) error {
+		if generation != "" {
+			if err := setKV(ctx, tx, taskPromptGenerationKey(t.ID), generation); err != nil {
+				return err
+			}
+			now := formatTime(time.Now().UTC())
+			if _, err := tx.ExecContext(ctx, `UPDATE mx_prompts
+				SET status='closed',close_reason='a fresh task session started',updated_at=?
+				WHERE scope_kind='task' AND scope_id=? AND status='open'`, now, t.ID); err != nil {
+				return err
+			}
+		}
+		if commandKey != "" {
+			return setKV(ctx, tx, commandKey, t.ID)
+		}
+		return nil
+	})
+}
+
 func (s *Store) upsertTask(ctx context.Context, t *Task, relatedWrite func(*sql.Tx) error) error {
 	if t == nil {
 		return errors.New("task must not be nil")
@@ -742,9 +764,9 @@ func (s *Store) EnqueueMatrixSupplement(ctx context.Context, taskID, kind, conte
 VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`, taskID, kind, content, eventID, reactionTime()).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = tx.QueryRowContext(ctx, `SELECT id FROM supplements WHERE task_id=? AND source_event_id=? AND consumed=0
-				AND EXISTS (SELECT 1 FROM mx_prompts WHERE room_id=? AND answer_event_id=?
-					AND scope_kind='task' AND scope_id=? AND status='answered' AND delivery_status='')`,
-				taskID, eventID, roomID, eventID, taskID).Scan(&id)
+				AND (?='steer' OR EXISTS (SELECT 1 FROM mx_prompts WHERE room_id=? AND answer_event_id=?
+					AND scope_kind='task' AND scope_id=? AND status='answered' AND delivery_status=''))`,
+				taskID, eventID, kind, roomID, eventID, taskID).Scan(&id)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
